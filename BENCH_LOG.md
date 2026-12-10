@@ -3302,3 +3302,173 @@ pins the `bit.tohex` allocation path, which the checksum alone would not
 * No existing workload changed: the appended filtered report contains only the
   three new `bit/*` rows, and its `--baseline BENCH_LOG.md` comparison reports
   them as `new` while leaving the other 43 rows untouched.
+
+## Benchmark results (2026-12-10T23:10:20Z)
+
+LuaJIT: `LuaJIT 2.1.1796943781 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| strops/lower | 27.952 | 275400000 |
+| strops/reverse | 25.773 | 232800000 |
+| strops/upper | 28.123 | 198600000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| strops.lua | 3 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| strops/lower | - | 27.952 | - | 275400000 | new |
+| strops/reverse | - | 25.773 | - | 232800000 | new |
+| strops/upper | - | 28.123 | - | 198600000 | new |
+
+Baseline-only benchmarks (not measured in this run): algorithms/comparator_sort, algorithms/fib, algorithms/matmul, algorithms/quicksort, algorithms/search, algorithms/sieve, bit/hex, bit/mix, bit/shift, call/pcall, call/tailcall, call/vararg, closure/iterator, closure/upvalue, conv/tonumber, conv/tostring, coroutine/resume, coroutine/wrap, ffi/memcpy, ffi/struct_sum, iter/ipairs, iter/next, iter/pairs, math/clamp, math/round, math/sqrt, numeric/bit_mix, numeric/float_mix, numeric/int_sum, oop/arith, oop/chain, oop/method, pattern/gmatch, pattern/gsub, pattern/match, strfast/byte, strfast/char, strfast/rep, strfast/sub, string/concat, string/find, string/format, table/alloc_sum, table/array_sum, table/hash_sum, table/insert_remove
+
+Baseline comparison passed.
+
+## Phase 14: String Transformation Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+String coverage had grown sideways but not over the whole-string
+transformations. `bench/string.lua` times `table.concat`, plain `string.find`
+and `string.format`; `bench/pattern.lua` times `gsub` / `gmatch` / `match`;
+`bench/strfast.lua` times `byte` / `char` / `sub` / `rep`. None of them enters
+`string.lower`, `string.upper` or `string.reverse`, which `src/lib_string.c`
+declares as bytecode builtins (`LJLIB_ASM` + `LJLIB_REC(string_op ...)`) and
+`src/lj_ffrecord.c` records through one shared entry point, `recff_string_op`:
+
+| fast function | IR call | result |
+| --- | --- | --- |
+| `string.lower` | `IRCALL_lj_buf_putstr_lower` | `IR_BUFSTR` allocation |
+| `string.upper` | `IRCALL_lj_buf_putstr_upper` | `IR_BUFSTR` allocation |
+| `string.reverse` | `IRCALL_lj_buf_putstr_reverse` | `IR_BUFSTR` allocation |
+
+This is the path parsing, normalization and serialization code spends its
+string time in, and it had neither a timed workload nor a trace assertion.
+
+### New `strops` family
+
+`bench/lib/strops.lua` (shared with the regression test, like every other
+family) exposes eight 10-character words that alternate upper/lower case from
+an upper-case first letter, and three flat loops over `n * rounds` steps
+(`i % 8 + 1` walks the word table, so each step's argument is a runtime string,
+not a constant the recorder could specialize away):
+
+* `M.lower_sum(rounds, n)` — `string.lower`.
+* `M.upper_sum(rounds, n)` — `string.upper`.
+* `M.reverse_sum(rounds, n)` — `string.reverse`.
+
+`bench/strops.lua` runs them at 3 x 400,000 (1.2M = 150,000 full word cycles)
+with checksums 275400000 / 198600000 / 232800000. Three filtered 5-sample
+reports give lower 28.135 / 27.994 / 28.016 ms, upper 28.000 / 27.984 /
+28.025 ms and reverse 25.800 / 25.658 / 25.703 ms; the appended report records
+27.952 / 28.123 / 25.773 ms.
+
+**Design note (a real trap this family had to avoid).** The accumulator is
+`#w + string.byte(w, 1) + string.byte(w, 2)`. The obvious shape — length plus
+the two *end* bytes — would have been blind to `string.reverse`: for the eight
+words one cycle sums to 1566 with `#w + first + last` whether or not the word is
+reversed, because the addition is symmetric. Reading two ordered positions from
+the front instead separates them (untouched cycle 1580, reversed 1552), and it
+also keeps `lower` (moves byte 1) and `upper` (moves byte 2) distinguishable
+from each other and from a no-op. The regression test pins exactly those four
+cycle sums.
+
+The third loop is written per driver and not through a shared helper function:
+a helper is hot enough to record its own root `return` trace, which would make
+the trace count 4 and prevent the gate from pinning one trace per workload.
+
+### Trace diagnostics: 3 traces / 3 root loops / zero aborts in 25/25 processes
+
+`-jv` records **exactly 3 traces, all root loop traces, and 0 aborts in 25/25
+fresh processes**. `-jdump=i` shows the lowering for each driver (the two
+copies are the unrolled entry iteration plus the loop body):
+
+```
+TRACE 1 (strops.lua:62, lower_sum)
+0029 >  p64 CALLL  lj_buf_putstr_lower  (0027 0025)
+0030 >  str BUFSTR 0029  0027
+0061 >  p64 CALLL  lj_buf_putstr_lower  (0059 0058)
+0062 >  str BUFSTR 0061  0059
+
+TRACE 2 (strops.lua:74, upper_sum)  -> CALLL lj_buf_putstr_upper + BUFSTR
+TRACE 3 (strops.lua:86, reverse_sum) -> CALLL lj_buf_putstr_reverse + BUFSTR
+```
+
+`CALLL` (not plain `CALL`) is expected: the buffer call can throw, so the trace
+carries a snapshot. No `NYI` fallback, no `jit.off`, no allowlist entry.
+
+### New coverage in `test/regression/tests/test_strops.lua` (42 assertions)
+
+* Models built from the word table plus ASCII byte arithmetic only — no
+  `string.lower` / `string.upper` / `string.reverse` anywhere in the test — so a
+  changed transformation cannot make the model agree with it.
+* The word table's documented shape is pinned (8 words, each 10 characters
+  alternating upper/lower from an upper-case first letter, first and last
+  literals), so a rewritten table cannot make a model describe a workload the
+  benchmark no longer runs.
+* Pinned one-step values (225 / 161 / 209 for the second word the rotating
+  index selects first), zero-round and zero-step edges, the four one-cycle sums
+  (1836 lower, 1324 upper, 1552 reversed, 1580 untouched) and the explicit
+  "each driver differs from the untouched accumulator, reverse differs *by
+  value*" assertions.
+* A `rounds = 0..3` x `n = 0..40` grid against the models, JIT/interpreter
+  parity at 3 x 2000 and `assert_traced` for all three drivers.
+* A dispatch assertion that replaces the exposed word and verifies each driver
+  picks it up and still matches the models.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `lower_sum` calls `string.upper` | pin `lower_sum(1, 1)` (225 vs 161) |
+| `upper_sum` calls `string.lower` | pin `upper_sum(1, 1)` |
+| `reverse_sum` returns the word unchanged | pin `reverse_sum(1, 1)` (209 vs 225) |
+| `reverse_sum` calls `string.lower` | pin `reverse_sum(1, 1)` |
+| accumulator drops `string.byte(w, 2)` | pin and grid |
+| `words[i % 8 + 1]` -> `words[1]` | pin `lower_sum(1, 1)` |
+| a word literal edited | pin and grid |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **sixteen** benchmark
+files / 49 benchmarks, pins the three new checksums, gives `strops.lua` a trace
+ceiling of 8, and asserts "3 root loop traces" plus "exactly 3 traces", so a
+transformation that fell back to an interpreted call (or a driver that needed a
+side trace) cannot hide behind the file total (153 -> 164 assertions). Dropping
+one `b.run` from `bench/strops.lua` fails "reports every expected benchmark",
+and changing a workload size fails "every benchmark checksum passed" (both
+checked).
+
+### Host note
+
+A full-suite `--baseline BENCH_LOG.md` run on this host reports 36 regressions
+at +27% to +131% for many families (`pattern/gsub` +84%, `strfast/rep` +131%,
+`table/hash_sum` +79%) while `numeric/int_sum` is only +7.1% — the same
+hardware mismatch Phase 13 documented, still present. To avoid overwriting the
+43 comparable rows with host-specific numbers, the appended report is filtered
+to `strops.lua`; its baseline comparison marks the three new rows `new` and
+leaves the other 43 untouched.
+
+### Verification
+
+* `./check.sh` passes: 29 regression files / 1109 assertions (was 28 / 1056;
+  `test_strops.lua` 42 new, the gate 153 -> 164), the unchanged unit suite
+  (101 assertions) and the external corpus (505/508, 3 known failures).
+* Trace stability: 3 traces / 3 root loops / 0 aborts in 25/25 fresh processes.
+* Bench inventory: 16 files / 49 benchmarks; the filtered appended report adds
+  only the three new `strops/*` rows.

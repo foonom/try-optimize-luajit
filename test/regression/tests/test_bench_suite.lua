@@ -42,6 +42,9 @@
 --     band/bor/bxor + bnot, variable shifts/rotates, tobit/bswap/tohex) and no
 --     side traces, so a bit fast function that stopped being recorded cannot
 --     hide behind the file total,
+--   * the string case/order family records one root loop trace per driver
+--     (lower, upper, reverse) and no side traces, so a whole-string
+--     transformation that fell back to an interpreted call is caught,
 --   * the table family records a root loop trace for every workload loop,
 --     including the table.insert push and table.remove drain loops, so the
 --     table-library fast function and the traced library function cannot
@@ -109,6 +112,9 @@ local EXPECTED = {
   ["strfast/char"] = "253499944",
   ["strfast/rep"] = "20400000",
   ["strfast/sub"] = "311999980",
+  ["strops/lower"] = "275400000",
+  ["strops/reverse"] = "232800000",
+  ["strops/upper"] = "198600000",
   ["string/concat"] = "4735200",
   ["string/find"] = "12000000",
   ["string/format"] = "3866680",
@@ -134,6 +140,7 @@ local FILES = {
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["strfast.lua"] = { benchmarks = 4, trace_limit = 10 },
+  ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["table.lua"] = { benchmarks = 4, trace_limit = 30 },
 }
@@ -185,7 +192,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 15, "bench/ contains the expected fifteen benchmark files")
+h.eq(#files, 16, "bench/ contains the expected sixteen benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -243,6 +250,18 @@ for _, path in ipairs(files) do
         base .. ": each string fast-function driver records one root loop trace")
       h.eq(traces, 7,
         base .. ": string fast-function drivers record four root loops and three side traces")
+    end
+    if base == "strops.lua" then
+      -- One root loop trace per driver (lower, upper, reverse) and nothing
+      -- else: the three drivers are flat loops, so a transformation that fell
+      -- back to an interpreted call, or that needed a side trace, is caught by
+      -- the exact counts. Each trace contains a CALL
+      -- lj_buf_putstr_{lower,upper,reverse} followed by BUFSTR; the string is
+      -- read at two positions, so the allocation cannot be optimized away.
+      h.eq(jv.loop_roots(out, "strops.lua:"), 3,
+        base .. ": each string case/order driver records one root loop trace")
+      h.eq(traces, 3,
+        base .. ": the string case/order drivers record exactly three traces")
     end
     if base == "call.lua" then
       -- The vararg and pcall drivers record one root loop trace each; the
