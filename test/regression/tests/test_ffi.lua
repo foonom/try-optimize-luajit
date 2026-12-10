@@ -8,6 +8,7 @@
 -- test/bench_suite.lua.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
+local ffi = require("ffi")
 local ffi_bench = dofile(dir .. "/../../../bench/lib/ffi.lua")
 
 -- struct_sum writes x = i and y = i + 1 for i = 0..n-1 and sums both fields
@@ -90,5 +91,128 @@ h.eq(h.jit_consistent(ffi_bench.memcpy_rounds, "memcpy_rounds", 300, 10000), 900
 -- only exercised the interpreter.
 h.assert_traced(function() return ffi_bench.struct_sum(5, 20000) end, "struct_sum")
 h.assert_traced(function() return ffi_bench.memcpy_rounds(100, 4096) end, "memcpy_rounds")
+
+-- cast_rounds: round r (1-based) reads i + (r - 1) for i = 0..n-1, so the
+-- total is rounds * n(n-1)/2 + n * rounds(rounds-1)/2. The model is plain
+-- arithmetic over the documented loop, with no ffi call anywhere.
+local function cast_ref(rounds, n)
+  return rounds * n * (n - 1) / 2 + n * rounds * (rounds - 1) / 2
+end
+
+-- alloc_rounds: each step allocates a struct and adds i + (i + 1), so one
+-- round contributes sum(2i + 1) for i = 1..n, i.e. n(n + 2).
+local function alloc_ref(rounds, n)
+  return rounds * n * (n + 2)
+end
+
+-- string_rounds: byte k of the buffer is 65 + (k % 26) and the copied window
+-- starts at m = i % 16, so one step adds the 16 copied bytes plus the window's
+-- first and last byte: 16 + (65 + m) + (65 + ((m + 15) % 26)).
+local function string_ref(rounds, n)
+  local s = 0
+  for i = 1, n do
+    local m = i % 16
+    s = s + 16 + (65 + m) + (65 + ((m + 15) % 26))
+  end
+  return rounds * s
+end
+
+-- Pinned small values, including the zero-round and zero-element edges.
+h.eq(ffi_bench.cast_rounds(0, 10), 0, "cast_rounds with no rounds is 0")
+h.eq(ffi_bench.cast_rounds(1, 0), 0, "cast_rounds with no elements is 0")
+h.eq(ffi_bench.cast_rounds(1, 1), 0, "cast_rounds of one element reads the initial 0")
+h.eq(ffi_bench.cast_rounds(1, 2), 1, "cast_rounds of two elements reads 0 + 1")
+h.eq(ffi_bench.cast_rounds(2, 2), 4, "cast_rounds reads the value before each store: 0+1+1+2")
+h.eq(ffi_bench.cast_rounds(3, 10), 165, "cast_rounds of three rounds over ten elements is 165")
+h.eq(ffi_bench.cast_rounds(2, 100), 10000, "cast_rounds of two rounds over 100 elements is 10000")
+
+h.eq(ffi_bench.alloc_rounds(0, 5), 0, "alloc_rounds with no rounds is 0")
+h.eq(ffi_bench.alloc_rounds(1, 0), 0, "alloc_rounds with no elements is 0")
+h.eq(ffi_bench.alloc_rounds(1, 1), 3, "alloc_rounds of one struct sums x + y = 1 + 2")
+h.eq(ffi_bench.alloc_rounds(1, 10), 120, "alloc_rounds of ten structs is 120")
+h.eq(ffi_bench.alloc_rounds(2, 3), 30, "alloc_rounds of three structs, two rounds, is 30")
+h.eq(ffi_bench.alloc_rounds(3, 100), 30600, "alloc_rounds of 100 structs, three rounds, is 30600")
+
+h.eq(ffi_bench.string_rounds(0, 10), 0, "string_rounds with no rounds is 0")
+h.eq(ffi_bench.string_rounds(1, 0), 0, "string_rounds with no steps is 0")
+h.eq(ffi_bench.string_rounds(1, 1), 163, "string_rounds of one 16-byte window is 163")
+h.eq(ffi_bench.string_rounds(1, 16), 2686, "string_rounds of one full 16-step window cycle is 2686")
+h.eq(ffi_bench.string_rounds(1, 17), 2849, "string_rounds wraps the alphabet at byte 26 (step 17 is 163)")
+h.eq(ffi_bench.string_rounds(2, 100), 33560, "string_rounds of 100 windows, two rounds, is 33560")
+
+-- The last window of a 16-step cycle reads bytes 15..30, so the alphabet
+-- really wraps: the naive "no wrap" model (161 + 2m) disagrees with it.
+local no_wrap = 0
+for i = 1, 16 do no_wrap = no_wrap + 161 + 2 * (i % 16) end
+h.ok(no_wrap ~= ffi_bench.string_rounds(1, 16),
+  "string_rounds' window really crosses the 26-letter alphabet")
+
+-- Cross-check whole grids against the models above instead of another copy of
+-- the loops. All three models are integer arithmetic, so every comparison is
+-- exact.
+local cast_mismatches, alloc_mismatches, string_mismatches = 0, 0, 0
+for rounds = 0, 5 do
+  for n = 0, 40 do
+    if ffi_bench.cast_rounds(rounds, n) ~= cast_ref(rounds, n) then
+      cast_mismatches = cast_mismatches + 1
+    end
+    if ffi_bench.alloc_rounds(rounds, n) ~= alloc_ref(rounds, n) then
+      alloc_mismatches = alloc_mismatches + 1
+    end
+    if ffi_bench.string_rounds(rounds, n) ~= string_ref(rounds, n) then
+      string_mismatches = string_mismatches + 1
+    end
+  end
+end
+h.eq(cast_mismatches, 0,
+  "cast_rounds matches rounds*n(n-1)/2 + n*rounds(rounds-1)/2 for every rounds = 0..5, n = 0..40")
+h.eq(alloc_mismatches, 0,
+  "alloc_rounds matches rounds*n*(n+2) for every rounds = 0..5, n = 0..40")
+h.eq(string_mismatches, 0,
+  "string_rounds matches the byte model for every rounds = 0..5, n = 0..40")
+
+-- JIT/interpreter parity at sizes large enough to be fully traced, with the
+-- expected values from the models above.
+h.eq(h.jit_consistent(ffi_bench.cast_rounds, "cast_rounds", 5, 20000), 1000150000,
+  "cast_rounds of 5x20000 elements: JIT result matches the interpreter")
+h.eq(h.jit_consistent(ffi_bench.alloc_rounds, "alloc_rounds", 5, 2000), 20020000,
+  "alloc_rounds of 5x2000 structs: JIT result matches the interpreter")
+h.eq(h.jit_consistent(ffi_bench.string_rounds, "string_rounds", 5, 20000), 16787500,
+  "string_rounds of 5x20000 windows: JIT result matches the interpreter")
+
+h.assert_traced(function() return ffi_bench.cast_rounds(20, 20000) end, "cast_rounds")
+h.assert_traced(function() return ffi_bench.alloc_rounds(20, 2000) end, "alloc_rounds")
+h.assert_traced(function() return ffi_bench.string_rounds(20, 20000) end, "string_rounds")
+
+-- The three new workloads are only interesting if they really go through
+-- ffi.cast / ffi.new / ffi.string. Counting wrappers keep every result and
+-- observe exactly the documented number of calls (the wrappers are Lua
+-- functions, so this deliberately runs the interpreted path: it pins *which*
+-- library functions the workloads call, while assert_traced above pins that
+-- the unwrapped versions compile).
+local function counted(name)
+  local original = ffi[name]
+  local n = 0
+  ffi[name] = function(...)
+    n = n + 1
+    return original(...)
+  end
+  return function()
+    ffi[name] = original
+    return n
+  end
+end
+
+local done_cast = counted("cast")
+h.eq(ffi_bench.cast_rounds(1, 10), 45, "cast_rounds with a counting ffi.cast keeps its result")
+h.eq(done_cast(), 1, "cast_rounds calls ffi.cast exactly once")
+
+local done_new = counted("new")
+h.eq(ffi_bench.alloc_rounds(1, 10), 120, "alloc_rounds with a counting ffi.new keeps its result")
+h.eq(done_new(), 10, "alloc_rounds calls ffi.new once per element")
+
+local done_string = counted("string")
+h.eq(ffi_bench.string_rounds(1, 10), 1720, "string_rounds with a counting ffi.string keeps its result")
+h.eq(done_string(), 10, "string_rounds calls ffi.string once per step")
 
 h.done()

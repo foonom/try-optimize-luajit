@@ -3472,3 +3472,200 @@ leaves the other 43 untouched.
 * Trace stability: 3 traces / 3 root loops / 0 aborts in 25/25 fresh processes.
 * Bench inventory: 16 files / 49 benchmarks; the filtered appended report adds
   only the three new `strops/*` rows.
+
+## Benchmark results (2026-12-10T23:18:57Z)
+
+LuaJIT: `LuaJIT 2.1.1796944312 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| ffi/alloc | 22.390 | 2400024000000 |
+| ffi/cast | 19.148 | 2000980000000 |
+| ffi/memcpy | 20.618 | 120 |
+| ffi/string | 18.859 | 335750000 |
+| ffi/struct_sum | 16.996 | 1200000000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| ffi.lua | 14 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| ffi/alloc | - | 22.390 | - | 2400024000000 | new |
+| ffi/cast | - | 19.148 | - | 2000980000000 | new |
+| ffi/memcpy | 9.836 | 20.618 | +109.6% | 120 | REGRESSION |
+| ffi/string | - | 18.859 | - | 335750000 | new |
+| ffi/struct_sum | 9.392 | 16.996 | +81.0% | 1200000000000 | REGRESSION |
+
+Baseline-only benchmarks (not measured in this run): algorithms/comparator_sort, algorithms/fib, algorithms/matmul, algorithms/quicksort, algorithms/search, algorithms/sieve, bit/hex, bit/mix, bit/shift, call/pcall, call/tailcall, call/vararg, closure/iterator, closure/upvalue, conv/tonumber, conv/tostring, coroutine/resume, coroutine/wrap, iter/ipairs, iter/next, iter/pairs, math/clamp, math/round, math/sqrt, numeric/bit_mix, numeric/float_mix, numeric/int_sum, oop/arith, oop/chain, oop/method, pattern/gmatch, pattern/gsub, pattern/match, strfast/byte, strfast/char, strfast/rep, strfast/sub, string/concat, string/find, string/format, strops/lower, strops/reverse, strops/upper, table/alloc_sum, table/array_sum, table/hash_sum, table/insert_remove
+
+Baseline comparison FAILED: 2 regression(s) or checksum change(s).
+
+## Phase 15: FFI Memory & Allocation Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+The FFI family only timed two things: struct field access through an array
+element (`ffi/struct_sum`) and a `ffi.C.memcpy` library call (`ffi/memcpy`).
+That leaves the FFI paths real programs use most of the time untimed and
+untrace-checked:
+
+* `ffi.cast` on a byte buffer plus typed pointer indexing (`lj_crecord.c`
+  `cdata_index`, which lowers to `IR_XLOAD`/`IR_XSTORE` with a `CONV` and no
+  Lua table involved),
+* `ffi.new` on every loop step, i.e. the per-call cdata allocation path
+  (`IR_CNEW`) rather than an element of a pre-allocated array — the allocation
+  that shows up in parsers, FFI-backed records and C interop,
+* `ffi.string`, the C buffer -> Lua string copy (`IR_XSNEW`), which is how a
+  traced loop turns foreign memory back into an interned Lua string.
+
+The question "does the FFI really compile inside a trace?" was unanswered for
+all three: no workload ever recorded `IR_CNEW` or `IR_XSNEW`.
+
+### New workloads in `bench/lib/ffi.lua` and `bench/ffi.lua`
+
+All three are exact-integer loops with closed-form checksums, so the test can
+recompute them with plain arithmetic (no ffi call in the model):
+
+| Benchmark | Workload | Checksum |
+| --- | --- | --- |
+| `ffi/cast` | 100 x 200000 read-modify-write steps over an `int32_t *` cast onto a byte buffer | 2000980000000 |
+| `ffi/alloc` | 60 x 200000 `ffi.new("bench_pair")` allocations, both fields written and read back | 2400024000000 |
+| `ffi/string` | 20 x 100000 `ffi.string(buf + (i % 16), 16)` copies, first and last byte summed | 335750000 |
+
+`cast_rounds` reads each element before incrementing it, so the checksum
+depends on the read-then-store order (`rounds*n(n-1)/2 + n*rounds(rounds-1)/2`).
+`alloc_rounds` sums `i + (i + 1)` per step (`rounds*n*(n+2)`), which only holds
+if every step really allocates a fresh struct (a hoisted or shared allocation
+would change nothing, so the counting-`ffi.new` wrapper in the test pins that
+instead). `string_rounds` copies a 16-byte window whose start is `i % 16` out of
+a 64-byte buffer filled with `65 + (k % 26)`; window starts above 10 cross the
+26-letter wrap, which is exactly what makes the "naive no-wrap" model
+(161 + 2m) disagree — pinned in the test so a "simplification" of the buffer
+cannot silently stop exercising the copy.
+
+Medians across three filtered 5-run reports: `ffi/cast` 19.16/19.21/19.30 ms,
+`ffi/alloc` 22.37/22.42/22.43 ms, `ffi/string` 19.35/18.73/18.70 ms (this host;
+see the host note below).
+
+### Trace diagnostics: 14 traces / 9 root loops / zero aborts in 25/25 processes
+
+`-jv` records exactly **14 traces, 9 root loop traces and 5 side traces, with
+0 aborts in 25/25** fresh processes. The per-workload split, pinned by the gate:
+
+| Workload | Root loops | Side traces | Trace lines |
+| --- | ---: | ---: | --- |
+| struct_sum | 2 (store, load) | 2 | `ffi.lua:38`, `:42` |
+| memcpy | 2 (fill, copy) | 0 | `ffi.lua:50`, `:51` |
+| cast | 2 (fill, read-modify-write) | 1 | `ffi.lua:65`, `:68` |
+| alloc | 1 (allocation loop) | 1 | `ffi.lua:82` |
+| string | 2 (fill, copy) | 1 | `ffi.lua:100`, `:103` |
+
+`-jdump=i` confirms all three new lowerings:
+
+```
+TRACE 7/8 (cast_rounds)
+0010    int XLOAD  0009            <- typed pointer read through the cast
+0013    int XSTORE 0009  0012      <- typed pointer write, no table store
+
+TRACE 10 (alloc_rounds)
+0010 >  p64 HREFK  0009  "new"
+0013 }  cdt CNEW   +106            <- the ffi.new allocation inside the trace
+0017 }  int XSTORE 0016  +0        <- field writes straight into the cdata
+0018 }  int XSTORE 0014  0003
+
+TRACE 13 (string_rounds)
+0020 >  fun EQ     0011  ffi.string
+0021    str XSNEW  0018  +16      <- 16-byte copy out of the char buffer
+0022    int FLOAD  0021  str.len
+0040    u8  XLOAD  0039  R        <- t:byte(1) reads the copied string
+0048    u8  XLOAD  0047  R        <- t:byte(-1)
+```
+
+No `NYI` fallback, no `jit.off`, no allowlist entry: the three paths record as
+ordinary traces with `IR_CNEW`, `IR_XSNEW` and `IR_XLOAD`/`IR_XSTORE`.
+
+### A rejected variant: pointer advance over an array cdata
+
+The obvious "walk the pointer" rewrite (`local p = ip; p = p + 1`) was measured
+in two shapes and only one is clean:
+
+* **array cdata** (`local p = buf` where `buf` is `int32_t[?]`, then
+  `p = p + 1`): **4 `guard would always fail` aborts plus one `fallback to
+  interpreter` trace per process** (3/3 processes), because every iteration
+  re-derives a pointer from the array cdata and the recorded ctype guard cannot
+  hold for the next iteration;
+* **cast pointer** (`ffi.cast("int32_t *", buf)`, then `p = p + 1`): clean, but
+  it is the same lowering as the `ip[i]` shape, so it buys nothing.
+
+The array-cdata shape is rejected for the suite: it runs at the same speed
+(2.29-2.56 ms vs 2.30-2.31 ms for 2 M steps), so it would only add a new abort
+family to the health gate. `bench/lib/ffi.lua` casts first for that reason.
+
+### New coverage in `test/regression/tests/test_ffi.lua` (24 -> 62 assertions)
+
+* Models built from plain arithmetic over the documented loops (triangular
+  sums, `rounds*n*(n+2)` and the per-window byte sum), never from ffi calls, so
+  a changed workload cannot make the model agree with it.
+* Pinned small values including every zero-round / zero-element edge, the
+  read-before-store order pin (`cast_rounds(2, 2) = 4`, not 3), and the
+  alphabet-wrap pin (`string_rounds(1, 16) = 2686` vs the naive no-wrap 2736).
+* A `rounds = 0..5` x `n = 0..40` grid against the three models.
+* JIT/interpreter parity at fully traced sizes (`5 x 20000`, `5 x 2000`,
+  `5 x 20000`) plus `assert_traced` for all three drivers.
+* Counting wrappers around `ffi.cast` / `ffi.new` / `ffi.string` that keep the
+  results and observe exactly 1 cast, 10 allocations and 10 string copies, so
+  the allocation and copy paths cannot be optimized away or hoisted.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `cast_rounds` drops the increment | pin `cast_rounds(1, 2)` and the grid |
+| `cast_rounds` fills with 0 instead of `i` | pin `cast_rounds(1, 2)` |
+| `ffi.string` window 16 -> 15 | pin `string_rounds(1, 1)` and the grid |
+| `string_rounds` drops `t:byte(-1)` | pin `string_rounds(1, 1)` |
+| `alloc_rounds` writes `y = i + 2` | pin `alloc_rounds(1, 1)` |
+| gate checksum for `ffi/cast` changed | "checksum for ffi/cast" |
+| `ffi/alloc` `b.run` removed | "reports every expected benchmark" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now pins the three new checksums,
+expects **five** `ffi.lua` benchmarks with a trace ceiling of 18, and asserts
+the exact "9 root loop traces / 14 traces" shape, so a workload whose FFI path
+fell back to an interpreted call cannot hide behind the file total
+(164 -> 169 assertions). The five benchmark checksums were cross-checked by
+running the file in `BENCH_DISCOVER=1` mode and diffing against the closed
+forms before they were pinned.
+
+### Host note
+
+The Phase 13/14 hardware mismatch is still present: the appended filtered
+report re-measures the two pre-existing rows on this (1.8-2.2x slower) host, so
+`ffi/memcpy` and `ffi/struct_sum` show up as `+109.6%` / `+81.0%` against the
+last recorded values while the three new rows are marked `new`. Absolute
+numbers for the new workloads are therefore only comparable to future runs on
+the same machine; the trace counts, abort count and checksums are
+host-independent and are what the gate enforces.
+
+### Verification
+
+* `./check.sh` passes: 29 regression files / 1152 assertions (was 1109;
+  `test_ffi.lua` 24 -> 62, the gate 164 -> 169), the unchanged unit suite
+  (101 assertions) and the external corpus (505/508, 3 known failures).
+* Trace stability: 14 traces / 9 root loops / 0 aborts in 25/25 fresh processes.
+* Bench inventory: 16 files / 52 benchmarks (was 49); the filtered appended
+  report adds only the five `ffi/*` rows.
