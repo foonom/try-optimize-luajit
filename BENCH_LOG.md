@@ -897,3 +897,42 @@ parity checks are unchanged; only the comments were updated to match the new
 stack semantics (sorted/reverse input now produces the deepest pending-range
 stack, `organ_pipe` the smallest). The regression suite is 5 files /
 127 assertions.
+
+
+
+## Numeric benchmark parity coverage (2026-12-10)
+
+First slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The benchmark hot loops moved from `bench/numeric.lua`
+into `bench/lib/numeric.lua`, and `bench/numeric.lua` is now a thin caller of
+`numeric.int_sum`, `numeric.float_mix` and `numeric.bit_mix` at the original
+sizes. This follows the sieve/quicksort/binary-search pattern: the regression
+test loads the exact module the benchmark times instead of a re-typed copy.
+
+- All three benchmark checksums are unchanged
+  (`400000020000000`, `125000011250000`, `377065184`).
+- `luajit -jv bench/numeric.lua` records exactly three root loop traces
+  (`numeric.lua:17`, `:26`, `:37` in the module), one per workload, with no
+  aborts. That is the same shape as before the move; the health gate's
+  `numeric.lua` ceiling of 12 traces and zero-abort rule still hold.
+- Runtime is unchanged within run-to-run noise (one `RUNS=5` sample of
+  `bench/numeric.lua`: 21.9 / 24.6 / 26.4 ms for `int_sum` / `float_mix` /
+  `bit_mix`, matching the pre-move sample).
+
+### New `test/regression/tests/test_numeric.lua` (25 assertions)
+
+- `int_sum`: pins `n = 0, 1, 2, 10, 1000` and cross-checks every `n <= 200`
+  against the closed form `n * (n + 1)`.
+- `float_mix`: cross-checks every `n <= 200` against the exact closed form
+  `floor(0.25n + 0.3125n(n+1))` (all terms are dyadic at these sizes, so the
+  comparison is exact) and pins `n = 1000`.
+- `bit_mix`: pins prefixes at `n = 0, 1, 2, 3, 10, 100, 1000, 2000` against
+  values produced by an independent Python 32-bit rotate/xor/mask reference,
+  which catches a wrong rotation direction or a missing final mask.
+- JIT/interpreter parity via `h.jit_consistent` at `n = 20000` for all three
+  loops, and `h.assert_traced` for each loop so the parity comparison cannot
+  silently run only in the interpreter.
+
+`./check.sh` now runs 6 regression files / 152 assertions. The remaining
+families (table, string, coroutine, ffi) are split into per-family subtasks in
+`TASKS.md`.
