@@ -4277,3 +4277,171 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 20: String Buffer Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+By Phase 19 the benchmark suite timed every recorded fast-function family in
+`src/lj_ffrecord.c` except one: the "String buffer methods" section. The suite
+never loaded `require("string.buffer")`, LuaJIT 2.1's serialization buffer, so
+the whole `recff_buffer_method_*` set was untimed and trace-unchecked even
+though it is the module real code uses for building output without allocating a
+Lua string per append.
+
+It is also structurally different from every earlier family: the buffer is a
+userdata with a protected metatable (`__metatable = "buffer"`), its methods are
+recorded as `HREFK`-guarded method lookups plus `BUFHDR`/`BUFPUT` writes into a
+growing buffer, and `#buf` is the `__len` fast function rather than a plain
+length read. That covers three separate lowerings:
+
+* `recff_buffer_method_put`: `IR_TOSTR` + `IR_BUFPUT` per argument, then
+  `IR_USE`;
+* `recff_buffer_method___len` (the `#buf` read): `FLOAD sbuf.r`,
+  `FLOAD sbuf.w`, `SUB` — no call;
+* `recff_buffer_method_get`: `IR_MIN` over the unread length, `IR_XSNEW` for the
+  chunk string and the `FSTORE` that advances `sbuf.r`;
+* `recff_buffer_method_putf` -> `recff_format` with the sbufx flag, i.e. the
+  buffer's own format path (literal `IR_BUFPUT`s plus `lj_strfmt_putfnum`)
+  instead of `string.format`'s allocating `IR_BUFSTR` path.
+
+### New workloads in `bench/lib/buffer.lua` and `bench/buffer.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `buffer/put` | 2000 rounds x 2800 `buf:put(i)` + `#buf` per step | 26178776000 |
+| `buffer/get` | 4000 rounds of fill 4000 bytes, drain in 4-byte `buf:get(4)` chunks | 412000000 |
+| `buffer/putf` | 1000 rounds x 800 `buf:putf("%d,%s,%.1f;", i, "x", i * 0.5)` | 3608759000 |
+
+Sizes are chosen for the usual 18-20 ms band on this host. The buffer object is
+created inside each driver, so one benchmark call is one independent run
+(warm-up and timed calls both produce the same checksum).
+
+The `get` driver documents a real quirk it depends on: `get(n)` of an empty
+buffer returns `""`, never `nil`, so the drain loop stops on `#c == 0`. A
+`get(nil)` rewrite would return the whole 4000-byte payload once (a checksum of
+4097 per round instead of 103000), which the regression test pins.
+
+Checksums are exact closed forms over the documented record lengths:
+
+* `put`: per round `sum(prefix(i))` with `prefix(i)` = total decimal digits of
+  `1..i`;
+* `get`: 1000 chunks of `4 + first byte`, alternating `a` (97) and `e` (101) in
+  the `"abcdefgh"` payload, i.e. `500 * 101 + 500 * 105 = 103000` per round;
+* `putf`: per record `digits(i) + digits(floor(i / 2)) + 6` bytes (`%.1f` of
+  `i * 0.5` is always `<floor(i/2)>.<0 or 5>`), summed as running lengths.
+
+### `-jdump=i` evidence
+
+The three lowerings really are compiled (colors stripped, one excerpt per
+driver):
+
+```
+put  0015    p64 BUFHDR 0014  WRITE         get  0015    int MIN    0014  +4
+     0016    str TOSTR  0003  INT                0017    str XSNEW  0011  0015
+     0017 >  p64 BUFPUT 0015  0016                0018    p64 FREF   0001  sbuf.r
+     0019    p64 FLOAD  0004  sbuf.r              0019    p64 FSTORE 0018  0016
+     0020    p64 FLOAD  0004  sbuf.w
+     0022    int CONV   0021  int.i64 none
+
+putf 0018    str TOSTR  0003  INT
+     0019 >  p64 BUFPUT 0017  0018
+     0020 >  p64 BUFPUT 0019  ",x,"
+     0023 >  p64 CALLL  lj_strfmt_putfnum  (0020 +33554469 0014)
+     0024 >  p64 BUFPUT 0023  ";"
+```
+
+`put` shows `TOSTR` + `BUFPUT`; the `#buf` read is inlined as the two `sbuf`
+field loads and the `SUB`/`CONV` (a call to `__len` would not appear as IR).
+`get` shows `MIN`/`XSNEW`/`FSTORE sbuf.r`, i.e. the chunk is allocated inside
+the trace and the read pointer advances without a call. `putf` shows the
+buffer-format path: a literal `",x,"` `BUFPUT`, the live `%.1f` number lowered
+to `CALLL lj_strfmt_putfnum`, and the `";"` literal.
+
+### Trace shape: 6 traces / 3 root loops / zero aborts in 25/25 processes
+
+`bench/buffer.lua` records exactly **6 traces, 3 root loop traces and 0 aborts
+in 25/25** fresh `-jv` processes (identical count in every process, so no
+allowlist entry is needed). Each driver is one root loop plus one side trace:
+the `put` and `putf` drivers' `buf:reset()` call and the `get` driver's
+constant-payload `buf:put(fill)` call run once per round and exit the round
+loop. The gate pins both the root count and the exact total.
+
+### New coverage in `test/regression/tests/test_buffer.lua` (80 assertions)
+
+* Pinned small values and the zero-round / zero-element edges for all three
+  drivers (`put_sum(1, 10) = 56`, `putf_sum(1, 10) = 441`,
+  `get_sum(1) = 103000`, ...), including the record-length change at the
+  two-digit boundary (`putf_sum(1, 9) = 360` vs `putf_sum(1, 10) = 441`).
+* A `rounds = 0..3` x `n = 0..40` grid for `put`/`putf` and a `rounds = 0..3`
+  grid for `get`, against models built with division-based digit counts only
+  (no `tostring`, no `string.format`, no buffer calls), so a workload that
+  silently stopped calling the buffer cannot hide behind its own model.
+* Payload pins: 4000 bytes, starts/ends with the 8-byte cycle, and the first
+  bytes of the first two 4-byte chunks are `a` (97) and `e` (101), which is
+  what makes the get model's alternating sum valid.
+* Buffer protocol semantics the drivers rely on: `#buf`/`tostring` of a fresh
+  buffer, `put` appending several arguments (ints and a float) in order,
+  `reset` clearing both pointers and leaving the buffer reusable, `get(n)`
+  returning and consuming exactly `n` unread bytes, `get(0)` consuming
+  nothing, `get(nil)` returning the whole remainder, `get` clamped to the
+  remainder, `get` on an empty buffer returning `""`, and `putf` formatting
+  before and after a reset.
+* JIT/interpreter parity at 3 x 300, 20 rounds and 3 x 200, plus
+  `assert_traced` for all three drivers.
+* Dispatch assertions: the buffer metatable is protected, so the test reaches
+  the real method table with `debug.getmetatable` and wraps `put`, `get`,
+  `putf`, `reset` and `__len`. It then observes `put` 10 times, `reset` 2 times
+  and `#buf` 10 times for `put_sum(2, 5)`, `put` once and `get` 1001 times for
+  `get_sum(1)` (1000 chunks plus the empty read that stops the loop), and
+  `putf` 10 times for `putf_sum(2, 5)`, then restores the table. In the get
+  driver `len_calls` must stay 0: the chunks are plain strings, so `#c` is the
+  primitive string length and never reaches the buffer `__len`.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| dropped `s = s + #buf` from `put_sum` | `put_sum(1, 1) = 1` (got 0), grid |
+| `buf:get(4)` -> `buf:get(nil)` | `get_sum(1) = 103000` (got 4097), grid |
+| `putf` format `%.1f` -> `%d` | `putf_sum(1, 1) = 8` (got 6), grid |
+| `put_sum` rewritten as a digit loop with no buffer | "put_sum calls put once per loop step" (0 vs 10) |
+| payload `string.rep("abcdefgh", 500)` -> 499 copies | payload / `get_sum(1)` pins |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three checksums, expects
+**three** `buffer.lua` benchmarks and nineteen benchmark files, adds a
+`buffer.lua` trace ceiling of 8 and an exact "3 root loops / 6 traces"
+assertion (198 -> 209 assertions). `./check.sh` passes: 32 regression files /
+1471 assertions, unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host is still the slower Phase 13-19 machine, so the appended report is
+filtered to `buffer.lua`. Three filtered 5-sample reports: `buffer/get`
+19.798/19.784/19.968 ms, `buffer/put` 18.595/18.428/18.629 ms, `buffer/putf`
+18.111/18.065/18.184 ms. Checksums and trace counts are host-independent and
+are what the gate enforces.
+
+## Benchmark results (2026-12-10T23:59:04Z)
+
+LuaJIT: `LuaJIT 2.1.1796946738 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| buffer/get | 19.308 | 412000000 |
+| buffer/put | 18.079 | 26178776000 |
+| buffer/putf | 17.734 | 3608759000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| buffer.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

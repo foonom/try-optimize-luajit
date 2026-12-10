@@ -66,6 +66,11 @@
 --     all), so a type() that stopped being folded to a constant, or a
 --     getmetatable/setmetatable lowering that needed a side trace, changes
 --     the total,
+--   * the string-buffer family records one root loop trace per driver (put,
+--     chunked get, formatted putf) plus one side trace per driver for the
+--     reset/fill call, and pins the exact total of six, so a buffer method
+--     that fell back to an interpreted C call cannot hide behind the file
+--     total,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -99,6 +104,9 @@ local EXPECTED = {
   ["bit/hex"] = "54308910816",
   ["bit/mix"] = "343364547264",
   ["bit/shift"] = "126242226395",
+  ["buffer/get"] = "412000000",
+  ["buffer/put"] = "26178776000",
+  ["buffer/putf"] = "3608759000",
   ["call/pcall"] = "23520016800000",
   ["call/tailcall"] = "8640007200000",
   ["call/vararg"] = "46080144000000",
@@ -160,6 +168,7 @@ local EXPECTED = {
 local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["bit.lua"] = { benchmarks = 3, trace_limit = 8 },
+  ["buffer.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["call.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
@@ -225,7 +234,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 18, "bench/ contains the expected eighteen benchmark files")
+h.eq(#files, 19, "bench/ contains the expected nineteen benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -358,6 +367,20 @@ for _, path in ipairs(files) do
         base .. ": each reflection driver records one root loop trace")
       h.eq(traces, 12,
         base .. ": the reflection drivers record three root loops and nine side traces")
+    end
+    if base == "buffer.lua" then
+      -- One root loop trace per driver (put, chunked get, formatted putf) plus
+      -- one side trace each: the put and putf drivers' buf:reset() call and the
+      -- get driver's constant-payload buf:put(fill) call run once per round and
+      -- exit the round loop, so they record as side traces. The exact total of
+      -- six is pinned: a buffer method that stopped being recorded (an
+      -- interpreted C call, e.g. a putf that fell back to string.format) or a
+      -- get that stopped lowering to IR_XSNEW changes the count even when the
+      -- checksum still passes.
+      h.eq(jv.loop_roots(out, "buffer.lua:"), 3,
+        base .. ": each string-buffer driver records one root loop trace")
+      h.eq(traces, 6,
+        base .. ": the string-buffer drivers record three root loops and three side traces")
     end
     if base == "ffi.lua" then
       -- struct_sum records a store and a load loop, memcpy a fill and a copy
