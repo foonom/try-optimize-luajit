@@ -2360,3 +2360,171 @@ side-trace shape described above. (98 -> 108 assertions.)
 - `./check.sh` passes: 24 regression files / 851 assertions (was 23 / 811),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:35:57Z)
+
+LuaJIT: `LuaJIT 2.1.1796941750 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.432 | 963484782 |
+| algorithms/fib | 16.424 | 25000000 |
+| algorithms/matmul | 7.432 | 5212 |
+| algorithms/quicksort | 12.020 | 106426113807872 |
+| algorithms/search | 19.091 | 59994 |
+| algorithms/sieve | 19.265 | 216816 |
+| call/pcall | 10.256 | 23520016800000 |
+| call/tailcall | 8.670 | 8640007200000 |
+| call/vararg | 11.832 | 46080144000000 |
+| closure/iterator | 12.888 | 17280014400000 |
+| closure/upvalue | 10.736 | 24000000 |
+| coroutine/resume | 12.162 | 80000200000 |
+| coroutine/wrap | 12.506 | 320000400000 |
+| ffi/memcpy | 9.844 | 120 |
+| ffi/struct_sum | 9.243 | 1200000000000 |
+| iter/ipairs | 11.183 | 12500012500000 |
+| iter/next | 12.704 | 64000800000 |
+| iter/pairs | 12.287 | 400002000000 |
+| math/clamp | 18.765 | 604800000 |
+| math/round | 18.847 | 96000008000000 |
+| math/sqrt | 21.103 | 5329332000 |
+| numeric/bit_mix | 16.704 | 377065184 |
+| numeric/float_mix | 10.075 | 125000011250000 |
+| numeric/int_sum | 12.625 | 400000020000000 |
+| oop/arith | 14.969 | 16800000 |
+| oop/chain | 8.023 | 60000000 |
+| oop/method | 10.173 | 46080028800000 |
+| pattern/gmatch | 10.625 | 1200000 |
+| pattern/gsub | 10.860 | 1011850 |
+| pattern/match | 12.015 | 432700 |
+| string/concat | 14.133 | 4735200 |
+| string/find | 10.166 | 12000000 |
+| string/format | 15.844 | 3866680 |
+| table/alloc_sum | 24.420 | 2000040000000 |
+| table/array_sum | 13.538 | 200010000000 |
+| table/hash_sum | 27.393 | 800400000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 6 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 9: Library Fast-Function Coverage (2026-12-10)
+
+### New `bench/math.lua` family
+
+The numeric family only times plain arithmetic, and the pattern/string/iter
+families enter their library code through generic C calls or the iterator fast
+paths. The recorder's *math* fast functions (`src/lj_ffrecord.c`, "Math library
+fast functions") had no timed workload at all, even though they are the path
+that turns a library call into a single IR operation instead of a call:
+
+* `math.floor` / `math.ceil` -> `IR_FPMATH` floor/ceil plus the guarded int
+  narrowing in `recff_math_round`,
+* `math.min` / `math.max` -> `IR_MIN` / `IR_MAX`, folded over every argument by
+  `recff_math_minmax`,
+* `math.abs` -> `IR_ABS`, `math.sqrt` -> `IR_FPMATH` sqrt.
+
+`bench/lib/math.lua` holds the workloads (the sieve/quicksort/... pattern, so
+the regression test runs the benchmark's exact code). Each driver is one flat
+loop, the shape the numeric and closure families use:
+
+| Benchmark | Workload | Model | Checksum |
+| --- | --- | --- | ---: |
+| `math/round` | 80 x 200000 steps of `floor(i / 2) + ceil(i / 4)` | integer arithmetic | 96000008000000 |
+| `math/clamp` | 30 x 200000 steps of `min(a, b, 40) + max(a, b, 60)`, `a = i % 100 + 1`, `b = 101 - a` | plain conditionals, period 100 = 10080 | 604800000 |
+| `math/sqrt` | 8 rounds of `floor(sqrt(abs(i % span - (span - 1))))`, `span = 1000 * 1000` | `sum(k * (2k + 1))`, `k = 1 .. 999` | 5329332000 |
+
+The three-argument min/max is not decorative: `min(a, b)` reaches 50, so
+`min(a, b, 40)` clamps, and `max(a, b)` drops to 51, so `max(a, b, 60)` clamps,
+i.e. both arguments of `recff_math_minmax`'s loop are live. In `math/sqrt` every
+value handed to `math.sqrt` is negative before `math.abs`, and `math.floor`
+turns the root back into an integer, so none of the four operations can be
+folded away without changing the checksum. Medians in the report above: round
+18.847 ms, clamp 18.765 ms, sqrt 21.103 ms.
+
+### Trace diagnostics: 3 traces, zero aborts, in 25/25 fresh processes
+
+The file records **exactly 3 traces, 3 root loop traces and 0 aborts in 25/25**
+fresh `-jv` processes: one flat loop per driver with no side traces, so the
+benchmark-suite health gate can pin the exact trace shape. `-jdump=i` confirms
+the fast-function lowering (all guards are on the library function identity, so
+a monkey-patched `math` table would exit the trace):
+
+* `math/round`: `fun EQ math.floor` + `num FPMATH floor`, then `fun EQ math.ceil`
+  + `num FPMATH ceil`,
+* `math/clamp`: `fun EQ math.min` + `int MIN`/`int MIN +40` and `fun EQ math.max`
+  + `int MAX`/`int MAX +60` (integer specialization, third argument folded on
+  top of the first two),
+* `math/sqrt`: `fun EQ math.abs` + `num ABS`, `fun EQ math.sqrt` +
+  `num FPMATH sqrt`, `fun EQ math.floor` + `num FPMATH floor`.
+
+No new abort family, no `jit.off` fallback, no allowlist entry.
+
+### New `test/regression/tests/test_math.lua` (33 assertions)
+
+- pinned small values and the zero-round / no-iteration edges for all three
+  drivers, including the clamp period boundary (`clamp_sum(1, 50) = 5039`, i.e.
+  5050 minus the eleven clamped steps) and the sqrt mirror pins
+  (`sqrt_sum(1, 2) = 3`, `1, 3 = 13`),
+- a `rounds = 0..5` x `n = 0..40` model grid for rounding and clamping and a
+  `rounds = 0..5` x `m = 0..12` grid for the sqrt driver, where the models use
+  integer arithmetic (`(i - i % 2) / 2`, `(i + 3 - (i + 3) % 4) / 4`), plain
+  conditionals and the `k * (2k + 1)` count - never `math.floor`/`math.ceil`/
+  `math.min`/`math.max`/`math.sqrt` themselves,
+- sensitivity assertions (`round_sum(1, 5) = 12`, not the plain 15;
+  `clamp_sum(1, 50)` is not the unclamped 5050; `sqrt_sum(1, 4) = 34`),
+- JIT/interpreter parity at 5 x 20000 (round, clamp) and 3 x 300 (sqrt), plus
+  `assert_traced` for all three drivers.
+
+Mutation checks (all reverted, each caught by a pinned value):
+
+| Mutation | Caught by |
+| --- | --- |
+| `math.floor` -> `math.ceil` in the rounding driver | pin 3 (1 vs 2) |
+| `math.min` -> `math.max` | pin 9 (101 vs 198) |
+| drop the `40` clamp from `math.min` | pin 11 (5039 vs 5104) |
+| drop the `60` clamp from `math.max` | pin 11 (5039 vs 4985) |
+| drop `math.sqrt` | pin 16 (3 vs 6) |
+| drop `math.abs` (sqrt of a negative) | pin 16 (3 vs nan) |
+| `math.floor` -> `math.ceil` around the root | pin 16 (3 vs 5) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **twelve** benchmark
+files and 36 benchmarks, pins the three new checksums, gives `math.lua`
+`benchmarks = 3` and `trace_limit = 8` (stable count 3), and asserts the exact
+"3 root loop traces" shape, so a driver that stopped being compiled or needed a
+side trace fails the gate. (108 -> 118 assertions.)
+
+### Verification
+
+- No existing workload changed: every checksum in the appended report is
+  identical to the previous one, and the whole-suite `-jv` counts are unchanged
+  (algorithms 71, call 6, closure 6-7, coroutine 9, ffi 6, iter 13, numeric 3,
+  oop 6, pattern 14, string 8, table 12 traces, all 0 aborts); `math.lua` adds 3.
+- The fresh report appended above was recorded with the same 5-sample median
+  method; that run was faster overall than the previous one (e.g.
+  `algorithms/fib` 41.1 -> 16.4 ms), so absolute medians are only comparable
+  within a report.
+- `./check.sh` passes: 25 regression files / 894 assertions (was 24 / 851 at the
+  Phase 8 commit, plus 33 new and 10 gate assertions), plus the unchanged unit
+  suite (101 assertions) and external corpus (505/508, 3 known failures).

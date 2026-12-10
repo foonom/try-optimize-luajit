@@ -30,6 +30,9 @@
 --   * the closure family records a root loop trace for its upvalue counter,
 --     for the array builder and for its Lua-iterator for-in, so the closure
 --     body and the generic-for call path cannot silently become interpreted,
+--   * the math family records one root loop trace per driver (floor/ceil,
+--     three-argument min/max and abs/sqrt), so the fast-function lowering
+--     cannot silently fall back to an interpreted call,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -72,6 +75,9 @@ local EXPECTED = {
   ["iter/ipairs"] = "12500012500000",
   ["iter/next"] = "64000800000",
   ["iter/pairs"] = "400002000000",
+  ["math/clamp"] = "604800000",
+  ["math/round"] = "96000008000000",
+  ["math/sqrt"] = "5329332000",
   ["numeric/bit_mix"] = "377065184",
   ["numeric/float_mix"] = "125000011250000",
   ["numeric/int_sum"] = "400000020000000",
@@ -98,6 +104,7 @@ local FILES = {
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
+  ["math.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -152,7 +159,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 11, "bench/ contains the expected eleven benchmark files")
+h.eq(#files, 12, "bench/ contains the expected twelve benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -190,6 +197,13 @@ for _, path in ipairs(files) do
       -- an extra root trace from a nested hot loop comes in over.
       h.eq(jv.loop_roots(out, "iter.lua:"), 5,
         base .. ": both build loops and all three iteration drivers record root loop traces")
+    end
+    if base == "math.lua" then
+      -- One root loop trace per driver, and nothing else: each flat loop is a
+      -- single trace, so a driver that fell back to an interpreted call (or
+      -- needed a side trace) is caught by the exact count.
+      h.eq(jv.loop_roots(out, "math.lua:"), 3,
+        base .. ": each fast-function driver records one root loop trace")
     end
     if base == "call.lua" then
       -- The vararg and pcall drivers record one root loop trace each; the
