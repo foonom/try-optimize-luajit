@@ -10,4 +10,4 @@ Incrementally optimize LuaJIT (`src/`) while maintaining a comprehensive unit te
 4. Never commit build artifacts (`*.o`, `*.a`, `*.so`, `src/luajit`, `src/minilua`, `src/buildvm`).
 5. Every optimization or bug fix must be paired with a deterministic regression test in `test/regression/`.
 6. Never mark a task `[x]` or commit broken code unless `./check.sh` exits `0`.
-7. Commit each code edit with a clear message before exiting or continuing.
+7. Commit and push each code edit with a clear message before exiting or continuing.
