@@ -61,8 +61,9 @@ Shared helpers live in `test/regression/lib/harness.lua`, which reuses
 | --- | --- | --- |
 | `test_jit_core.lua` | JIT/interpreter parity for integer and float loops, `bit.*`, string building, table insert/lookup/delete, loop edge cases; verifies the integer loop is actually traced | 7 |
 | `test_quicksort.lua` | the benchmark's exact sort (`bench/lib/quicksort.lua`) on random, sorted, reverse-sorted, all-equal and duplicate-heavy arrays; empty/single/two-element and sub-range edges; JIT/interpreter parity; verifies a trace is created | 18 |
+| `test_binary_search.lua` | the benchmark's exact search (`bench/lib/binary_search.lua`): hits at both ends and the middle, misses below/above the range and in a hole, empty array, default `#t` bound; `count` against a linear scan and the interpreter; benchmark checksum; verifies traces are created | 14 |
 
-Baseline total: **2 files, 25 assertions, all passing**.
+Baseline total: **3 files, 39 assertions, all passing**.
 
 ## Benchmarks
 
@@ -284,3 +285,69 @@ checks random, sorted, reverse-sorted, all-equal and duplicate-heavy arrays
 against `table.sort`, covers empty/single/two-element arrays and a sub-range,
 asserts JIT/interpreter parity for every shape, and verifies the sort actually
 creates a trace.
+
+## Phase 2 optimization 2: binary search root trace (2026-12-10)
+
+Change: `search_count` in `bench/algorithms.lua` ran the search in a `while`
+loop **inside** a `for i = 1, searches` driver. The recorder made the counted
+`for` the root trace and then aborted it once per run with
+`inner loop in root trace` when it reached the nested search loop.
+
+The workload now lives in `bench/lib/binary_search.lua` (shared with the
+regression suite). Queries are driven by a tail-recursive helper that has **no
+enclosing loop**, and the search `while` loop is inline in that helper, so it
+records as the root trace itself:
+
+```lua
+local function search_queries(t, i, searches, modulus, n, hits)
+  if i > searches then return hits end
+  ...
+  while lo <= hi do ... end          -- root trace, side exits at the branches
+  return search_queries(t, i + 1, searches, modulus, n, hits)
+end
+```
+
+The tail call keeps the driver stack-constant for 120,000 queries. `M.search`
+remains the plain reusable lookup; the test checks the duplicated inlined logic
+against it.
+
+### Result: trace shape and aborts
+
+`luajit -jv bench/algorithms.lua`, five consecutive runs:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| `algorithms.lua` traces | 165 | 165, 165, 168, 165, 165 |
+| `algorithms.lua` aborts | 1 (`inner loop in root trace` at search loop) | **0, 0, 0, 0, 0** |
+| search trace shape | aborted inside the driver `for` | root `loop` at `binary_search.lua:33` plus side exits `:37/:39/:44` |
+
+With this change every `bench/*.lua` file records **zero aborted trace
+recordings** (`./bench/run_bench.sh` prints "No aborted trace recordings"), so
+from here on any abort in a benchmark run is a regression signal rather than
+expected noise.
+
+### Result: runtime
+
+This is a diagnostics fix, not a speedup. The full `RUNS=5` report this day put
+`algorithms/search` at **15.654 ms**, but the same report also shows large
+machine-level drift on untouched benchmarks (sieve 27.1 -> 35.3 ms, matmul
+13.7 -> 9.9 ms), so the earlier 21.311 ms baseline is not comparable.
+
+A direct interleaved comparison in one process (old `for`-driven `search_count`
+vs new tail-recursive `count`, `n = 10000`, `searches = 120000`, 10 timed calls
+each, three separate processes) shows parity:
+
+| Process | Old median (ms) | New median (ms) |
+| --- | ---: | ---: |
+| 1 | 15.521 | 15.693 |
+| 2 | 15.532 | 15.590 |
+| 3 | 15.431 | 15.707 |
+
+So the value is the clean, abort-free trace baseline, not wall-clock gains.
+
+Regression coverage: `test/regression/tests/test_binary_search.lua`
+(14 assertions) checks `search` hits at the first/last/middle element, misses
+below the range, above the range and in a hole, the empty array and the default
+`#t` bound; compares `count` with a naive linear scan and with the interpreter
+(`h.jit_consistent`); pins the benchmark checksum (`59994`); and requires that
+both `count` and `search` actually compile.
