@@ -35,6 +35,9 @@
 --     cannot silently fall back to an interpreted call,
 --   * the string fast-function family records one root loop trace per driver
 --     (byte, char, sub, rep) for the same reason,
+--   * the conversion family records one root loop trace per driver (tostring
+--     and tonumber) and no side traces, so a conversion that silently fell
+--     back to an interpreted C call is caught,
 --   * the table family records a root loop trace for every workload loop,
 --     including the table.insert push and table.remove drain loops, so the
 --     table-library fast function and the traced library function cannot
@@ -74,6 +77,8 @@ local EXPECTED = {
   ["call/vararg"] = "46080144000000",
   ["closure/iterator"] = "17280014400000",
   ["closure/upvalue"] = "24000000",
+  ["conv/tonumber"] = "450001500000",
+  ["conv/tostring"] = "1688895",
   ["coroutine/resume"] = "80000200000",
   ["coroutine/wrap"] = "320000400000",
   ["ffi/memcpy"] = "120",
@@ -112,6 +117,7 @@ local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["call.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
+  ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -171,7 +177,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 13, "bench/ contains the expected thirteen benchmark files")
+h.eq(#files, 14, "bench/ contains the expected fourteen benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -239,6 +245,16 @@ for _, path in ipairs(files) do
         base .. ": the vararg and pcall drivers record root loop traces")
       h.eq(jv.tail_roots(out, "call.lua:"), 1,
         base .. ": the tail-call driver records a tail-recursion root trace")
+    end
+    if base == "conv.lua" then
+      -- One root loop trace per driver, and nothing else: both conversions are
+      -- flat loops, so a driver that fell back to an interpreted C call (or
+      -- needed a side trace, e.g. a non-constant conversion argument) is caught
+      -- by the exact count.
+      h.eq(jv.loop_roots(out, "conv.lua:"), 2,
+        base .. ": the tostring and tonumber drivers record one root loop trace each")
+      h.eq(traces, 2,
+        base .. ": the conversion drivers record exactly two traces and no side traces")
     end
     if base == "table.lua" then
       -- array_sum and hash_sum each record two root loop traces (their store

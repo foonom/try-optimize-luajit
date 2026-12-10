@@ -2874,3 +2874,253 @@ stops being traced cannot hide behind the file total. (130 -> 132 assertions.)
 - `./check.sh` passes: 26 regression files / 958 assertions (was 26 / 942;
   `test_table.lua` 26 -> 40, the gate 130 -> 132), plus the unchanged unit
   suite (101 assertions) and external corpus (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:53:51Z)
+
+LuaJIT: `LuaJIT 2.1.1796943018 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.572 | 963484782 |
+| algorithms/fib | 16.417 | 25000000 |
+| algorithms/matmul | 7.145 | 5212 |
+| algorithms/quicksort | 12.040 | 106426113807872 |
+| algorithms/search | 19.090 | 59994 |
+| algorithms/sieve | 20.906 | 216816 |
+| call/pcall | 10.396 | 23520016800000 |
+| call/tailcall | 8.831 | 8640007200000 |
+| call/vararg | 11.777 | 46080144000000 |
+| closure/iterator | 12.976 | 17280014400000 |
+| closure/upvalue | 10.733 | 24000000 |
+| conv/tonumber | 20.413 | 450001500000 |
+| conv/tostring | 18.737 | 1688895 |
+| coroutine/resume | 12.014 | 80000200000 |
+| coroutine/wrap | 12.455 | 320000400000 |
+| ffi/memcpy | 9.836 | 120 |
+| ffi/struct_sum | 9.392 | 1200000000000 |
+| iter/ipairs | 11.392 | 12500012500000 |
+| iter/next | 12.896 | 64000800000 |
+| iter/pairs | 12.355 | 400002000000 |
+| math/clamp | 18.760 | 604800000 |
+| math/round | 18.827 | 96000008000000 |
+| math/sqrt | 21.040 | 5329332000 |
+| numeric/bit_mix | 16.753 | 377065184 |
+| numeric/float_mix | 10.082 | 125000011250000 |
+| numeric/int_sum | 12.593 | 400000020000000 |
+| oop/arith | 15.003 | 16800000 |
+| oop/chain | 8.039 | 60000000 |
+| oop/method | 10.167 | 46080028800000 |
+| pattern/gmatch | 10.558 | 1200000 |
+| pattern/gsub | 10.937 | 1011850 |
+| pattern/match | 12.083 | 432700 |
+| strfast/byte | 18.855 | 2970000000 |
+| strfast/char | 17.292 | 253499944 |
+| strfast/rep | 20.528 | 20400000 |
+| strfast/sub | 18.481 | 311999980 |
+| string/concat | 14.269 | 4735200 |
+| string/find | 10.373 | 12000000 |
+| string/format | 16.098 | 3866680 |
+| table/alloc_sum | 24.437 | 2000040000000 |
+| table/array_sum | 13.587 | 200010000000 |
+| table/hash_sum | 27.869 | 800400000 |
+| table/insert_remove | 23.295 | 360018000200000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| conv.lua | 2 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| strfast.lua | 7 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 19 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| algorithms/comparator_sort | 12.888 | 12.572 | -2.5% | 963484782 | ok |
+| algorithms/fib | 17.204 | 16.417 | -4.6% | 25000000 | ok |
+| algorithms/matmul | 7.441 | 7.145 | -4.0% | 5212 | ok |
+| algorithms/quicksort | 12.724 | 12.040 | -5.4% | 106426113807872 | ok |
+| algorithms/search | 19.722 | 19.090 | -3.2% | 59994 | ok |
+| algorithms/sieve | 20.781 | 20.906 | +0.6% | 216816 | ok |
+| call/pcall | 10.571 | 10.396 | -1.7% | 23520016800000 | ok |
+| call/tailcall | 8.973 | 8.831 | -1.6% | 8640007200000 | ok |
+| call/vararg | 12.364 | 11.777 | -4.7% | 46080144000000 | ok |
+| closure/iterator | 13.504 | 12.976 | -3.9% | 17280014400000 | ok |
+| closure/upvalue | 11.267 | 10.733 | -4.7% | 24000000 | ok |
+| conv/tonumber | - | 20.413 | - | 450001500000 | new |
+| conv/tostring | - | 18.737 | - | 1688895 | new |
+| coroutine/resume | 12.488 | 12.014 | -3.8% | 80000200000 | ok |
+| coroutine/wrap | 12.989 | 12.455 | -4.1% | 320000400000 | ok |
+| ffi/memcpy | 9.915 | 9.836 | -0.8% | 120 | ok |
+| ffi/struct_sum | 9.480 | 9.392 | -0.9% | 1200000000000 | ok |
+| iter/ipairs | 11.752 | 11.392 | -3.1% | 12500012500000 | ok |
+| iter/next | 13.374 | 12.896 | -3.6% | 64000800000 | ok |
+| iter/pairs | 13.023 | 12.355 | -5.1% | 400002000000 | ok |
+| math/clamp | 19.576 | 18.760 | -4.2% | 604800000 | ok |
+| math/round | 19.336 | 18.827 | -2.6% | 96000008000000 | ok |
+| math/sqrt | 21.621 | 21.040 | -2.7% | 5329332000 | ok |
+| numeric/bit_mix | 17.349 | 16.753 | -3.4% | 377065184 | ok |
+| numeric/float_mix | 10.474 | 10.082 | -3.7% | 125000011250000 | ok |
+| numeric/int_sum | 13.133 | 12.593 | -4.1% | 400000020000000 | ok |
+| oop/arith | 15.213 | 15.003 | -1.4% | 16800000 | ok |
+| oop/chain | 8.152 | 8.039 | -1.4% | 60000000 | ok |
+| oop/method | 10.296 | 10.167 | -1.3% | 46080028800000 | ok |
+| pattern/gmatch | 11.014 | 10.558 | -4.1% | 1200000 | ok |
+| pattern/gsub | 11.444 | 10.937 | -4.4% | 1011850 | ok |
+| pattern/match | 12.490 | 12.083 | -3.3% | 432700 | ok |
+| strfast/byte | 18.875 | 18.855 | -0.1% | 2970000000 | ok |
+| strfast/char | 16.784 | 17.292 | +3.0% | 253499944 | ok |
+| strfast/rep | 20.526 | 20.528 | +0.0% | 20400000 | ok |
+| strfast/sub | 18.315 | 18.481 | +0.9% | 311999980 | ok |
+| string/concat | 14.006 | 14.269 | +1.9% | 4735200 | ok |
+| string/find | 10.183 | 10.373 | +1.9% | 12000000 | ok |
+| string/format | 15.925 | 16.098 | +1.1% | 3866680 | ok |
+| table/alloc_sum | 24.585 | 24.437 | -0.6% | 2000040000000 | ok |
+| table/array_sum | 13.614 | 13.587 | -0.2% | 200010000000 | ok |
+| table/hash_sum | 28.086 | 27.869 | -0.8% | 800400000 | ok |
+| table/insert_remove | 23.489 | 23.295 | -0.8% | 360018000200000 | ok |
+
+Baseline comparison passed.
+
+## Phase 12: Conversion Fast-Function Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+Every family so far times arithmetic, table/iterator walks, or library calls
+that the recorder lowers to a fixed fast function. The two number/string
+conversions were never timed or trace-checked, although they are two distinct
+recorder paths in `src/lj_ffrecord.c` (see "Conversion library fast
+functions"):
+
+* `tostring(number)` (`recff_tostring`) emits `IR_TOSTR`, i.e. `lj_strfmt`'s
+  number formatting and a string allocation happen *inside* the trace, after a
+  guard on the `tostring` function object,
+* `tonumber(string)` (`recff_tonumber`) emits `IR_STRTO`, i.e. the string scan
+  that turns a runtime string back into a number. The recorded string only
+  fixes the parse; the conversion itself is in the trace.
+
+Both are used by ordinary code (logging, serialization, config parsing), and
+both mix a library fast function with string allocation/scanning, which no
+other family does.
+
+### New `conv` family
+
+`bench/lib/conv.lua` has two flat loops (`n * rounds` iterations, the shape the
+numeric/math/strfast families use, so each records one root loop trace):
+
+* `M.tostring_sum(rounds, n)` adds the decimal length of every integer in
+  `1 .. n * rounds` (`#tostring(i)`), i.e. `IR_TOSTR` plus a `str.len` load.
+* `M.tonumber_sum(rounds, n)` formats `i`, appends a zero and parses the result
+  back (`tonumber(tostring(i) .. "0")`), so the value really travels through a
+  string and both `IR_TOSTR` and `IR_STRTO` are in the same loop.
+
+`bench/conv.lua` runs them at 3 x 100000 and 2 x 150000: checksums 1688895
+(`sum of digit counts 1..300000`) and 450001500000 (`10 * sum(1..300000)`),
+both exact integers far below 2^53. The appended report gives a 18.737 ms
+median for `conv/tostring` and 20.413 ms for `conv/tonumber`; three filtered
+5-sample reports give 18.593 / 18.774 / 18.780 and 20.117 / 20.408 / 20.426 ms,
+so both sit inside the 15-30 ms band.
+
+The appended zero in `tonumber_sum` is deliberate: a plain round trip
+(`tonumber(tostring(i))`) sums to `sum(i)`, which is exactly the value a
+"simplification" to `s + i` would produce, so the checksum could not tell the
+conversion from arithmetic. Appending the zero makes the result 10x the plain
+sum, and a dispatch assertion (below) covers the remaining "same result, no
+call" rewrite.
+
+### Trace diagnostics: 2 traces / 2 root loops / zero aborts in 25/25 processes
+
+`-jv` records **exactly 2 traces, both root loop traces, and 0 aborts in 25/25
+fresh processes**. `-jdump` confirms the lowering:
+
+```
+TRACE 1 (conv.lua:27, tostring_sum)
+0009 >  p64 HREFK  0008  "tostring" @54
+0010 >  fun HLOAD  0009
+0011 >  fun EQ     0010  tostring
+0012    str TOSTR  0003  INT
+0013    int FLOAD  0012  str.len
+...
+0020    str TOSTR  0017  INT      (inside the loop body)
+0021    int FLOAD  0020  str.len
+
+TRACE 2 (conv.lua:41, tonumber_sum)
+0014    str TOSTR  0003  INT
+0018 >  str BUFSTR 0017  0015     (concat with "0")
+0020 >  num STRTO  0018           (tonumber of the built string)
+...
+0030 >  str BUFSTR 0029  0027
+0031 >  num STRTO  0030
+```
+
+No `NYI` fallback, no `jit.off`, no allowlist entry: both conversions are
+compiled, including the allocation (`TOSTR`/`BUFSTR`) and the scan (`STRTO`).
+
+### New coverage in `test/regression/tests/test_conv.lua` (35 assertions)
+
+* Models that do not call the conversions: `digit_count()` counts decimal
+  digits with repeated integer division (pinned at 1, 9, 10, 999, 1000), and
+  `tonumber_model(rounds, n) = 5 * N * (N + 1)` with `N = n * rounds` is the
+  closed form of `10 * sum(1..N)`.
+* Pinned values and the zero-round / zero-step edges, including the
+  power-of-ten digit boundaries (`tostring_sum(1, 99) = 189`,
+  `tostring_sum(1, 100) = 192`, `tostring_sum(1, 1000) = 2893`) and
+  `tonumber_sum(1, 10) = 550` with an explicit assertion that it is *not* 55.
+* The full `rounds = 0..3` x `n = 0..40` grid for both drivers against those
+  models.
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for both drivers.
+* Dispatch assertions: wrapping the global `tostring` / `tonumber` in counting
+  wrappers must keep the results (5 and 150 at 1 x 5) and must observe exactly
+  one call per loop step, so a rewrite that formats or parses differently (or
+  replaces the conversion with arithmetic) is caught even when the checksum
+  agrees. The wrappers are always restored, and the results are re-checked
+  afterwards.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `tostring(i)` -> `string.format("%d", i)` (same checksum) | dispatch assertion (5 tostring calls vs 0) |
+| `tonumber(tostring(i) .. "0")` -> `10 * i` (same checksum) | dispatch assertion (5 tonumber calls vs 0) |
+| drop the appended `"0"` | pin 16 (`tonumber_sum(1, 1)` 1 vs 10) |
+| `tostring(i)` -> `tostring(i * 10)` | digit grid against the model |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` expects **fourteen** benchmark
+files / 43 benchmarks, pins the two new checksums, gives `conv.lua` a trace
+ceiling of 8 and an exact "2 root loop traces and exactly 2 traces" assertion,
+so a conversion that fell back to an interpreted C call (or needed a side
+trace) cannot hide behind the file total. (132 -> 142 assertions.)
+
+### Verification
+
+* No existing workload changed: the appended report's 41 previous rows are
+  byte-identical in checksum, and `--baseline BENCH_LOG.md` reports every one
+  of them `ok` (largest delta +3.0%, within the 20% tolerance), with the two
+  new rows marked `new`.
+* Trace stability: 2 traces / 2 root loops / 0 aborts in 25/25 fresh
+  processes.
+* `./check.sh` passes: 27 regression files / 1003 assertions (was 26 / 958;
+  `test_conv.lua` 35 new, the gate 132 -> 142), plus the unchanged unit suite
+  (101 assertions) and external corpus (505/508, 3 known failures).
