@@ -44,4 +44,21 @@ function M.alloc_sum(rounds, n)
   return s
 end
 
+-- Grows an array with the simple-push fast function (table.insert(t, v), which
+-- the recorder lowers to an IR_ALEN guard plus an index store) and then drains
+-- it from the end with table.remove(t), which is a Lua-level library function
+-- and is traced into the caller. Each round removes n, n-1, ..., 1, so the
+-- position-weighted total is rounds * sum(i * (n + 1 - i)) = rounds *
+-- n(n + 1)(n + 2)/6. The weight makes the checksum depend on the drain order:
+-- removing from the front instead would give sum(i * i) = n(n + 1)(2n + 1)/6.
+function M.insert_remove(rounds, n)
+  local s = 0
+  for _ = 1, rounds do
+    local t = {}
+    for i = 1, n do table.insert(t, i) end
+    for i = 1, n do s = s + table.remove(t) * i end
+  end
+  return s
+end
+
 return M

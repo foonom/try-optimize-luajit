@@ -2708,3 +2708,169 @@ that stops allocating. (118 -> 130 assertions.)
 - `./check.sh` passes: 26 regression files / 942 assertions (was 25 / 894 at the
   Phase 9 commit, plus 36 new and 12 gate assertions), plus the unchanged unit
   suite (101 assertions) and external corpus (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:49:15Z)
+
+LuaJIT: `LuaJIT 2.1.1796942212 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.888 | 963484782 |
+| algorithms/fib | 17.204 | 25000000 |
+| algorithms/matmul | 7.441 | 5212 |
+| algorithms/quicksort | 12.724 | 106426113807872 |
+| algorithms/search | 19.722 | 59994 |
+| algorithms/sieve | 20.781 | 216816 |
+| call/pcall | 10.571 | 23520016800000 |
+| call/tailcall | 8.973 | 8640007200000 |
+| call/vararg | 12.364 | 46080144000000 |
+| closure/iterator | 13.504 | 17280014400000 |
+| closure/upvalue | 11.267 | 24000000 |
+| coroutine/resume | 12.488 | 80000200000 |
+| coroutine/wrap | 12.989 | 320000400000 |
+| ffi/memcpy | 9.915 | 120 |
+| ffi/struct_sum | 9.480 | 1200000000000 |
+| iter/ipairs | 11.752 | 12500012500000 |
+| iter/next | 13.374 | 64000800000 |
+| iter/pairs | 13.023 | 400002000000 |
+| math/clamp | 19.576 | 604800000 |
+| math/round | 19.336 | 96000008000000 |
+| math/sqrt | 21.621 | 5329332000 |
+| numeric/bit_mix | 17.349 | 377065184 |
+| numeric/float_mix | 10.474 | 125000011250000 |
+| numeric/int_sum | 13.133 | 400000020000000 |
+| oop/arith | 15.213 | 16800000 |
+| oop/chain | 8.152 | 60000000 |
+| oop/method | 10.296 | 46080028800000 |
+| pattern/gmatch | 11.014 | 1200000 |
+| pattern/gsub | 11.444 | 1011850 |
+| pattern/match | 12.490 | 432700 |
+| strfast/byte | 18.875 | 2970000000 |
+| strfast/char | 16.784 | 253499944 |
+| strfast/rep | 20.526 | 20400000 |
+| strfast/sub | 18.315 | 311999980 |
+| string/concat | 14.006 | 4735200 |
+| string/find | 10.183 | 12000000 |
+| string/format | 15.925 | 3866680 |
+| table/alloc_sum | 24.585 | 2000040000000 |
+| table/array_sum | 13.614 | 200010000000 |
+| table/hash_sum | 28.086 | 800400000 |
+| table/insert_remove | 23.489 | 360018000200000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| strfast.lua | 7 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 19 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 11: Table-Library Coverage (2026-12-10)
+
+### Why the table family had a gap
+
+`bench/table.lua` only timed raw array stores, hash stores and table
+allocation, i.e. `TNEW`/`HSTORE`/`ALOAD`. The two library entry points that
+mutate an array's *length* were never timed or trace-checked:
+
+* `table.insert(t, v)` with two arguments is the recorder's simple-push fast
+  function (`recff_table_insert` in `src/lj_ffrecord.c`): it reads the array
+  length with `IR_ALEN` and records an ordinary index store at `#t + 1`, so the
+  length guard and the array-growth path are part of the trace,
+* `table.remove(t)` is *not* a fast function - `src/lib_table.c` implements it
+  as `LJLIB_LUA(table_remove)`, i.e. ordinary Lua bytecode (`#`, `rawget`,
+  `rawset`). It is traced in the caller's trace through the normal Lua
+  function-call path, which makes it the only timed workload that inlines a
+  library function's own bytecode rather than a fast function or an FFI call.
+
+### New `table/insert_remove` benchmark
+
+`bench/lib/table.lua` gained `M.insert_remove(rounds, n)`: each round builds a
+fresh array with `table.insert(t, i)` and then drains it from the tail with
+`table.remove(t)`, accumulating `removed * i` (the removal step). The
+position weight matters: removing `n, n-1, ..., 1` gives
+`sum(i * (n + 1 - i)) = n(n + 1)(n + 2)/6` per round, while removing from the
+front would give `sum(i * i) = n(n + 1)(2n + 1)/6`. Without the weight both
+drains sum to `n(n + 1)/2` and the checksum could not tell them apart.
+
+`bench/table.lua` runs it at 10 rounds x 60000: checksum 360018000200000
+(= `10 * 60000*60001*60002 / 6`, exact and far below 2^53), 23.489 ms in the
+appended report and 22.464 / 22.652 ms in two filtered 5-sample reports, so it
+sits inside the 15-30 ms band.
+
+`-jdump=i` confirms the lowering: a `HREFK "insert"` function guard followed by
+`int ALEN <tab> nil` (the guard-less length read the fast function emits) and
+the sparse store for the push, plus `int ALEN <tab> <len>` for the `#t` read
+inside `table.remove`'s bytecode. The drain loop's weight and the push loop are
+both compiled.
+
+### Trace diagnostics: 19 traces, 7 root loops, zero aborts in 25/25 processes
+
+`bench/table.lua` rises from 12 to **19 traces and 0 aborts, identical in 25/25
+fresh `-jv` processes**, still well under the unchanged ceiling of 30. The
+seven root loop traces are the two loops of `array_sum` (store, load), the two
+of `hash_sum`, the record loop of `alloc_sum`, and the new push and drain loops
+of `insert_remove`. No new abort family, no `jit.off` fallback, no allowlist
+entry. (The drain loop also records one side loop trace and the push loop two
+side traces, because the first iterations of a fresh table start in a
+different array-growth state.)
+
+### New coverage in `test/regression/tests/test_table.lua` (26 -> 40 assertions)
+
+- Pinned values and the zero-round / zero-element edges, including
+  `insert_remove(1, 1) = 1`, `insert_remove(1, 10) = 220` and
+  `insert_remove(2, 10) = 440`, plus an explicit assertion that the result is
+  220 and *not* the front-removal 385.
+- `insert_remove` added to the existing `rounds = 0..5` x `n = 0..100` grid,
+  against `rounds * n(n + 1)(n + 2)/6` (exact: the largest product is
+  `5 * 100 * 101 * 102 / 6 = 858500`).
+- JIT/interpreter parity at 5 x 300 (22,725,500) and `assert_traced`.
+- Dispatch assertions: wrapping `table.insert` / `table.remove` with counting
+  wrappers keeps the result at 440 but must observe exactly 20 calls each, so
+  a rewrite that appends with `t[i] = i` (same checksum) is still caught; the
+  wrappers are then restored and the result is re-checked.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `table.remove(t)` -> `table.remove(t, 1)` (front drain) | pin 18 (220 vs 385) |
+| drop the `* i` weight | grid (220 vs 55) |
+| `table.insert(t, i)` -> `t[i] = i` | dispatch assertion (20 inserts vs 0) |
+| delete `table.remove` call from the loop | pin 18 (0 vs 220) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the new checksum, gives
+`table.lua` `benchmarks = 4` (ceiling unchanged at 30), and adds a
+deterministic "7 root loop traces" assertion for the table family - the same
+shape as the `oop`/`iter`/`math`/`strfast` assertions - so a workload loop that
+stops being traced cannot hide behind the file total. (130 -> 132 assertions.)
+
+### Verification
+
+- No existing workload changed: every checksum in the appended report is
+  identical to the previous report's (verified by diffing the two report
+  tables: 40 -> 41 rows, the only new row is `table/insert_remove`) and the
+  `-jv` counts of the other twelve files are unchanged.
+- Trace stability: 19 traces / 7 root loops / 0 aborts in 25/25 fresh
+  processes.
+- `./check.sh` passes: 26 regression files / 958 assertions (was 26 / 942;
+  `test_table.lua` 26 -> 40, the gate 130 -> 132), plus the unchanged unit
+  suite (101 assertions) and external corpus (505/508, 3 known failures).
