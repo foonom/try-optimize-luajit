@@ -34,6 +34,7 @@ local exe = (arg and arg[-1]) or (root .. "/src/luajit")
 -- The algorithms checksums, mirrored from test_bench_suite.lua so a workload
 -- change has to be a deliberate edit in both gates.
 local EXPECTED = {
+  ["algorithms/comparator_sort"] = "963484782",
   ["algorithms/fib"] = "25000000",
   ["algorithms/matmul"] = "5212",
   ["algorithms/quicksort"] = "106426113807872",
@@ -134,7 +135,8 @@ local names = {}
 for name in pairs(rows) do names[#names + 1] = name end
 table.sort(names)
 h.eq(table.concat(names, ","),
-  "algorithms/fib,algorithms/matmul,algorithms/quicksort,algorithms/search,algorithms/sieve",
+  "algorithms/comparator_sort,algorithms/fib,algorithms/matmul," ..
+  "algorithms/quicksort,algorithms/search,algorithms/sieve",
   "filtered run reports exactly the selected file's benchmarks")
 
 for name, checksum in pairs(EXPECTED) do

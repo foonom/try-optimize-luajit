@@ -13,10 +13,12 @@
 --     command or jit.* modules not installed". The exit-status check catches
 --     that, and this assertion is defense in depth for a run that loads but
 --     records nothing (which would make the abort checks below vacuous),
---   * no trace recording is aborted. Every benchmark is now single-loop in
---     its traced functions, so a root trace can never reach a second loop and
---     abort with "inner loop in root trace" (the quicksort and binary-search
---     families documented in "benchmark-suite health gate" in BENCH_LOG.md),
+--   * no trace recording is aborted. The quicksort and binary-search families
+--     documented in "benchmark-suite health gate" in BENCH_LOG.md are
+--     single-loop for this reason; comparator_sort nests its inner build and
+--     weighted-sum loops inside a rounds loop that stays below the hot-loop
+--     threshold, so the inner loops record independently and the outer loop
+--     never starts a trace that could reach a second loop,
 --   * quicksort records exactly one root loop trace (see below), which pins
 --     the single-loop sort shape rather than just its result,
 --   * the trace count stays under a generous ceiling, so a return of the
@@ -43,6 +45,7 @@ local jv = dofile(root .. "/bench/lib/jv.lua")
 -- purpose: the benchmark asserts its own value, and this test asserts that the
 -- harness reported the same benchmark inventory without drift.
 local EXPECTED = {
+  ["algorithms/comparator_sort"] = "963484782",
   ["algorithms/fib"] = "25000000",
   ["algorithms/matmul"] = "5212",
   ["algorithms/quicksort"] = "106426113807872",
@@ -69,7 +72,7 @@ local EXPECTED = {
 -- Expected benchmark count and trace ceiling per file. Trace ceilings are
 -- ~1.3x the stable counts and stay well below the pre-Phase-2 churn.
 local FILES = {
-  ["algorithms.lua"] = { benchmarks = 5, trace_limit = 78 },
+  ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
@@ -152,6 +155,18 @@ for _, path in ipairs(files) do
     if base == "algorithms.lua" then
       h.eq(jv.loop_roots(out, "quicksort.lua:"), 1,
         base .. ": quicksort records exactly one root loop trace")
+      -- table.sort calls the Lua comparator from C. The C->Lua callback path
+      -- is traced when the call is stitched into the surrounding trace, so
+      -- this pins that the comparator workload really exercises it (and was
+      -- not silently reduced to an interpreted call).
+      local stitches = 0
+      for line in out:gmatch("[^\n]+") do
+        if line:find("stitch table.sort", 1, true) then
+          stitches = stitches + 1
+        end
+      end
+      h.eq(stitches, 1,
+        base .. ": the comparator's table.sort call is stitched into a trace")
     end
   end
 end

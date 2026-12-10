@@ -95,7 +95,7 @@ Coverage:
 | `bench/table.lua` | array/hash access, object allocation |
 | `bench/string.lua` | concatenation, substring search, formatting |
 | `bench/coroutine.lua` | `coroutine.resume`/`yield`, `coroutine.wrap` |
-| `bench/algorithms.lua` | sieve, quicksort, Fibonacci, matrix multiply, binary search |
+| `bench/algorithms.lua` | sieve, quicksort, Fibonacci, matrix multiply, binary search, `table.sort` with a Lua comparator |
 | `bench/ffi.lua` | struct field access, `memcpy` C calls |
 
 ### Baseline (2026-12-10, `RUNS=5`)
@@ -1780,3 +1780,87 @@ changed. (56 -> 65 assertions.)
 - `./check.sh` passes: 20 regression files / 647 assertions (was 19 / 610),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## `table.sort` with a Lua comparator (2026-12-10)
+
+`bench/lib/algorithms.lua` sorted only with the **default** comparator, i.e. the
+C `lj_tab_sort` comparison function; `table.sort(t, cmp)` with a Lua comparator
+is a C-to-Lua callback and was the last hot path in the suite with no coverage.
+The pattern family covers C library calls from a traced loop, but not a C
+function that calls *back* into Lua while the trace is live.
+
+### New workload (`bench/lib/algorithms.lua`)
+
+`M.comparator_sort(rounds, n)` builds a fresh LCG array (the same sequence the
+existing `sort_sum` uses), sorts it with `table.sort(t, ascending)` where
+`ascending` is a Lua function, and returns a checksum. The checksum is the
+**position-weighted** sum `sum(i * t[i])` of the sorted array, reduced mod
+1e9+7 per round. `sort_sum`'s plain sum is sort-invariant, so it cannot detect
+an ordering bug; the weight makes the checksum depend on the exact order, and
+one round's weight sum (6.5e15 at n = 3000) stays below 2^53, so the per-round
+accumulation is exact in a double before the reduction bounds the total.
+
+| Benchmark | Workload | Median 1 | Median 2 | Median 3 | Checksum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `algorithms/comparator_sort` | 12 rounds x 3000 elements | 22.042 | 22.136 | 22.832 | 963484782 |
+
+Three `RUNS=5` reports; all inside the documented 15-30 ms band.
+
+### Trace diagnostics: clean, no new abort family
+
+100 fresh `bench/algorithms.lua` processes under `-jv`: **zero aborts**, trace
+count 69-71 (4 x 69, 7 x 70, 89 x 71). The new workload contributes the same 10
+traces every time:
+
+- the build loop and the weight loop each record as their own root loop trace,
+- the Lua comparator records as its own `return` trace plus one side trace,
+- `table.sort`'s C->Lua callback is **stitched** into the surrounding trace:
+  exactly one `stitch table.sort` line in 100/100 runs.
+
+Unlike the quicksort and binary-search families there is no allowlist entry and
+no `jit.off` fallback: the 12-round outer loop never reaches the hot-loop
+threshold, and the inner loops (n = 3000) do, so the outer loop never starts a
+trace that could reach a second loop. This is a sizing property, not luck:
+sweeping `rounds` in {1, 2, 5, 12, 40, 56, 60, 120} x `n` in
+{0, 1, 2, 10, 100, 1000, 3000} gives 23 aborts over 56 configurations, all at
+`n <= 2` with `rounds >= 40`, where the inner loops are too short to get hot:
+the rounds loop becomes the root trace and aborts with
+`leaving loop in root trace at algorithms.lua:47/50`. That is the existing
+nested-loop family, not a new one, and the benchmark configuration is far from
+the boundary. A `table.move`-based variant (copy in C, then sort) hits the same
+boundary, so the shape does not matter once the inner loops are cold.
+
+### No effect on the existing benchmarks
+
+Five interleaved old/new `bench/algorithms.lua` process pairs (the HEAD version
+run from a copy next to the same `lib/`) show every existing benchmark within
+noise, e.g. sieve 34.6/35.1, 36.0/33.9, 34.8/34.6, 33.7/35.0, 34.2/35.1 ms;
+quicksort 19.7/20.2, 19.8/19.6, 19.6/19.8, 19.7/19.7, 19.8/19.7 ms. All
+checksums are unchanged.
+
+### New coverage in `test/regression/tests/test_algorithms.lua` (25 -> 34 assertions)
+
+- zero-round, empty-array, one-element and two-element pins (the last proves the
+  comparator orders the pair ascending),
+- a `rounds = 0..5` x `n = 0..80` grid against a reference that sorts the same
+  LCG values with the **default** comparator, i.e. the other comparison path,
+- an independent **insertion sort** model for every `n = 0..200`, so the order
+  is verified without relying on `table.sort` at all,
+- JIT/interpreter parity at 5 x 300 (small enough for 31 calls) plus
+  `assert_traced`, so the comparator workload really compiles.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the new checksum, raises
+`algorithms.lua` to `benchmarks = 6`, raises its trace ceiling 78 -> 92 (~1.3x
+the stable 69-71) and asserts exactly one `stitch table.sort` line, which pins
+that the C->Lua callback path is actually traced rather than interpreted.
+(65 -> 67 assertions.) `test_bench_harness.lua`, which mirrors the algorithms
+inventory and checksums for the filtered `run_bench.sh` report, gained the new
+benchmark too (40 -> 41 assertions).
+
+### Verification
+
+- `./check.sh` passes: 20 regression files / 659 assertions (was 647), plus the
+  unchanged unit suite (101 assertions) and external corpus (505/508, 3 known
+  failures).

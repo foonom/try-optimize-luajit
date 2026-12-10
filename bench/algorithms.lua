@@ -25,3 +25,8 @@ b.run("algorithms/fib", 25000000, function()
 end)
 b.run("algorithms/matmul", 5212, function() return algorithms.matmul(200) end)
 b.run("algorithms/search", 59994, function() return binary_search.count(10000, 120000) end)
+-- table.sort driven by an explicit Lua comparator: the one hot C->Lua callback
+-- path the default-comparator sort above does not exercise.
+b.run("algorithms/comparator_sort", 963484782, function()
+  return algorithms.comparator_sort(12, 3000)
+end)
