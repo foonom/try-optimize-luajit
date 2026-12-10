@@ -53,7 +53,8 @@
 --   * the table family records a root loop trace for every workload loop,
 --     including the table.insert push and table.remove drain loops, so the
 --     table-library fast function and the traced library function cannot
---     silently become interpreted,
+--     silently become interpreted, and pins the exact trace total so the side
+--     trace carrying table.clear and its stale-sentinel read cannot disappear,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -133,6 +134,9 @@ local EXPECTED = {
   ["table/array_sum"] = "200010000000",
   ["table/hash_sum"] = "800400000",
   ["table/insert_remove"] = "360018000200000",
+  ["table/new"] = "200000010000000",
+  ["table/new_var"] = "180000300000",
+  ["table/reuse"] = "14403600000",
 }
 
 -- Expected benchmark count and trace ceiling per file. Trace ceilings are
@@ -153,7 +157,7 @@ local FILES = {
   ["strfast.lua"] = { benchmarks = 4, trace_limit = 10 },
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
-  ["table.lua"] = { benchmarks = 4, trace_limit = 30 },
+  ["table.lua"] = { benchmarks = 7, trace_limit = 30 },
 }
 
 local function sh_quote(s)
@@ -326,13 +330,20 @@ for _, path in ipairs(files) do
     end
     if base == "table.lua" then
       -- array_sum and hash_sum each record two root loop traces (their store
-      -- and their load loop), alloc_sum one, and insert_remove two (the
-      -- table.insert push loop and the table.remove drain loop), so a rewrite
-      -- that stops tracing one of them comes in under 7. The insert/remove
-      -- pair is the point: without it the fast-function push and the traced
-      -- Lua library function would be untimed.
-      h.eq(jv.loop_roots(out, "table.lua:"), 7,
+      -- and their load loop), alloc_sum one, insert_remove two (the
+      -- table.insert push loop and the table.remove drain loop), and the three
+      -- table.new/table.clear workloads one each (table/new, table/new_var,
+      -- table/reuse), so a rewrite that stops tracing one of them comes in
+      -- under 10. The insert/remove pair is the point for the library paths:
+      -- without it the fast-function push and the traced Lua library function
+      -- would be untimed. The reuse driver's table.clear call and its stale
+      -- sentinel read record as a side trace, which is why the exact total (23)
+      -- is pinned as well: a clear that stopped being recorded would take the
+      -- side trace with it even if the checksum still passed.
+      h.eq(jv.loop_roots(out, "table.lua:"), 10,
         base .. ": each table workload loop records a root loop trace")
+      h.eq(traces, 23,
+        base .. ": the table workloads record ten root loops and thirteen side traces")
     end
     if base == "closure.lua" then
       -- The flat upvalue loop, the array builder and the iterator for-in each

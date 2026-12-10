@@ -9,6 +9,15 @@
 
 local M = {}
 
+-- LuaJIT ships its pre-sized table constructor and the table clear operation
+-- as preloaded modules, not as fields of the table library:
+--   local tnew = require("table.new")
+-- They are stored on the module table so test/regression can swap in counting
+-- wrappers. The checksums cannot tell a pre-sized table from a plain {} (both
+-- work), but the call counts can.
+M.tnew = require("table.new")
+M.tclear = require("table.clear")
+
 -- Fills and reads back a dense array `n` times per round. The total is
 -- rounds * (1 + ... + n) = rounds * n(n + 1) / 2.
 function M.array_sum(rounds, n)
@@ -57,6 +66,59 @@ function M.insert_remove(rounds, n)
     local t = {}
     for i = 1, n do table.insert(t, i) end
     for i = 1, n do s = s + table.remove(t) * i end
+  end
+  return s
+end
+
+-- Allocates a fresh table per element with the pre-sized constructor. The
+-- sizes are literals, so the recorder folds table.new(8, 0) into an IR_TNEW
+-- (the allocation is then sunk by the optimizer); a computed size goes through
+-- the slow IR_CALL to lj_tab_new_ah instead. Each element stores and reads
+-- back its own step counter, so the total is sum(1 .. rounds*n) whichever
+-- branch of the recorder runs.
+function M.new(rounds, n)
+  local s = 0
+  for step = 1, rounds * n do
+    local t = M.tnew(8, 0)
+    t[1] = step
+    s = s + t[1]
+  end
+  return s
+end
+
+-- Same loop with a computed size, so table.new's constant-fold path (IR_TNEW)
+-- is unavailable and the recorder emits a call to lj_tab_new_ah. The table is
+-- really allocated on every step (an IR_CALL cannot be sunk like IR_TNEW), so
+-- this times allocation plus the first store rather than just arithmetic.
+function M.new_var(rounds, n)
+  local s = 0
+  for step = 1, rounds * n do
+    local t = M.tnew(step % 8 + 1, 0)
+    t[1] = step
+    s = s + t[1]
+  end
+  return s
+end
+
+-- Reuses one pre-sized table and clears it at every round boundary, which is
+-- the idiom table.new/table.clear exist for. The sentinel `t[n + 1] = 999` is
+-- stored once, outside the loop: if table.clear runs, the read after it is nil
+-- and adds nothing; if the clear were dropped, every round would add 999 again
+-- and the checksum would grow by rounds * 999. The flat loop keeps this to one
+-- traceable loop (a fill loop nested in a rounds loop aborts with "loop unroll
+-- limit reached" when its bounds change per iteration).
+function M.reuse(rounds, n)
+  local t = M.tnew(4096, 0)
+  t[n + 1] = 999
+  local s = 0
+  for step = 1, rounds * n do
+    local i = (step - 1) % n + 1
+    t[i] = i
+    s = s + t[i]
+    if step % n == 0 then
+      M.tclear(t)
+      s = s + (t[n + 1] or 0)
+    end
   end
   return s
 end

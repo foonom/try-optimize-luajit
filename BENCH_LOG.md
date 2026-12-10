@@ -3818,3 +3818,170 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+
+## Phase 17: Table Allocator Reuse Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+`table.new` and `table.clear` are LuaJIT's pre-sizing and reset API, the
+canonical way to avoid rehashing a table that is filled in a loop. They are
+also **not fields of the table library**: `table.new` and `table.clear` are
+both `nil`, and the constructors are registered as preloaded modules
+(`lj_lib_prereg` at the end of `luaopen_table` in `src/lib_table.c`), so real
+code gets them with `local tnew = require("table.new")`. Nothing in the suite
+used either one, which left three recorder paths in `src/lj_ffrecord.c` never
+timed or trace-checked:
+
+| Recorder path | Emitted IR |
+| --- | --- |
+| `recff_table_new`, constant sizes | `IR_TNEW` (the allocation the optimizer can sink) |
+| `recff_table_new`, computed size | `IRCALL lj_tab_new_ah` (a real allocation per call) |
+| `recff_table_clear` | `IRCALL lj_tab_clear` plus `J->needsnap = 1` |
+
+The table family only had raw array/hash stores, object allocation,
+`table.insert`/`table.remove` and `table.sort` (algorithms family), so a
+regression in any of these three paths would have been invisible.
+
+### New workloads in `bench/lib/table.lua` and `bench/table.lua`
+
+`M.tnew`/`M.tclear` hold the two preloaded constructors on the module table so
+`test_table.lua` can swap in counting wrappers (the checksum alone cannot tell
+a pre-sized table from a plain `{}`).
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `table/new` | 50 x 400000 fresh `table.new(8, 0)` per element, store/load `t[1]` | 200000010000000 | `sum(1 .. rounds*n)` |
+| `table/new_var` | 2 x 300000 fresh `table.new(step % 8 + 1, 0)` per element | 180000300000 | `sum(1 .. rounds*n)` |
+| `table/reuse` | 1800 x 4000: one `table.new(4096, 0)`, fill/sum, `table.clear` per round | 14403600000 | `rounds * n(n+1)/2` |
+
+The `new`/`new_var` loops sum their global step counter, so their closed form
+is `sum(1 .. rounds*n)`, *not* `rounds * sum(1 .. n)` — the test pins
+`new(2, 10) = 210` to keep that distinction honest.
+
+`reuse` is written as one flat loop (`(step - 1) % n + 1`) with the round
+boundary as `step % n == 0`. It stores a stale sentinel `t[n + 1] = 999` once,
+outside the loop, and adds `t[n + 1] or 0` after each clear. If `table.clear`
+runs, the sentinel is gone and adds nothing; if the clear were dropped, every
+round would add 999 again (ten elements, one round: 55 instead of 1054). That
+sentinel is what makes a dropped clear observable at all.
+
+### `-jdump=i` evidence
+
+The three lowerings really are in the traces (colors stripped):
+
+```
+table/new     0012 > fun EQ  table.new
+              0013 } tab TNEW  #9 #0
+table/new_var 0014 > fun EQ  table.new
+              0017 > tab CALLA lj_tab_new_ah  (0015 +0)
+table/reuse   0014 > fun EQ  table.clear
+              0015   nil CALLS lj_tab_clear  (0013)
+```
+
+`TNEW #9 #0` is the folded `table.new(8, 0)` (array slots 8+1, no hash slots);
+the `CALLA` carries the computed size and allocates every iteration, and the
+`CALLS` is `table.clear`. The reuse side trace also contains the sentinel
+`ALOAD` and the `tab.meta == NULL` guard, i.e. the array read is raw.
+
+### Trace shape: 23 traces / 10 root loops / zero aborts in 100/100 processes
+
+`bench/table.lua` now records 23 traces, 10 root loop traces and 0 aborts in
+**100/100** fresh `-jv` processes (another 25-run sample agreed on 23 traces /
+0 aborts). The seven existing workloads keep their two/one/two root loops; each
+new driver records exactly one root loop. `table/reuse`'s clear path is the one
+side trace (`(1/5) table.lua:... -> 1`): the root loop covers the fill path and
+the side trace covers `tclear` + the sentinel read, so the exact total of 23 is
+pinned in the gate as well — a clear that stopped being recorded would take the
+side trace with it even if the checksum still passed.
+
+### Rejected loop shapes (documented, not weaknesses in the gate)
+
+Both were measured before the flat loop was adopted; each aborts, so neither
+can be in the suite:
+
+| Shape | `-jv` result |
+| --- | --- |
+| `for rounds do for i = 1, n do t[i] = i end; for i = 1, n do s = s + t[i] end; ...` | `loop unroll limit reached` on the read-back loop (the inner loop's bounds change per round) |
+| flat loop, but reading `#t` before and after `table.clear` | `loop unroll limit reached` at the second `ALEN` (the guarded length changes inside the loop) |
+
+The adopted shape uses one flat loop and a nil-valued sentinel read instead of
+a length read, which records cleanly.
+
+### New coverage in `test/regression/tests/test_table.lua` (40 -> 81 assertions)
+
+* Pinned small values and the zero-round / zero-element edges for `new`,
+  `new_var` and `reuse`, including `new(2, 10) = 210` (`sum(1..20)`, not
+  `2 * 55`) and `reuse(1, 10) = 55` (the clear removed the sentinel, it did not
+  add `55 + 999 = 1054`).
+* A `rounds = 0..5` x `n = 0..100` grid for all three new workloads against
+  `steps * (steps + 1) / 2` and `rounds * n(n + 1) / 2`.
+* JIT/interpreter parity at 5 x 2000 (`new`, `new_var`) and 20 x 2000
+  (`reuse`), plus `assert_traced` for all three.
+* Dispatch assertions: wrapping `M.tnew`/`M.tclear` keeps every result but must
+  observe exactly one `table.new` call for `reuse` (with `4096x0`), one
+  `table.clear` call per round, one `table.new` per element for the other two
+  drivers, the literal `8x0` arguments, and the exact `1..8` cycling argument
+  list for `new_var`.
+* A deliberately no-op `table.clear` must change the result back to 1054, which
+  pins the sentinel read that makes a dropped clear detectable.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `M.tclear(t)` dropped from `reuse` | `reuse(1, 1)` returns 1000 instead of 1 |
+| `M.tnew(8, 0)` -> `{}` in `new` | "new allocates one pre-sized table per element" (20 vs 0) |
+| `new_var` size `% 8 + 1` -> `% 7 + 1` | the pinned `1..8` cycling argument list |
+| the sentinel read `s + (t[n + 1] or 0)` dropped | the no-op-clear assertion (55 instead of 1054) |
+| gate checksum for `table/reuse` changed | "checksum for table/reuse" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **seven** `table.lua` benchmarks, raises the root-loop count from 7 to
+10 and adds an exact "23 traces" assertion for the clear/sentinel side trace
+(173 -> 177 assertions). The trace ceiling of 30 is unchanged.
+
+### Host note
+
+This host is still the slower Phase 13-16 machine: the four pre-existing table
+rows re-measure at roughly 1.35-2.2x the Phase 1-12 values (`table/alloc_sum`
+20.0 -> 37.4 ms, `table/hash_sum` 20.0 -> 44.4 ms, `table/array_sum` 20.0 ->
+28.4 ms, `table/insert_remove` 22.7 -> 27.6 ms), so the appended report is
+filtered to `table.lua`. Checksums and trace counts are host-independent and
+are what the gate enforces. Medians over three filtered 5-sample reports:
+`table/new` 18.666/18.714/18.715 ms, `table/new_var`
+27.129/26.766/26.812 ms, `table/reuse` 23.773/23.933/23.947 ms.
+
+### Verification
+
+`./check.sh` passes: **29 regression files / 1239 assertions** (was 29 / 1194;
+`test_table.lua` 40 -> 81, `test_bench_suite.lua` 173 -> 177), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-10T23:37:19Z)
+
+LuaJIT: `LuaJIT 2.1.1796945210 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| table/alloc_sum | 37.338 | 2000040000000 |
+| table/array_sum | 28.417 | 200010000000 |
+| table/hash_sum | 44.630 | 800400000 |
+| table/insert_remove | 27.435 | 360018000200000 |
+| table/new | 18.667 | 200000010000000 |
+| table/new_var | 27.066 | 180000300000 |
+| table/reuse | 23.752 | 14403600000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| table.lua | 23 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

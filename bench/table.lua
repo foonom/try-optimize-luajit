@@ -10,3 +10,6 @@ b.run("table/array_sum", 200010000000, function() return tab.array_sum(1000, 200
 b.run("table/hash_sum", 800400000, function() return tab.hash_sum(400, 2000) end)
 b.run("table/alloc_sum", 2000040000000, function() return tab.alloc_sum(200, 100000) end)
 b.run("table/insert_remove", 360018000200000, function() return tab.insert_remove(10, 60000) end)
+b.run("table/new", 200000010000000, function() return tab.new(50, 400000) end)
+b.run("table/new_var", 180000300000, function() return tab.new_var(2, 300000) end)
+b.run("table/reuse", 14403600000, function() return tab.reuse(1800, 4000) end)
