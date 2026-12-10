@@ -38,6 +38,10 @@
 --   * the conversion family records one root loop trace per driver (tostring
 --     and tonumber) and no side traces, so a conversion that silently fell
 --     back to an interpreted C call is caught,
+--   * the bit family records one root loop trace per driver (n-ary
+--     band/bor/bxor + bnot, variable shifts/rotates, tobit/bswap/tohex) and no
+--     side traces, so a bit fast function that stopped being recorded cannot
+--     hide behind the file total,
 --   * the table family records a root loop trace for every workload loop,
 --     including the table.insert push and table.remove drain loops, so the
 --     table-library fast function and the traced library function cannot
@@ -72,6 +76,9 @@ local EXPECTED = {
   ["algorithms/quicksort"] = "106426113807872",
   ["algorithms/search"] = "59994",
   ["algorithms/sieve"] = "216816",
+  ["bit/hex"] = "54308910816",
+  ["bit/mix"] = "343364547264",
+  ["bit/shift"] = "126242226395",
   ["call/pcall"] = "23520016800000",
   ["call/tailcall"] = "8640007200000",
   ["call/vararg"] = "46080144000000",
@@ -115,6 +122,7 @@ local EXPECTED = {
 -- ~1.3x the stable counts and stay well below the pre-Phase-2 churn.
 local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
+  ["bit.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["call.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
@@ -177,7 +185,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 14, "bench/ contains the expected fourteen benchmark files")
+h.eq(#files, 15, "bench/ contains the expected fifteen benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -245,6 +253,17 @@ for _, path in ipairs(files) do
         base .. ": the vararg and pcall drivers record root loop traces")
       h.eq(jv.tail_roots(out, "call.lua:"), 1,
         base .. ": the tail-call driver records a tail-recursion root trace")
+    end
+    if base == "bit.lua" then
+      -- One root loop trace per driver (n-ary folds, shifts/rotates,
+      -- tobit/bswap/tohex) and nothing else: a driver that fell back to an
+      -- interpreted bit call, or that needed a side trace, is caught by the
+      -- exact counts. The tobit narrowing in particular is invisible in the
+      -- checksum, so this pin is what proves the conversion is in the trace.
+      h.eq(jv.loop_roots(out, "bit.lua:"), 3,
+        base .. ": each bit fast-function driver records one root loop trace")
+      h.eq(traces, 3,
+        base .. ": the bit fast-function drivers record exactly three traces")
     end
     if base == "conv.lua" then
       -- One root loop trace per driver, and nothing else: both conversions are

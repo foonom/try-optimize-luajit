@@ -3124,3 +3124,181 @@ trace) cannot hide behind the file total. (132 -> 142 assertions.)
 * `./check.sh` passes: 27 regression files / 1003 assertions (was 26 / 958;
   `test_conv.lua` 35 new, the gate 132 -> 142), plus the unchanged unit suite
   (101 assertions) and external corpus (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T23:01:54Z)
+
+LuaJIT: `LuaJIT 2.1.1796943306 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| bit/hex | 27.319 | 54308910816 |
+| bit/mix | 28.258 | 343364547264 |
+| bit/shift | 26.155 | 126242226395 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| bit.lua | 3 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| bit/hex | - | 27.319 | - | 54308910816 | new |
+| bit/mix | - | 28.258 | - | 343364547264 | new |
+| bit/shift | - | 26.155 | - | 126242226395 | new |
+
+Baseline-only benchmarks (not measured in this run): algorithms/comparator_sort, algorithms/fib, algorithms/matmul, algorithms/quicksort, algorithms/search, algorithms/sieve, call/pcall, call/tailcall, call/vararg, closure/iterator, closure/upvalue, conv/tonumber, conv/tostring, coroutine/resume, coroutine/wrap, ffi/memcpy, ffi/struct_sum, iter/ipairs, iter/next, iter/pairs, math/clamp, math/round, math/sqrt, numeric/bit_mix, numeric/float_mix, numeric/int_sum, oop/arith, oop/chain, oop/method, pattern/gmatch, pattern/gsub, pattern/match, strfast/byte, strfast/char, strfast/rep, strfast/sub, string/concat, string/find, string/format, table/alloc_sum, table/array_sum, table/hash_sum, table/insert_remove
+
+Baseline comparison passed.
+
+## Phase 13: Bit-Library Fast-Function Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+The numeric family reaches `bit.rol`, `bit.bxor` and `bit.band` inside one
+mixed loop, and the patterns family reaches nothing else; no other family
+enters the bit library at all. So all but three of the recorder's bit fast
+functions were never timed or trace-checked, although they are the paths every
+32-bit hashing / checksum / PRNG loop in LuaJIT uses:
+
+| fast function | recorder | IR |
+| --- | --- | --- |
+| `bit.band` / `bit.bor` / `bit.bxor` (n-ary) | `recff_bit_nary` | folded `IR_BAND` / `IR_BOR` / `IR_BXOR` chain |
+| `bit.bnot`, `bit.bswap` | `recff_bit_unary` | `IR_BNOT`, `IR_BSWAP` |
+| `bit.lshift` / `bit.rshift` / `bit.arshift` | `recff_bit_shift` | `IR_BSHL` / `IR_BSHR` / `IR_BSAR` |
+| `bit.rol` / `bit.ror` | `recff_bit_shift` | `IR_BROL` / `IR_BROR` (flipped + negated on `LJ_TARGET_UNIFYROT`) |
+| `bit.tobit` | `recff_bit_tobit` | `lj_opt_narrow_tobit` (a double -> int32 narrowing) |
+| `bit.tohex` | `recff_bit_tohex` | `IR_BUFSTR` around a formatting buffer (allocates a string in the trace) |
+
+### New `bit` family
+
+`bench/lib/bit.lua` has three flat loops (`n * rounds` steps, the
+numeric/math/strfast shape), so each records one root loop trace:
+
+* `M.mix_sum(rounds, n)` — three-argument `bit.bor` / `bit.bxor` (the argument
+  loop of `recff_bit_nary`), two-argument `bit.band`, `bit.bnot`, final
+  `band(..., 0x7fff)` to keep the accumulator non-negative.
+* `M.shift_sum(rounds, n)` — `lshift` / `rshift` / `rol` / `ror` with the
+  varying amount `i % 31 + 1` (so the non-constant amount path is taken; on
+  x64 the optimizer knows the modulo range and folds the 5-bit mask away), plus
+  `arshift` of a value with bit 31 set, i.e. a real arithmetic shift.
+* `M.hex_sum(rounds, n)` — `bit.tobit(4294967296.0 + i)` narrows a double,
+  `bit.bswap` reverses the low half, `bit.tohex(b, 8)` formats an 8-character
+  string, and both the string length and the narrowed value are accumulated so
+  neither the allocation nor the narrowing can be dropped.
+
+`bench/bit.lua` runs them at 4 x 5,500,000 (checksum 343364547264), 4 x
+1,400,000 (126242226395) and 2 x 150,000 (54308910816). The appended report
+gives 28.258 / 26.155 / 27.319 ms medians, and three filtered 5-sample reports
+give 28.24-28.38 / 26.15 / 27.23-27.33 ms.
+
+**Host note.** This session's machine measures 1.5-2x slower than the host that
+recorded the Phase 1-12 baseline (same binary and checksums; `numeric/int_sum`
+18.680 vs 12.593 ms, `math/round` 29.861 vs 18.827 ms, `table/array_sum`
+28.434 vs 13.587 ms), so a full-suite `--baseline BENCH_LOG.md` run fails on
+every family for environmental reasons. The report appended above was
+therefore produced with a `bit.lua` filter: it records the new family's real
+medians without overwriting the other 43 rows, which stay comparable to the
+Phase 12 report (`--baseline` takes the last row per benchmark). The workload
+sizes were scaled up ~1.4x from the first measurement so that they land in the
+15-30 ms band on the reference host as well.
+
+### Trace diagnostics: 3 traces / 3 root loops / zero aborts in 25/25 processes
+
+`-jv` records **exactly 3 traces, all root loop traces, and 0 aborts in 25/25
+fresh processes**. `-jdump` confirms every lowering:
+
+```
+TRACE 1 (bit.lua:36, mix_sum)
+0013    int BAND   0003  +65535
+0018    int BOR    0013  +37428          (bor(a, 0x1234, 0x8000), second arg folded)
+0025    int BXOR   0024  0018            (bxor(b, i * 3, a) -> two chained BXOR)
+0026    int BXOR   0025  0013
+0030    int BNOT   0026
+0031    int BAND   0030  +32767
+
+TRACE 2 (bit.lua:61, shift_sum)
+0020    int BSHL   0013  0019            (variable amount)
+0024    int BSHR   0020  +8
+0028    int BROL   0024  0019            (bit.rol)
+0032    int BROL   0028  +29             (bit.ror -> flipped rotate, negated amount)
+0037    int BSAR   0035  0019            (arshift of a negative value)
+0042    int BSHR   0037  +16
+
+TRACE 3 (bit.lua:86, hex_sum)
+0012    num CONV   0003  num.int         (bit.tobit narrowing of 2^32 + i)
+0023    int BSWAP  0021
+0028    u64 CONV   0023  u64.int
+0032 >  str BUFSTR 0031  0027           (bit.tohex allocation)
+```
+
+No `NYI` fallback, no `jit.off`, no allowlist entry. `i % 31 + 1` is a
+non-constant shift amount, and `bit.ror` shows up as the unified `BROL` with
+`+29`, both visible above.
+
+**Discovered quirk (why the workload uses `2^32 + i`).** The first draft used
+`bit.tobit(i * 1.5)`; `bit.tobit(1.5)` is **2**, not 1 — `lj_vm_tobit` adds
+`2^52` and keeps the low dword, i.e. the hardware double-to-int conversion
+rounds half to even. That is identical in the interpreter and the JIT (checked),
+but it makes the expected value depend on the conversion's rounding mode. The
+workload therefore narrows `4294967296.0 + i`, which wraps to `i` on any
+platform, and the regression test models it as `to_int32(i)`.
+
+### New coverage in `test/regression/tests/test_bit.lua` (42 assertions)
+
+* An independent 32-bit model library built from plain arithmetic only: per-bit
+  folds for `band`/`bor`/`bxor` (no `bit` calls), `shl` by repeated exact
+  doubling modulo 2^32, `shr` by division, `sar` by floor division of the
+  signed value, `rotl`/`rotr` from those, `bswap` by byte extraction.
+* Pinned values and zero-round/no-iteration edges for all three drivers,
+  including `shift_sum(1, 2048) = 10857935` (the first size where `a << 20` is
+  negative, so the sign extension is observable).
+* A `rounds = 0..3` x `n = 0..40` grid against the models for all three, plus a
+  sensitivity assertion that the arithmetic-shift model differs from a logical
+  one (10857935 vs 10833359 at 2048 steps).
+* JIT/interpreter parity at 4 x 5000, 4 x 2000 and 2 x 500, plus
+  `assert_traced` for every driver.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `bit.rol(w, k)` -> `bit.lshift(w, k)` | pin `shift_sum(1, 20)` (50994 vs 50982) |
+| `bit.arshift` -> `bit.rshift` | pin `shift_sum(1, 2048)` (10857935 vs 10833359) |
+| `bit.bor(a, 0x1234, 0x8000)` -> `bit.band(...)` | pin `mix_sum(1, 1)` |
+| `bit.bxor(b, i * 3, a)` -> `bit.bxor(b, i, a)` | pin `mix_sum(1, 1)` |
+| drop `bit.bnot` | pin `mix_sum(1, 1)` (28104 vs 4663) |
+| `bit.tohex(b, 8)` -> `bit.tohex(b, 4)` | pin `hex_sum(1, 1)` (10 vs 6) |
+| drop `bit.bswap` | pin `hex_sum(1, 1)` (10 vs 9) |
+| `bit.tobit(2^32 + i)` -> `2^32 + i` | pin `hex_sum(1, 1)` (10 vs 4294967306) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **fifteen** benchmark
+files / 46 benchmarks, pins the three new checksums, gives `bit.lua` a trace
+ceiling of 8, and asserts both "3 root loop traces" and "exactly 3 traces", so
+a bit fast function that fell back to an interpreted call (or a driver that
+needed a side trace) cannot hide behind the file total. The exact total also
+pins the `bit.tohex` allocation path, which the checksum alone would not
+(142 -> 153 assertions).
+
+### Verification
+
+* `./check.sh` passes: 28 regression files / 1056 assertions (was 27 / 1003;
+  `test_bit.lua` 42 new, the gate 142 -> 153), plus the unchanged unit suite
+  (101 assertions) and external corpus (505/508, 3 known failures).
+* Trace stability: 3 traces / 3 root loops / 0 aborts in 25/25 fresh
+  processes (75 traces total, all root loops).
+* No existing workload changed: the appended filtered report contains only the
+  three new `bit/*` rows, and its `--baseline BENCH_LOG.md` comparison reports
+  them as `new` while leaving the other 43 rows untouched.
