@@ -2,10 +2,11 @@
 -- correct on misses and on both range edges, and must produce identical
 -- results when JIT compiled and when interpreted.
 --
--- The shape matters too: `bench/lib/binary_search.lua` drives queries with a
--- tail-recursive helper so the search `while` loop records as a root trace
--- rather than aborting an enclosing `for` ("inner loop in root trace", see
--- BENCH_LOG.md, Phase 2 optimization 2).
+-- The shape matters too: `bench/lib/binary_search.lua` drives the queries from
+-- one flat loop (search step + query transition), so the function contains a
+-- single loop and cannot abort a recording with "inner loop in root trace" or
+-- "leaving loop in root trace" (see BENCH_LOG.md, Phase 2 optimization 2 and
+-- Phase 3).
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 local bs = dofile(dir .. "/../../../bench/lib/binary_search.lua")
@@ -52,6 +53,24 @@ local want_hits = naive_count(n, searches)
 h.eq(bs.count(n, searches), want_hits, "search count matches a linear scan")
 h.eq(h.jit_consistent(bs.count, "search count", n, searches), want_hits,
   "search count JIT result matches the reference count")
+
+-- Cross-check the flattened driver's own lookup logic against `M.search` on a
+-- small range, and cover the two boundary workloads (zero and few queries)
+-- where the loop's query-transition arm is exercised without a full search.
+local function counted_with_search(n, searches)
+  local arr = {}
+  for i = 1, n do arr[i] = i * 2 end
+  local hits = 0
+  for i = 1, searches do
+    if bs.search(arr, (i * 7919) % (n * 2), n) then hits = hits + 1 end
+  end
+  return hits
+end
+
+h.eq(bs.count(37, 500), counted_with_search(37, 500),
+  "search count matches search() on a small array")
+h.eq(bs.count(10, 0), 0, "search count handles zero queries")
+h.eq(bs.count(10, 3), 1, "search count handles a few queries")
 
 -- The benchmark's real workload must keep its checksum.
 h.eq(bs.count(10000, 120000), 59994, "benchmark search checksum is unchanged")

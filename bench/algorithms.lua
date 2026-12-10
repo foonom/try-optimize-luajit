@@ -50,9 +50,10 @@ local function matmul(n)
   return c[1][1] + c[n][n]
 end
 
--- Binary search with a tail-recursive query driver, so the search loop is a
--- root trace instead of an inner loop of a `for`. Shared with
--- test/regression so the benchmark's exact search is covered by parity tests.
+-- Binary search whose query driver is one flat loop: the search step and the
+-- query transition share a single loop, so the function never nests loops and
+-- never aborts a root trace. Shared with test/regression so the benchmark's
+-- exact search is covered by parity tests.
 local binary_search = dofile(dir .. "/lib/binary_search.lua")
 
 b.run("algorithms/sieve", 216816, function() return sieve(3000000) end)

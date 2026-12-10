@@ -719,7 +719,9 @@ not remove the second loop.
 - Observed trace counts used for the ceilings: `algorithms.lua` 50-60 (aborting
   runs record extra side traces), the other files as listed above. Ceilings are
   120 / 20 / 16 / 12 / 20 / 30 (algorithms / coroutine / ffi / numeric /
-  string / table).
+  string / table). The algorithms ceiling and abort allowlist were tightened
+  later when the flat binary-search driver removed one abort family — see
+  "Flat binary-search query driver" below.
 
 ### Rejected fixes for the residual aborts
 
@@ -745,6 +747,69 @@ A flattened binary-search driver (query transition and search step in one loop)
 matched the checksum (`59994`) and measured only 15.54 -> 15.58 ms (+0.4%), so
 it is a viable follow-up that would remove one abort family; it is left
 unchecked in `TASKS.md` for a later iteration.
+
+## Flat binary-search query driver (2026-12-10)
+
+Implemented the follow-up: `bench/lib/binary_search.lua`'s `M.count` no longer
+drives queries from a tail-recursive helper. It is now one flat loop whose
+`lo <= hi` arm performs a search step (advancing to the next query and resetting
+the bounds on a hit) and whose other arm advances to the next query on a miss.
+The function therefore contains exactly one loop: neither the old
+`inner loop in root trace` family (search loop nested in the driver) nor the
+`leaving loop in root trace` family (tail-recursive transition leaving the
+search loop) is reachable. `M.search` is unchanged and the duplicate lookup
+logic is still cross-checked against it.
+
+### Abort measurements
+
+Each sample is a fresh `LUA_PATH=src/?.lua ./src/luajit -jv
+bench/algorithms.lua` process.
+
+| Version | Processes | binary_search aborts | quicksort aborts |
+| --- | ---: | ---: | ---: |
+| tail-recursive driver (before) | 100 | 3 | 9 |
+| flat loop (after) | 200 + 60 | **0** | 16 + 5 |
+
+So the binary-search family is gone (0/260) and the only residual family is
+the quicksort stack-drain/partition pair at ~8% of runs. Trace counts with the
+flat driver: 48-50 on clean runs, 57-58 when the quicksort abort fires (the
+aborting run records extra side traces). The `algorithms/search` checksum is
+unchanged at `59994`.
+
+### Runtime cost
+
+The isolated search workload (`n = 10000`, `searches = 120000`, best of 3 calls
+per process) was A/B measured with 15 interleaved process pairs, each loading
+the old and new module:
+
+| Version | Median |
+| --- | ---: |
+| tail-recursive driver | 15.49 ms |
+| flat loop | 15.67 ms |
+
+That is **+1.1%**, higher than the +0.4% estimate made with fewer samples
+before this change, but still far below the +3.4% that made the merged
+quicksort loop unacceptable. The trade was accepted because it removes an
+entire non-deterministic abort family and lets the health gate become
+strictly tighter.
+
+### Health-gate tightening
+
+`test/regression/tests/test_bench_suite.lua` now enforces:
+
+- `algorithms.lua` abort budget **1** (was 2; no run in 285 has ever recorded
+  two aborts),
+- the abort allowlist is only `quicksort.lua:` with reason `inner loop in root
+  trace`; `binary_search.lua:` and the reason `leaving loop in root trace` were
+  removed (the latter was only produced by the deleted tail-recursive driver),
+- the `algorithms.lua` trace ceiling drops from **120 to 72** (twice the
+  worst observed 57-58, still far below the pre-Phase-2 163-1009 churn).
+
+`test/regression/tests/test_binary_search.lua` grew from 13 to 17 assertions:
+besides the existing linear-scan comparison it now cross-checks `M.count`
+against `M.search` on a small array and pins the zero-query and few-query
+boundary workloads (the flat loop's transition arm). `./check.sh` therefore
+runs 5 regression files / **132** assertions.
 
 
 

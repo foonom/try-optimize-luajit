@@ -3,11 +3,12 @@
 -- `search` is a plain ascending-array binary search. `count` is the benchmark
 -- workload: it runs `searches` queries against the array 2, 4, ..., 2n.
 --
--- `count` drives the queries with a tail-recursive helper and keeps the search
--- `while` loop inline in that helper. That way the search loop is the only loop
--- in the traced function and records as a root trace, instead of aborting a
--- driver `for` loop with "inner loop in root trace" (BENCH_LOG.md, Phase 2
--- optimization 2).
+-- `count` drives the queries from a single flat loop that interleaves the
+-- search step and the query transition. That way the function contains exactly
+-- one loop, so there is no enclosing loop that a nested one could abort with
+-- "inner loop in root trace", and no tail-recursive transition either (which
+-- could abort with "leaving loop in root trace"). See BENCH_LOG.md, Phase 2
+-- optimization 2 and Phase 3.
 local M = {}
 
 -- Returns the index of `want` in the ascending sub-array t[1..n], or nil.
@@ -22,33 +23,41 @@ function M.search(t, want, n)
   return nil
 end
 
--- The search loop is deliberately inlined here (instead of calling M.search)
--- so no function-call boundary encloses it: the recorder then starts the root
--- trace at this loop. The duplicate of the lookup logic is exercised against
--- M.search by test/regression/tests/test_binary_search.lua.
-local function search_queries(t, i, searches, modulus, n, hits)
-  if i > searches then return hits end
-  local want = (i * 7919) % modulus
-  local lo, hi = 1, n
-  while lo <= hi do
-    local mid = (lo + hi) >> 1
-    local v = t[mid]
-    if v == want then
-      return search_queries(t, i + 1, searches, modulus, n, hits + 1)
-    elseif v < want then
-      lo = mid + 1
-    else
-      hi = mid - 1
-    end
-  end
-  return search_queries(t, i + 1, searches, modulus, n, hits)
-end
-
--- Benchmark workload: `searches` queries against 2, 4, ..., 2n.
+-- One flat loop: `lo <= hi` selects the search step, otherwise the query
+-- transition advances to the next lookup and resets the bounds. Keeping both
+-- in a single loop means the function has exactly one loop to record, so the
+-- two residual abort families of the tail-recursive driver disappear.
+-- The lookup logic is a duplicate of M.search; test/regression/tests/
+-- test_binary_search.lua cross-checks both against a linear scan.
 function M.count(n, searches)
   local t = {}
-  for i = 1, n do t[i] = i * 2 end
-  return search_queries(t, 1, searches, n * 2, n, 0)
+  for j = 1, n do t[j] = j * 2 end
+
+  local modulus = n * 2
+  local i, hits = 1, 0
+  local lo, hi = 1, n
+  local want = (i * 7919) % modulus
+  while i <= searches do
+    if lo <= hi then
+      local mid = (lo + hi) >> 1
+      local v = t[mid]
+      if v == want then
+        hits = hits + 1
+        i = i + 1
+        lo, hi = 1, n
+        want = (i * 7919) % modulus
+      elseif v < want then
+        lo = mid + 1
+      else
+        hi = mid - 1
+      end
+    else
+      i = i + 1
+      lo, hi = 1, n
+      want = (i * 7919) % modulus
+    end
+  end
+  return hits
 end
 
 return M

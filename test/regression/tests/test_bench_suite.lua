@@ -18,8 +18,10 @@
 --     that contains two loops, the second loop "aborts" the recording, and
 --     which loop reaches its hot count first depends on trace/GC timing. See
 --     "benchmark-suite health gate" in BENCH_LOG.md. The allowlist below is
---     the two families this build produces at a measured ~9% of runs; any
---     other reason (e.g. a new abort in the sieve) fails the test,
+--     the single family this build still produces (the two loops of the
+--     explicit-stack quicksort) at a measured ~8% of runs; any other reason
+--     (e.g. a new abort in the sieve, or the binary search's removed
+--     tail-recursive driver family) fails the test,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -59,11 +61,11 @@ local EXPECTED = {
 }
 
 -- Expected benchmark count, trace ceiling and abort budget per file. Trace
--- ceilings are ~2x the stable counts (algorithms 50-60 because aborting runs
+-- ceilings are ~1.4x the stable counts (algorithms 48-58 because aborting runs
 -- record more side traces; every other file is deterministic) and stay well
 -- below the pre-Phase-2 churn.
 local FILES = {
-  ["algorithms.lua"] = { benchmarks = 5, trace_limit = 120, abort_budget = 2 },
+  ["algorithms.lua"] = { benchmarks = 5, trace_limit = 72, abort_budget = 1 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20, abort_budget = 0 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16, abort_budget = 0 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12, abort_budget = 0 },
@@ -71,15 +73,14 @@ local FILES = {
   ["table.lua"] = { benchmarks = 3, trace_limit = 30, abort_budget = 0 },
 }
 
--- The only tolerated aborted recordings: the two loops of the explicit-stack
--- quicksort (stack drain and partition) and the tail-recursive query driver of
--- the binary search (search loop and the query transition that leaves it) can
--- occasionally become the root trace instead of the other loop. Both are
--- documented in BENCH_LOG.md; line numbers are deliberately not matched.
-local ALLOWED_ABORT_FILES = { "quicksort.lua:", "binary_search.lua:" }
+-- The only tolerated aborted recording: the two loops of the explicit-stack
+-- quicksort (stack drain and partition) can occasionally become the root trace
+-- in either order. Documented in BENCH_LOG.md; line numbers are deliberately
+-- not matched. The binary search used to contribute two abort families too;
+-- its flattened single-loop query driver removed them (Phases 3).
+local ALLOWED_ABORT_FILES = { "quicksort.lua:" }
 local ALLOWED_ABORT_REASONS = {
   "inner loop in root trace",
-  "leaving loop in root trace",
 }
 
 local function allowed_abort(line)
