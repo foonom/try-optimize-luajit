@@ -45,9 +45,11 @@ trap 'rm -rf "$tmp"' EXIT
 
 results="$tmp/results.txt"
 diagnostics="$tmp/diagnostics.md"
+reasons="$tmp/reasons.md"
 report="$tmp/report.md"
 : > "$results"
 : > "$diagnostics"
+: > "$reasons"
 
 shopt -s nullglob
 files=( "$root"/bench/*.lua )
@@ -64,6 +66,16 @@ for f in "${files[@]}"; do
   traces="$(grep -Ec '^\[TRACE +[0-9]' "$tmp/jv.err" || true)"
   aborts="$(grep -Ec '^\[(TRACE ---|ABORT)' "$tmp/jv.err" || true)"
   printf '| %s | %s | %s |\n' "$base" "$traces" "$aborts" >> "$diagnostics"
+
+  # Aggregate abort reasons per file, e.g. "inner loop in root trace at
+  # algorithms.lua:23". This is what Phase 2 optimization work targets; the
+  # totals alone are too noisy to act on.
+  grep -E '^\[(TRACE ---|ABORT)' "$tmp/jv.err" 2>/dev/null \
+    | sed -E 's/^\[(TRACE ---|ABORT)[^]]*-- ([^]]*)\]$/\2/' \
+    | sort | uniq -c | sort -rn \
+    | while read -r count reason; do
+        printf '| %s | %s | %s |\n' "$base" "$count" "$reason" >> "$reasons"
+      done || true
 
   for run in $(seq 1 "$runs"); do
     "$luajit" "$f" >> "$results"
@@ -111,6 +123,15 @@ done
   printf '| File | Traces | Aborts |\n'
   printf '| --- | ---: | ---: |\n'
   cat "$diagnostics"
+
+  printf '\n### Abort reasons (`-jv`, one run per file)\n\n'
+  if [ -s "$reasons" ]; then
+    printf '| File | Count | Reason |\n'
+    printf '| --- | ---: | --- |\n'
+    cat "$reasons"
+  else
+    printf 'No aborted trace recordings.\n'
+  fi
 } > "$report"
 
 cat "$report"

@@ -77,8 +77,10 @@ Each benchmark warms up once, then times a single deterministic workload and
 asserts a known-good checksum. The runner repeats each file `RUNS` times and
 reports the median; it also performs one `luajit -jv` run per file and counts
 successful trace starts plus aborted trace recordings (`[TRACE --- ...]` /
-`[ABORT ...]`). Trace counts are informational (they can vary with JIT state);
-abort counts are the main diagnostics target for Phase 2.
+`[ABORT ...]`), and aggregates the abort *reasons* (e.g. `inner loop in root
+trace at algorithms.lua:23`) because the totals alone are too noisy to act on.
+Trace counts are informational (they can vary with JIT state); abort reasons are
+the main diagnostics target for Phase 2.
 
 Coverage:
 
@@ -127,9 +129,87 @@ Measured with the default build above; runtimes are CPU milliseconds.
 | string.lua | 8 | 0 |
 | table.lua | 12 | 0 |
 
-`algorithms.lua` is the first Phase 2 lead: its sieve/search/quicksort loops
-produce hundreds of side traces and a double-digit number of aborted
-recordings, dominated by "inner loop in root trace" and "call unroll limit
-reached". Both the trace count and abort count vary between runs, so treat them
-as qualitative diagnostics until Phase 2 makes them reproducible. All other
+`algorithms.lua` is the first Phase 2 lead: its loops produce hundreds of side
+traces and a double-digit number of aborted recordings (see the audit below).
+Both the trace count and abort count vary between runs, so treat them as
+qualitative diagnostics until Phase 2 makes them reproducible. All other
 benchmark files record no aborts at baseline.
+
+## Phase 2 trace-abort audit (`bench/algorithms.lua`, 2026-12-10)
+
+Method: `LUA_PATH=src/?.lua ./src/luajit -jv bench/algorithms.lua 2>&1 >/dev/null`
+five times, aggregating each recording abort by reason. To attribute aborts to
+individual algorithms, each function (`sieve`, `sort_sum`/`quicksort`,
+`search_count`) was also run alone in a scratch script. Line numbers below refer
+to `bench/algorithms.lua` as of this audit.
+
+### Attribution
+
+| Algorithm | Lines | Abort reasons observed | Frequency |
+| --- | --- | --- | --- |
+| quicksort partition | 21-24, 29 | `inner loop in root trace at :22/:23`, `leaving loop in root trace at :23/:24/:29`, `loop unroll limit reached at :22` | every run, most aborts |
+| quicksort recursion | 17-18 | `call unroll limit reached at :17` | 0-11 per run |
+| binary search | 76-84 | `inner loop in root trace at :80` | 0-1 per run |
+| sieve | 5-15 | none | 0 |
+| fib, matmul | 46-70 | none | 0 |
+
+Correction to the first baseline note: the aborts are **not** dominated by the
+sieve. Sieve's inner `for j = i*i, n, i` loop is recorded cleanly (its loop
+condition has no side exit worth aborting over). Quicksort's partition carries
+nearly all abort traffic; the binary search contributes exactly one "inner loop
+in root trace" per run when it manages to start a root trace at all.
+
+Per-run totals for the whole file (same program, five processes):
+
+| Run | Traces | Aborts | Dominant reasons |
+| --- | ---: | ---: | --- |
+| 1 | 271 | 4 | `inner loop in root trace` at partition :23 and search :80 |
+| 2 | 484 | 7 | partition :22/:23, `call unroll limit` at :17 |
+| 3 | 294 | 13 | partition :22/:23/:24, search :80 |
+| 4 | 836 | 31 | `call unroll limit` at :17, partition :22/:23/:24/:29 |
+| 5 | 503 | 21 | partition :22/:23/:24, search :80 |
+
+The trace count (271-1009) and abort count (4-31) are not reproducible between
+processes even though the benchmark checksums are: trace recording depends on
+when hot loops cross their hotcount thresholds relative to GC/allocation
+activity, and recursive quicksort re-enters the partition loop at different
+depths. The **reason classes** are stable; only their multiplicities move. Any
+optimization must therefore be judged on the reason classes (and on benchmark
+medians), not on a single `Traces`/`Aborts` cell.
+
+### Why these loops abort
+
+- **Quicksort partition** (`while i <= j do while t[i] < pivot ... while t[j] >
+  pivot ... end`): the recorder starts a root trace at the outer partition loop
+  and then runs into the two inner scan loops. "Inner loop in root trace" means
+  the recorder refuses to close the partition trace across a nested loop;
+  "leaving loop in root trace" is the mirror-image abort when the scan exits the
+  partition loop's range. The recursive calls (`quicksort(t, lo, j)` /
+  `quicksort(t, i, hi)`) additionally hit the unroll limit (`call unroll limit
+  reached at :17`) and occasionally the loop unroll limit on the scan.
+- **Binary search** (`while lo <= hi do ... end` inside `for i = 1, searches`):
+  the outer counted loop becomes the root trace and the search loop is an inner
+  loop, so every search iteration aborts the outer recording at `:80`; the loop
+  still executes interpreted/side-traced, which is why the benchmark is not
+  pathologically slow.
+- **Sieve**: the inner loop bound `i*i` is loop-invariant and the body has no
+  data-dependent branch, so the recorder can emit a single inner-loop trace
+  without abort.
+
+### Derived Phase 2 subtasks
+
+Ranked by estimated payoff; added to `TASKS.md`.
+
+1. **Quicksort partition trace shape** (highest volume, all aborts): make the
+   partition loop record as a root trace with side exits instead of aborting on
+   the nested scans. Guard with regression tests over sorted, reverse-sorted,
+   all-equal and duplicate-heavy inputs (the degenerate pivot cases are also
+   where interpreter/JIT divergence would show up first).
+2. **Recursive quicksort unroll limit**: measure whether a small-range insertion
+   sort / recursion cutoff removes the `call unroll limit reached` aborts and
+   the trace explosion (271-1009 traces is evidence of side-trace churn), then
+   check the effect on the `algorithms/quicksort` median.
+3. **Binary search inner loop**: restructure the search loop so it is the root
+   trace (or a proper inner loop) rather than aborting the enclosing `for`.
+   Regression-test `search_count` against the interpreter, including misses and
+   the below-range/above-range edges.
