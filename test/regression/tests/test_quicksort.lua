@@ -6,8 +6,12 @@
 -- is what removes the "inner loop in root trace" aborts documented in
 -- BENCH_LOG.md. Sorted, reverse-sorted, all-equal and duplicate-heavy arrays
 -- are the cases where the partition's pointer movement is most extreme.
--- The implementation is non-recursive (explicit range stack), so "organ_pipe"
--- is included to produce unbalanced splits and exercise many pending ranges.
+-- The implementation is non-recursive (explicit range stack, only non-empty
+-- children pushed), so the shapes matter for the stack as well: sorted and
+-- reverse-sorted input splits evenly and pushes both children at every level
+-- (deepest pending-range stack), while "organ_pipe" makes the middle pivot the
+-- minimum and leaves one child empty at every partition (maximally unbalanced,
+-- smallest stack).
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 local quicksort = dofile(dir .. "/../../../bench/lib/quicksort.lua")
@@ -87,10 +91,11 @@ for _, shape in ipairs(SHAPES) do
   h.jit_consistent(run, "quicksort " .. shape, shape, N)
 end
 
--- Depth guard: large sorted / reverse-sorted arrays and the unbalanced
--- organ-pipe pattern keep the largest number of pending ranges alive (the
--- explicit stack replaces recursion here), so a future container change
--- cannot silently diverge under the JIT.
+-- Depth guard: sorted and reverse-sorted arrays split evenly and keep both
+-- children pending at every level, so they exercise the deepest range stack
+-- (the explicit stack replaces recursion here); organ_pipe exercises the
+-- maximally unbalanced split. A future container change cannot silently
+-- diverge under the JIT.
 local DEEP = 20000
 for _, shape in ipairs({ "sorted", "reverse", "organ_pipe" }) do
   local got = run(shape, DEEP)

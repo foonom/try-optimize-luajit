@@ -1,54 +1,62 @@
 -- Quicksort used by bench/algorithms.lua and guarded by
 -- test/regression/tests/test_quicksort.lua.
 --
--- The partition is deliberately ONE flat loop. The previous Hoare partition
--- nested two scan loops inside the partition loop, which made the LuaJIT
--- recorder abort with "inner loop in root trace" / "leaving loop in root
--- trace" (see the Phase 2 audit in BENCH_LOG.md). A single loop records as a
--- root trace with side exits at the data-dependent branches instead.
+-- The whole sort is ONE loop, partition step and range bookkeeping included.
+-- An earlier version wrapped a partition loop in a short stack-drain loop; the
+-- two loops are a tracing hazard: whichever loop reaches its hot count first
+-- becomes the root trace, and when the recorder then reaches the other loop it
+-- aborts with "inner loop in root trace" (~8% of fresh processes). Earlier
+-- merged variants were rejected because they cost 3.4-66% runtime, but those
+-- put the drain in a separate flag test. Here the finish test is the natural
+-- end of the partition step: `i > gt` means this partition is done, so the
+-- same branch pushes the two pending children and pops the next range. The
+-- hot path stays a three-way partition with `pivot`/`lt`/`i`/`gt` in locals,
+-- measures the same as the two-loop version, and records deterministically as
+-- one root loop trace with side exits.
 --
--- The recursion is replaced by an explicit range stack (see the "quicksort
--- recursion side-trace volume" evaluation in BENCH_LOG.md): recursive calls
--- get traced at many different points, which produced ~3x more traces, and
--- tracing back into a recursive call re-introduced "inner loop in root trace"
--- aborts. A single non-recursive function keeps the partition loop as the only
--- loop, records deterministically, and cannot overflow the C stack.
---
--- The three-way split also moves values equal to the pivot out of the
--- recursive calls, so all-equal and duplicate-heavy inputs finish in one
--- linear partition pass rather than degenerating to quadratic time.
+-- The three-way split moves values equal to the pivot out of the remaining
+-- ranges, so all-equal and duplicate-heavy inputs finish in one linear pass.
+-- Pending ranges live in an explicit stack (no recursion, no C-stack limit)
+-- and only non-empty children are pushed, so a balanced split stores O(log n)
+-- ranges and a maximally unbalanced one stores O(1).
 
 local function quicksort(t, lo, hi)
-  local stack = {lo, hi}
-  local top = 2
-  while top > 0 do
-    hi = stack[top]
-    lo = stack[top - 1]
-    top = top - 2
-    if lo < hi then
-      local pivot = t[(lo + hi) >> 1]
-      local lt, i, gt = lo, lo, hi
-      while i <= gt do
-        local v = t[i]
-        if v < pivot then
-          t[lt], t[i] = v, t[lt]
-          lt = lt + 1
-          i = i + 1
-        elseif v > pivot then
-          t[i], t[gt] = t[gt], v
-          gt = gt - 1
-        else
-          i = i + 1
-        end
+  if lo >= hi then return end
+  local stack = {}
+  local top = 0
+  local pivot = t[(lo + hi) >> 1]
+  local lt, i, gt = lo, lo, hi
+  while true do
+    local v = t[i]
+    if v < pivot then
+      t[lt], t[i] = v, t[lt]
+      lt = lt + 1
+      i = i + 1
+    elseif v > pivot then
+      t[i], t[gt] = t[gt], v
+      gt = gt - 1
+    else
+      i = i + 1
+    end
+    if i > gt then
+      -- Partition done. Push the non-empty left/right ranges, then pop the
+      -- next pending range and set up its partition in the same iteration.
+      if lt - 1 > lo then
+        stack[top + 1] = lo
+        stack[top + 2] = lt - 1
+        top = top + 2
       end
-      -- Push both pending ranges. Empty ranges are harmless: they are popped
-      -- and skipped by the `lo < hi` guard. On balanced splits the stack holds
-      -- O(log n) ranges; the median pivot makes sorted/reverse input balanced.
-      stack[top + 1] = lo
-      stack[top + 2] = lt - 1
-      stack[top + 3] = gt + 1
-      stack[top + 4] = hi
-      top = top + 4
+      if gt + 1 < hi then
+        stack[top + 1] = gt + 1
+        stack[top + 2] = hi
+        top = top + 2
+      end
+      if top == 0 then break end
+      hi = stack[top]
+      lo = stack[top - 1]
+      top = top - 2
+      pivot = t[(lo + hi) >> 1]
+      lt, i, gt = lo, lo, hi
     end
   end
 end

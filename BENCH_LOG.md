@@ -743,6 +743,11 @@ worth a benchmark regression. Extracting the partition into its own function
 confirming that the recorder follows Lua calls into the callee's loop either
 way.
 
+That rejection was later overturned by a cheaper shape: if the partition's
+own exit test (`i > gt`) doubles as the range-bookkeeping branch instead of a
+separate flag test, the merged loop is free. See "Single-loop quicksort" at the
+end of this file.
+
 A flattened binary-search driver (query transition and search step in one loop)
 matched the checksum (`59994`) and measured only 15.54 -> 15.58 ms (+0.4%), so
 it is a viable follow-up that would remove one abort family; it is left
@@ -813,3 +818,82 @@ runs 5 regression files / **132** assertions.
 
 
 
+## Single-loop quicksort (2026-12-10)
+
+Adopted the last structural fix from the Phase 3 trace work: `bench/lib/quicksort.lua`
+now contains exactly one loop. The explicit range stack is still there, but the
+stack drain is no longer a loop of its own. The partition step is the loop body,
+and its natural end (`i > gt`) is also the range-bookkeeping step: push the
+non-empty children, pop the next pending range and re-arm `pivot`/`lt`/`gt` in
+the same iteration. Before, whichever of the two loops (drain at the old line
+24, partition at the old line 31) reached its hot count first became the root
+trace; when the recorder then reached the other loop it aborted with
+`inner loop in root trace` (~8% of fresh processes in the original sample).
+
+### Why the earlier merged-loop rejections do not apply
+
+The merged shapes measured in the Phase 3 audit put the drain behind a separate
+flag test in the loop head (`if scan then ...`), or reordered the hot path; they
+cost +3.4%, +47% and +66%. The done-test shape here does not add a test to the
+hot path: the loop is `while true`, the three-way partition body is unchanged,
+and the `i > gt` comparison that the old inner loop used as its continuation
+test now doubles as the "partition finished" branch. Only the
+once-per-partition bookkeeping moved into that branch, so `pivot`/`lt`/`i`/`gt`
+stay in locals and the hot path is byte-for-byte the old partition body.
+
+An alternative was tried and rejected: keep the two-loop driver but mark it
+`jit.off` and extract the partition into a function, expecting the partition
+loop to record as a clean root. It does not work: `-jv` then prints `JIT
+compilation disabled for function` for every exit back into the driver, plus
+`fallback to interpreter` traces — a new abort class and several fresh traces
+per sort. Discarded.
+
+### Measurements
+
+Absolute runtimes on this machine are ~19.8 ms for `algorithms/quicksort` (the
+Phase 2 numbers, ~11 ms, came from different measurement runs), so only
+interleaved A/B process pairs are comparable.
+
+| Metric | Two-loop (before) | Single loop (after) |
+| --- | ---: | ---: |
+| isolated 100k LCG sort, mean of 15 process pairs | 19.571 ms | 19.634 ms (+0.3%) |
+| `bench/algorithms.lua` quicksort, median of 15 process pairs | 19.796 ms | 19.807 ms (+0.06%) |
+| same, mean | 19.813 ms | 19.914 ms (+0.5%) |
+| root loop traces per run (`-jv`) | 2 (`quicksort.lua:24`, `:31`) | **1** (`quicksort.lua:29`) |
+| aborted recordings, fresh processes | 0/260 this session (8% in the original sample) | **0/300** |
+| traces per `bench/algorithms.lua` run | 49-50 | 59-61 |
+
+`bench/run_bench.sh` with `RUNS=7` reports 19.792 ms for `algorithms/quicksort`,
+61 traces / 0 aborts for `algorithms.lua` and zero aborts for the other five
+files.
+
+The trace count rises by ~11 side traces because the done-test branch adds
+data-dependent guards (`lt - 1 > lo`, `gt + 1 < hi`, `top == 0`) that the old
+inner loop did not have. That is still far below the Phase 2 churn
+(163-1009 traces) and below the gate ceiling.
+
+Note: the two-loop abort could not be reproduced on this machine (0/260 fresh
+`bench/algorithms.lua` processes), which is exactly why the fix is judged by
+the structural trace shape instead of by abort rates.
+
+### Regression coverage and gate changes
+
+`test/regression/tests/test_bench_suite.lua` now:
+
+- asserts **zero** aborted recordings for every benchmark file. The abort
+  allowlist (and its only `quicksort.lua:` entry) is gone; the binary-search
+  family had already been removed with its flat driver,
+- asserts that `bench/algorithms.lua` records **exactly one** root loop trace
+  mentioning `quicksort.lua` (`[TRACE n quicksort.lua:29 loop]`), pinning the
+  one-loop shape rather than only the result. Mutation-checked by putting the
+  old two-loop implementation back: it fails with
+  `algorithms.lua: quicksort records exactly one root loop trace: expected 1, got 2`,
+- raises the `algorithms.lua` trace ceiling from 72 to 78 (observed 59-61, so
+  ~1.3x headroom; still less than half of the pre-Phase-2 minimum of 163).
+
+The gate passed 25/25 consecutive runs. `test_quicksort.lua` keeps its 32
+assertions: all correctness, degenerate-shape, deep-stack and JIT/interpreter
+parity checks are unchanged; only the comments were updated to match the new
+stack semantics (sorted/reverse input now produces the deepest pending-range
+stack, `organ_pipe` the smallest). The regression suite is 5 files /
+127 assertions.

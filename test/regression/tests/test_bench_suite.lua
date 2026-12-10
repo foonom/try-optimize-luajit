@@ -13,15 +13,12 @@
 --     command or jit.* modules not installed". The exit-status check catches
 --     that, and this assertion is defense in depth for a run that loads but
 --     records nothing (which would make the abort checks below vacuous),
---   * aborted trace recordings stay inside the documented budget. Aborts are
---     not deterministic: once a root trace starts at one loop of a function
---     that contains two loops, the second loop "aborts" the recording, and
---     which loop reaches its hot count first depends on trace/GC timing. See
---     "benchmark-suite health gate" in BENCH_LOG.md. The allowlist below is
---     the single family this build still produces (the two loops of the
---     explicit-stack quicksort) at a measured ~8% of runs; any other reason
---     (e.g. a new abort in the sieve, or the binary search's removed
---     tail-recursive driver family) fails the test,
+--   * no trace recording is aborted. Every benchmark is now single-loop in
+--     its traced functions, so a root trace can never reach a second loop and
+--     abort with "inner loop in root trace" (the quicksort and binary-search
+--     families documented in "benchmark-suite health gate" in BENCH_LOG.md),
+--   * quicksort records exactly one root loop trace (see below), which pins
+--     the single-loop sort shape rather than just its result,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -60,40 +57,16 @@ local EXPECTED = {
   ["table/hash_sum"] = "800400000",
 }
 
--- Expected benchmark count, trace ceiling and abort budget per file. Trace
--- ceilings are ~1.4x the stable counts (algorithms 48-58 because aborting runs
--- record more side traces; every other file is deterministic) and stay well
--- below the pre-Phase-2 churn.
+-- Expected benchmark count and trace ceiling per file. Trace ceilings are
+-- ~1.3x the stable counts and stay well below the pre-Phase-2 churn.
 local FILES = {
-  ["algorithms.lua"] = { benchmarks = 5, trace_limit = 72, abort_budget = 1 },
-  ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20, abort_budget = 0 },
-  ["ffi.lua"] = { benchmarks = 2, trace_limit = 16, abort_budget = 0 },
-  ["numeric.lua"] = { benchmarks = 3, trace_limit = 12, abort_budget = 0 },
-  ["string.lua"] = { benchmarks = 3, trace_limit = 20, abort_budget = 0 },
-  ["table.lua"] = { benchmarks = 3, trace_limit = 30, abort_budget = 0 },
+  ["algorithms.lua"] = { benchmarks = 5, trace_limit = 78 },
+  ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
+  ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
+  ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
+  ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
+  ["table.lua"] = { benchmarks = 3, trace_limit = 30 },
 }
-
--- The only tolerated aborted recording: the two loops of the explicit-stack
--- quicksort (stack drain and partition) can occasionally become the root trace
--- in either order. Documented in BENCH_LOG.md; line numbers are deliberately
--- not matched. The binary search used to contribute two abort families too;
--- its flattened single-loop query driver removed them (Phases 3).
-local ALLOWED_ABORT_FILES = { "quicksort.lua:" }
-local ALLOWED_ABORT_REASONS = {
-  "inner loop in root trace",
-}
-
-local function allowed_abort(line)
-  local file_ok = false
-  for _, name in ipairs(ALLOWED_ABORT_FILES) do
-    if line:find(name, 1, true) then file_ok = true break end
-  end
-  if not file_ok then return false end
-  for _, reason in ipairs(ALLOWED_ABORT_REASONS) do
-    if line:find(reason, 1, true) then return true end
-  end
-  return false
-end
 
 local function sh_quote(s)
   return "'" .. s:gsub("'", "'\\''") .. "'"
@@ -133,6 +106,22 @@ local function parse(out)
   return traces, aborts, benches
 end
 
+-- Counts root loop traces that mention `needle` (plain text, e.g.
+-- "quicksort.lua:"). A root loop line has no side-trace parent prefix:
+--   [TRACE   3 quicksort.lua:20 loop]      root loop trace
+--   [TRACE  10 (3/1) quicksort.lua:24 -> 3] side trace, not counted
+--   [TRACE   4 quicksort.lua:31 -> 20]      root side trace from a loop exit
+local function loop_roots(out, needle)
+  local n = 0
+  for line in out:gmatch("[^\n]+") do
+    if line:match("^%[TRACE +%d+ [^%(]") and line:match(" loop%]$")
+      and line:find(needle, 1, true) then
+      n = n + 1
+    end
+  end
+  return n
+end
+
 local function list_bench_files()
   local files = {}
   local pipe = io.popen("ls " .. sh_quote(benchdir) .. "/*.lua 2>/dev/null")
@@ -169,16 +158,11 @@ for _, path in ipairs(files) do
         base .. ": checksum for " .. bench.name)
     end
 
-    local undocumented = 0
-    for _, line in ipairs(aborts) do
-      if not allowed_abort(line) then
-        undocumented = undocumented + 1
-      end
+    h.eq(#aborts, 0, base .. ": no aborted trace recordings")
+    if base == "algorithms.lua" then
+      h.eq(loop_roots(out, "quicksort.lua:"), 1,
+        base .. ": quicksort records exactly one root loop trace")
     end
-    h.eq(undocumented, 0, base .. ": no undocumented abort reasons")
-    h.ok(#aborts <= spec.abort_budget,
-      base .. ": " .. #aborts .. " aborted recording(s) within budget " ..
-      spec.abort_budget)
   end
 end
 
