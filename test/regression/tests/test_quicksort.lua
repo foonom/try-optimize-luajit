@@ -79,6 +79,39 @@ for _, shape in ipairs(SHAPES) do
   h.jit_consistent(run, "quicksort " .. shape, shape, N)
 end
 
+-- Worst-case recursion depth: on a large sorted / reverse-sorted array the
+-- recursive calls run deepest before the median pivot rebalances. This is the
+-- guard requested by the "recursive quicksort unroll limit" evaluation in
+-- BENCH_LOG.md, so a future recursion change cannot silently diverge under the
+-- JIT.
+local DEEP = 20000
+for _, shape in ipairs({ "sorted", "reverse" }) do
+  local got = run(shape, DEEP)
+  local want = build(shape, DEEP)
+  table.sort(want)
+  h.ok(same_values(got, want, DEEP),
+    "quicksort matches table.sort for deep " .. shape)
+  h.jit_consistent(run, "quicksort deep " .. shape, shape, DEEP)
+end
+
+-- Small-range guard: if a future change adds an insertion-sort cutoff (the
+-- alternative evaluated and rejected in BENCH_LOG.md), every size below and
+-- around the cutoff must still sort identically. Sizes 0-32 cover the empty
+-- range and the one-element/two-element edges too.
+local function small_sizes_ok(shape)
+  for n = 0, 32 do
+    local got, want = run(shape, n), build(shape, n)
+    table.sort(want)
+    if not same_values(got, want, n) then return false, n end
+  end
+  return true
+end
+for _, shape in ipairs(SHAPES) do
+  local ok, n = small_sizes_ok(shape)
+  h.ok(ok, "quicksort sorts every size 0-32 for " .. shape ..
+    (ok and "" or (" (failed at n=" .. tostring(n) .. ")")))
+end
+
 -- Make sure the partition loop is actually compiled, otherwise the parity
 -- checks above would silently only exercise the interpreter.
 h.assert_traced(function() return run("random", 2000) end, "quicksort")

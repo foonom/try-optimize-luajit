@@ -381,3 +381,82 @@ JIT/interpreter parity at `n = 50000` (reference count 5133), pins the
 benchmark checksum `sieve(3000000) == 216816` and requires that the marking
 loop actually compiles. This closes the "sieve still needs a case" item in
 `TASKS.md`.
+
+## Phase 2 evaluation: quicksort recursion cutoff (2026-12-10)
+
+This closes the "recursive quicksort unroll limit" subtask. The question was
+whether a small-range recursion cutoff (insertion sort) is still worth adding
+after the single-loop partition, and what it does to the
+`algorithms/quicksort` median and trace count.
+
+### Current state: the unroll aborts are already gone
+
+`luajit -jv bench/algorithms.lua`, eight consecutive processes after the
+partition change: **165 traces / 0 aborts** in every run. The former
+`call unroll limit reached` class no longer appears, confirming the note left
+in `TASKS.md`.
+
+### Method
+
+Isolated workload mirroring `sort_sum(100000)` in `bench/algorithms.lua`
+(LCG-filled array, one warm-up sort, then a second pass) to keep
+`algorithms.lua`'s other benchmarks out of the trace count. The cutoff variant
+is the same three-way partition with `if hi - lo < CUTOFF then insert_sort(...)`
+at the top of each recursive call; `insert_sort` is a standard insertion sort
+over the small range. Runtimes are the median of 10 interleaved timed sorts per
+process (baseline and variant alternate to spread machine drift), three
+processes per cutoff (CPU ms).
+
+### Runtime: no measurable win
+
+| Cutoff | Process medians, baseline vs variant (ms) |
+| ---: | --- |
+| 4 | 11.108/11.243, 11.071/11.262, 11.091/11.303 |
+| 8 | 11.063/11.322, 11.091/11.394, 11.082/11.261 |
+| 12 | 11.082/11.031, 11.096/11.055, 11.105/11.046 |
+| 16 | 11.077/11.245, 11.096/11.230, 11.067/11.212 |
+| 24 | 11.047/10.992, 11.105/11.025, 11.088/11.022 |
+
+Every pair is within ~2%, and the sign flips with the cutoff (small cutoffs are
+slower, 12/24 marginally faster), so this is noise rather than an effect.
+
+### Trace diagnostics: the cutoff makes them worse
+
+`luajit -jv` on the isolated workload, traces / aborts per process:
+
+| Cutoff | Run 1 | Run 2 | Run 3 |
+| ---: | ---: | ---: | ---: |
+| none (current) | 120 / 0 | 120 / 0 | 120 / 0 |
+| 4 | 164 / 15 | 161 / 16 | 178 / 11 |
+| 8 | 179 / 9 | 188 / 6 | 183 / 8 |
+| 12 | 229 / 1 | 116 / 1 | 199 / 0 |
+| 16 | 199 / 0 | 203 / 1 | 202 / 1 |
+| 24 | 93 / 0 | 133 / 3 | 119 / 3 |
+| 32 | 112 / 2 | 116 / 3 | 98 / 2 |
+
+The baseline is the only shape with *both* a stable count and zero aborts. The
+cutoff's nested insertion loops re-introduce the previously eliminated abort
+classes: aggregated over four runs each, cutoff 4 produced `leaving loop in
+root trace` at the insertion loop and `inner loop in root trace` at the
+partition loop, and cutoff 24 produced the same `inner loop in root trace` at
+the partition loop. A few cutoff sizes sometimes show fewer traces, but they
+buy that with aborted recordings, i.e. partially interpreted code.
+
+### Decision
+
+**Do not add a quicksort cutoff.** It does not speed up the benchmark, does not
+reliably reduce traces, and regresses the abort-free trace baseline that the
+earlier Phase 2 work established. `bench/lib/quicksort.lua` is unchanged.
+
+### Regression coverage
+
+`test/regression/tests/test_quicksort.lua` grew from 18 to **27 assertions**:
+
+- deep-recursion parity on 20,000-element already-sorted and reverse-sorted
+  arrays (the worst-case recursion depth this subtask was concerned about),
+  checked against `table.sort` and the interpreter;
+- a small-range sweep that sorts every size `0..32` for all five shapes, so an
+  insertion-sort cutoff (or any other size-dependent special case) cannot be
+  added later without keeping these boundary sizes identical to the reference.
+
+`./check.sh` passes with the new suite (4 files / 62 assertions).
