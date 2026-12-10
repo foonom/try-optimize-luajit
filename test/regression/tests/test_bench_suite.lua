@@ -55,6 +55,11 @@
 --     table-library fast function and the traced library function cannot
 --     silently become interpreted, and pins the exact trace total so the side
 --     trace carrying table.clear and its stale-sentinel read cannot disappear,
+--   * the raw table-access family records both of its flat loops as root
+--     traces (the array builder and the rawget/rawset round trip, the array
+--     builder and the rawequal walk) and nothing else at root level, so a
+--     raw* fast function that fell back to an interpreted C call cannot hide
+--     behind the file total,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -120,6 +125,8 @@ local EXPECTED = {
   ["pattern/gmatch"] = "1200000",
   ["pattern/gsub"] = "1011850",
   ["pattern/match"] = "432700",
+  ["raw/access"] = "156000000",
+  ["raw/equal"] = "1500000",
   ["strfast/byte"] = "2970000000",
   ["strfast/char"] = "253499944",
   ["strfast/rep"] = "20400000",
@@ -154,6 +161,7 @@ local FILES = {
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
+  ["raw.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["strfast.lua"] = { benchmarks = 4, trace_limit = 10 },
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -207,7 +215,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 16, "bench/ contains the expected sixteen benchmark files")
+h.eq(#files, 17, "bench/ contains the expected seventeen benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -314,6 +322,19 @@ for _, path in ipairs(files) do
         base .. ": the tostring and tonumber drivers record one root loop trace each")
       h.eq(traces, 2,
         base .. ": the conversion drivers record exactly two traces and no side traces")
+    end
+    if base == "raw.lua" then
+      -- Both drivers are two flat loops each: the array builder plus the
+      -- rawget/rawset round trip for access, and the two-array builder plus the
+      -- rawequal walk for equal. The rawequal walk also records four side
+      -- traces, one per value kind (number, string, table-equal, table-unequal),
+      -- because the array holds mixed types; the exact total of 13 is pinned so
+      -- a rawequal lowering that stopped compiling one of the mixed-type paths
+      -- (or a builder that stopped being traced) comes in under both counts.
+      h.eq(jv.loop_roots(out, "raw.lua:"), 4,
+        base .. ": both builders and both raw-access drivers record root loop traces")
+      h.eq(traces, 13,
+        base .. ": the raw table-access drivers record four root loops and nine side traces")
     end
     if base == "ffi.lua" then
       -- struct_sum records a store and a load loop, memcpy a fill and a copy

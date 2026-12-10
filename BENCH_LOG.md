@@ -3985,3 +3985,136 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 18: Raw Table-Access Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+`rawget`, `rawset` and `rawequal` are the base library's "skip the metamethod"
+API, and all three are recorded by `src/lj_ffrecord.c` (`recff_rawget`,
+`recff_rawset` through `lj_record_idx`; `recff_rawequal` through
+`lj_record_objcmp`). Nothing in the suite called any of them: the table/iter
+families only used plain indexing (`__index`/`__newindex` dispatch was timed by
+the `oop` family, but not the *bypass*), and comparisons were never the timed
+operation. A regression that routed `rawget`/`rawset` back through the
+metamethod path, or that made `rawequal` call `__eq`, would have been invisible.
+
+`rawlen` stays out on purpose: the default (Lua 5.1) build registers
+`recff_rawlen` only under `LJ_52`, so `rawlen == nil` here. Covering it would
+make the benchmark build-dependent, which the suite avoids.
+
+### New workloads in `bench/lib/raw.lua` and `bench/raw.lua`
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `raw/access` | 40 x 200000: build the array, then `rawget` + `rawset` (`v + 1`) per step | 156000000 | `n * rounds(rounds - 1)/2` |
+| `raw/equal` | 20 x 100000: build two mixed-type arrays, then one `rawequal` per step | 1500000 | `rounds * 3n/4` (n divisible by 4) |
+
+`raw/access` reads the value *before* storing it, so cycle `c` adds `c` per
+slot: the first cycle reads the freshly zeroed slots, which is why
+`access(1, n) == 0` and a broken "store then read" order is caught by the
+pinned `access(2, 1) = 1`.
+
+`raw/equal` is the interesting one. The two arrays hold the same kind of value
+at each index: a shared table, an interned string `"abc"`, a plain number, or
+the pair `(o1, o2)` of two distinct tables whose metatable has
+`__eq = function() return true end`. `rawequal` is true for the first three
+kinds and **false for the object pair**, while `==` would be true for all four.
+That is what makes the checksum able to distinguish a raw comparison from a
+metamethod dispatch: rewriting the workload's `rawequal` as `==` changes
+`raw.equal(1, 4)` from 3 to 4 (pinned), and a bench run would checksum
+`rounds * n` instead of `rounds * 3n/4`.
+
+Both drivers are one flat loop, the shape the numeric/math/conv families use.
+
+### `-jdump=i` evidence
+
+The raw paths really are compiled (colors stripped):
+
+```
+raw/access 0020 > fun EQ  rawget          raw/equal 0017 > p64 HREFK "rawequal" @25
+           0028 > num ALOAD 0027                    0034 > fun EQ  rawget
+           0030 > fun EQ  rawset                    0035 > num EQ  0033 0027
+           0033   num ASTORE 0027 0031              0055 > num EQ  0054 0051
+```
+
+`ALOAD`/`ASTORE` are the same IR plain indexing emits, guarded by a
+`fun EQ rawget`/`rawset` identity check; the `rawequal` walk lowers to a direct
+value/identity comparison (`num EQ`, `str EQ`, `tab EQ`, `tab NE`) behind the
+`fun EQ rawequal` guard. The mixed-type array is what produces the side traces:
+one per value kind, including the `tab NE` path for the `(o1, o2)` pair.
+
+### Trace shape: 13 traces / 4 root loops / zero aborts in 25/25 processes
+
+`bench/raw.lua` records exactly **13 traces, 4 root loop traces and 0 aborts in
+25/25** fresh `-jv` processes (and 9 side traces): the builder + main loop of
+`access` (2 roots) and the two-array builder + `rawequal` walk of `equal`
+(2 roots), plus 9 side traces for the mixed-type loads and the object-pair
+comparison. Trace count is identical in every process, so no allowlist entry is
+needed.
+
+### New coverage in `test/regression/tests/test_raw.lua` (50 assertions)
+
+* Pinned small values and the zero-round / zero-element edges, including
+  `access(1, 10) = 0` (read before store), `access(2, 1) = 1` and every
+  `equal(1, n)` up to `n = 10`.
+* A `rounds = 0..3` x `n = 0..40` grid for both drivers against models built
+  without `rawget`/`rawset`/`rawequal`: a closed form for `access`, and an
+  identity-id model for `equal` (a shared table gets the same id, the two
+  objects get different ids, numbers compare by value).
+* The semantic contract that makes the lowering valid: `rawget` bypasses a
+  `__index` function (and a plain read still calls it), `rawset` bypasses a
+  `__newindex` function (and a plain write still calls it — using a *different*
+  key, because `__newindex` only fires for an absent key), `rawequal` ignores
+  `__eq`, `rawequal(1, 1.0)` is true, `not rawequal(1, "1")`, `rawequal(nil,
+  nil)`.
+* JIT/interpreter parity at 4 x 1000 and `assert_traced` for both drivers.
+* Dispatch assertions: wrapping the `rawget`/`rawset`/`rawequal` globals keeps
+  both results and observes exactly one call per loop step (10/10 for
+  `access(2, 5)`, 8 for `equal(1, 8)`), which catches "raw is just a normal
+  read/compare" even though the checksum cannot.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `rawget(t, i)` -> `t[i]` | "access calls rawget once per loop step" (0 vs 10) |
+| `rawequal(a[i], b[i])` -> `a[i] == b[i]` | `equal(1, 4)` returns 4 instead of 3, grid and checksum |
+| store-before-read in `access` | `access(1, 10) = 0` / `access(2, 1) = 1` |
+| `o1`/`o2` built as the same table | `equal(1, 4)` and the grid |
+| gate checksum for `raw/access` changed | "checksum for raw/access" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the two checksums, expects
+**two** `raw.lua` benchmarks and seventeen benchmark files, and adds an exact
+"4 root loops / 13 traces" assertion (177 -> 187 assertions). The `raw.lua`
+trace ceiling is 20.
+
+### Host note
+
+This host is still the slower Phase 13-17 machine, so the appended report is
+filtered to `raw.lua`. Three filtered 5-sample reports:
+`raw/access` 20.313/20.342/20.376 ms, `raw/equal` 19.431/19.459/19.358 ms.
+Checksums and trace counts are host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-10T23:42:59Z)
+
+LuaJIT: `LuaJIT 2.1.1796945210 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| raw/access | 20.402 | 156000000 |
+| raw/equal | 19.321 | 1500000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| raw.lua | 13 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
