@@ -936,3 +936,42 @@ test loads the exact module the benchmark times instead of a re-typed copy.
 `./check.sh` now runs 6 regression files / 152 assertions. The remaining
 families (table, string, coroutine, ffi) are split into per-family subtasks in
 `TASKS.md`.
+
+
+
+## Table benchmark parity coverage (2026-12-10)
+
+Second slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The three table workloads moved verbatim from
+`bench/table.lua` into `bench/lib/table.lua` (`array_sum`, `hash_sum`,
+`alloc_sum`), and `bench/table.lua` is now a thin caller at the original sizes.
+As with numeric/sieve/quicksort/binary-search, the regression test loads the
+exact module the benchmark times.
+
+- All three benchmark checksums are unchanged
+  (`200010000000`, `800400000`, `2000040000000`).
+- `luajit -jv bench/table.lua` still records 12 traces / 0 aborts. The loops are
+  unchanged, only their enclosing function locals moved into the module; the
+  health gate's `table.lua` ceiling of 30 traces and zero-abort rule still hold.
+- A `RUNS=3` sample of the full suite gives `table/array_sum` 31.949 ms,
+  `table/hash_sum` 42.881 ms and `table/alloc_sum` 42.165 ms, consistent with
+  earlier table samples (`~32 / ~44 / ~42 ms`), i.e. no measurable change.
+
+### New `test/regression/tests/test_table.lua` (26 assertions)
+
+- Pins small values for all three loops, including the zero-round and
+  zero-element edges.
+- Cross-checks a `rounds = 0..5` x `n = 0..100` grid against closed forms
+  instead of another copy of the loops:
+  `array_sum`/`hash_sum` = `rounds * n(n + 1) / 2`, `alloc_sum` =
+  `rounds * n(n + 2)`. All products are well below 2^53, so the comparisons are
+  exact. The hash loop is included so a broken string-key path (e.g. a wrong
+  key shape that collides for all `i`) cannot pass unnoticed.
+- JIT/interpreter parity via `h.jit_consistent` at `20x2000`, `10x200` and
+  `20x2000` respectively, with the expected value supplied from the closed form
+  so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for each loop, so the parity checks cannot silently run only
+  in the interpreter.
+
+`./check.sh` now runs 7 regression files / 177 assertions. The remaining
+families (string, coroutine, ffi) stay as per-family subtasks in `TASKS.md`.
