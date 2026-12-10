@@ -1022,3 +1022,46 @@ test loads the exact module the benchmark times.
 
 `./check.sh` now runs 8 regression files / 205 assertions. The remaining
 families (coroutine, ffi) stay as per-family subtasks in `TASKS.md`.
+
+## Coroutine benchmark parity coverage (2026-12-10)
+
+Fourth slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The `resume_sum` and `wrap_sum` loops moved verbatim
+from `bench/coroutine.lua` into `bench/lib/coroutine.lua`, and
+`bench/coroutine.lua` is now a thin caller at the original sizes. As with the
+other families, the regression test loads the exact module the benchmark times.
+
+- Both benchmark checksums are unchanged (`80000200000`,
+  `320000400000`).
+- `luajit -jv bench/coroutine.lua` records the same 9 traces / 0 aborts before
+  and after the move, in 10/10 fresh processes each. That is still well under
+  the health gate's `coroutine.lua` ceiling of 20 traces and its zero-abort
+  rule. Moving the loop bodies also moves the line numbers in the trace
+  diagnostics (`coroutine.lua:19-38` instead of `:7-24`), which the gate does
+  not pin.
+- Runtime is unchanged within noise: 7 interleaved runs of the whole benchmark
+  against the pre-move file (`git show HEAD:bench/coroutine.lua`) give medians
+  of 24.245 -> 23.837 ms for `coroutine/resume` and 23.626 -> 24.059 ms for
+  `coroutine/wrap` (-1.7% / +1.8%, i.e. the run-to-run spread of this
+  coroutine-heavy workload).
+
+### New `test/regression/tests/test_coroutine.lua` (16 assertions)
+
+- Pins small values for both drivers, including `n = 0`, which exercises the
+  "first resume already reports dead" arm of `resume_sum` and the zero-trip
+  driver loop in `wrap_sum`.
+- Cross-checks every `n = 0..200` against `n(n + 1) / 2`, computed independently
+  of the loops. Both drivers yield 1..n exactly once, so any wrong yield count
+  or a skipped/duplicated value shows up as a mismatch.
+- JIT/interpreter parity via `h.jit_consistent` at `n = 5000` (12502500) and
+  `n = 10000` (50005000), with the expected value supplied from the closed form
+  so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for both drivers, so the parity checks cannot silently run
+  only in the interpreter. The resume/yield pairs are stitched, so a trace
+  appears within a couple of calls.
+- Mutation-checked: yielding `i + 1` instead of `i` makes the small-value
+  assertion fail, and yielding `n - 1` values while still resuming `n` times
+  makes `wrap_sum` raise inside the benchmark module.
+
+`./check.sh` now runs 9 regression files / 219 assertions. The remaining family
+is `ffi`, still a subtask in `TASKS.md`.
