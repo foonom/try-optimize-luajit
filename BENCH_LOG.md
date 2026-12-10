@@ -1641,3 +1641,59 @@ numbers) stayed green.
 - `./check.sh` passes: 18 regression files / 564 assertions (was 17 / 526),
   plus the unchanged unit suite (101 assertions) and the external corpus
   (505/508, 3 known failures).
+
+## Top-level entry-point self-coverage (2026-12-10)
+
+Every other gate in this repository tests a piece of the harness. `./check.sh`
+is the piece that produces the verdict: it builds, runs the `test/unit/` bash
+glob, then `test/regression/run.lua`, then `test/luajit-test/run.lua`, and its
+exit status is what CI reports. Nothing exercised it, so a dropped `set -e`
+(a failing stage would no longer fail the build), a lost `shopt -s nullglob`
+(an empty `test/unit/` would pass the literal glob to the interpreter and fail
+or silently skip), a dropped stage, or a reordering that hides a failure could
+all change the verdict while this suite stayed green.
+
+### New `test/regression/tests/test_check_script.lua` (46 assertions, ~0.27 s)
+
+The test copies the **real** `check.sh` into small fixture trees under
+`os.tmpname()` and runs it with `bash ./check.sh` from inside each tree, so it
+exercises the actual file. Each fixture has a trivial `Makefile` with an `all`
+target and a `src/luajit` shim that appends its first argument to
+`calls.log` and then `exec`s this test's interpreter. The interpreter path is
+absolutized, because `check.sh` starts the runner as `./src/luajit` and
+`arg[-1]` is therefore relative to the repository root.
+
+Pinned behaviour:
+
+- Both half-initialized trees (no `Makefile`; `Makefile` without `src/`) print
+  the skip message, exit 0, print no `check.sh: OK` and invoke no interpreter.
+- A healthy tree: the build runs before the unit suite, both `test/unit/*.lua`
+  files are announced and really executed, the regression stub runs before the
+  corpus stage, and `check.sh: OK` is the last line. The interpreter-call log
+  has exactly five entries in order: `-e`, the two unit files (order-insensitive
+  because it is glob order), `test/regression/run.lua`,
+  `test/luajit-test/run.lua`.
+- An empty `test/unit/` announces nothing, makes only the sanity + regression +
+  corpus calls, and still exits 0. This is the `nullglob` contract.
+- Each failing stage (build, unit file, regression run, corpus) exits non-zero,
+  prints no `check.sh: OK`, and stops the later stages: a failing build makes
+  no interpreter call, a failing unit file stops before the regression suite,
+  a failing regression run stops before the corpus, and a failing corpus leaves
+  the corpus as the last call.
+- The real `check.sh` still starts with `#!/usr/bin/env bash` and contains
+  `set -euo pipefail`; the fail-fast expectations above depend on both. The
+  file under test is read from the repository, so a paraphrase cannot pass.
+
+### Verification
+
+- Mutation checks (all reverted): removing `set -e` fails the strict-mode pin,
+  removing `shopt -s nullglob` fails "an empty unit suite still exits 0"
+  (status 256), deleting the corpus stage fails "the external corpus runs", and
+  swapping the regression and corpus stages fails "the regression suite runs
+  before the corpus".
+- No production code, benchmark workload, checksum, trace count or timing
+  changed; this is a pure gate. The new test runs in ~0.27 s (bash + `make` +
+  five interpreter processes per healthy fixture).
+- `./check.sh` passes: 19 regression files / 610 assertions (was 18 / 564),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
