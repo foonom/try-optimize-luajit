@@ -62,8 +62,9 @@ Shared helpers live in `test/regression/lib/harness.lua`, which reuses
 | `test_jit_core.lua` | JIT/interpreter parity for integer and float loops, `bit.*`, string building, table insert/lookup/delete, loop edge cases; verifies the integer loop is actually traced | 7 |
 | `test_quicksort.lua` | the benchmark's exact sort (`bench/lib/quicksort.lua`) on random, sorted, reverse-sorted, all-equal and duplicate-heavy arrays; empty/single/two-element and sub-range edges; JIT/interpreter parity; verifies a trace is created | 18 |
 | `test_binary_search.lua` | the benchmark's exact search (`bench/lib/binary_search.lua`): hits at both ends and the middle, misses below/above the range and in a hole, empty array, default `#t` bound; `count` against a linear scan and the interpreter; benchmark checksum; verifies traces are created | 14 |
+| `test_sieve.lua` | the benchmark's exact sieve (`bench/lib/sieve.lua`): known `pi(n)` for `n` in 0-10000, every `n <= 400` cross-checked against trial division, JIT/interpreter parity at `n = 50000`, benchmark checksum, verifies a trace is created | 14 |
 
-Baseline total: **3 files, 39 assertions, all passing**.
+Baseline total: **4 files, 53 assertions, all passing**.
 
 ## Benchmarks
 
@@ -351,3 +352,32 @@ below the range, above the range and in a hole, the empty array and the default
 `#t` bound; compares `count` with a naive linear scan and with the interpreter
 (`h.jit_consistent`); pins the benchmark checksum (`59994`); and requires that
 both `count` and `search` actually compile.
+
+## Regression hardening: sieve coverage (2026-12-10)
+
+Change: the sieve in `bench/algorithms.lua` moved verbatim to
+`bench/lib/sieve.lua`, so the regression suite can exercise the benchmark's
+exact implementation (same pattern as `quicksort.lua` and
+`binary_search.lua`). The loop shape is unchanged: the inner
+`for j = i * i, n, i do composite[j] = true end` marking loop has a
+loop-invariant bound and no data-dependent branch, which is why the Phase 2
+audit found no aborts there.
+
+This is test-only hardening, not an optimization. Verification:
+
+- `./src/luajit -jv bench/algorithms.lua` still records **0 aborts**.
+- `RUNS=5 ./bench/run_bench.sh` keeps the `algorithms/sieve` checksum at
+  `216816` and reports "No aborted trace recordings". The median this run was
+  35.669 ms, but the machine showed the same drift on untouched benchmarks as
+  in the previous entry (baseline 27.069 ms was measured on a faster pass), so
+  no runtime claim is made.
+- `./check.sh` passes: 4 regression files, 53 assertions.
+
+Regression coverage: `test/regression/tests/test_sieve.lua` (14 assertions)
+pins the known prime counts for `n = 0, 1, 2, 3, 4, 10, 100, 1000, 10000`,
+cross-checks the sieve against an independent trial-division reference for
+every `n <= 400` (so a wrongly pinned constant would be caught), asserts
+JIT/interpreter parity at `n = 50000` (reference count 5133), pins the
+benchmark checksum `sieve(3000000) == 216816` and requires that the marking
+loop actually compiles. This closes the "sieve still needs a case" item in
+`TASKS.md`.

@@ -2,17 +2,9 @@
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local b = dofile(dir .. "/lib/bench.lua")
 
-local function sieve(n)
-  local composite = {}
-  local count = 0
-  for i = 2, n do
-    if not composite[i] then
-      count = count + 1
-      for j = i * i, n, i do composite[j] = true end
-    end
-  end
-  return count
-end
+-- Sieve of Eratosthenes: its inner loop records as a clean trace. Shared with
+-- test/regression so the benchmark's exact sieve is covered by parity tests.
+local sieve = dofile(dir .. "/lib/sieve.lua")
 
 -- Single-loop three-way partition: records as a root trace instead of
 -- aborting on nested scan loops. Shared with test/regression so the
