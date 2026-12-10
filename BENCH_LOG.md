@@ -1435,3 +1435,65 @@ The file runs in ~0.1 s (14 child processes, no timing).
 - `./check.sh` passes: 14 regression files / 379 assertions (was 13 / 338),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## External-corpus gate self-coverage (2026-12-10)
+
+`./check.sh` depends on `test/luajit-test/run.lua` for the whole external
+corpus: it runs the 508-test LuaJIT-test-cleanup corpus and fails the build on
+an unexpected failure, a stale allowlist entry, or a changed test count. That
+was the last untested piece of the harness — its parsing and verdict logic had
+no coverage at all, so a parse regression could either make the gate report
+success while tests fail (silently weakening `check.sh`) or make the allowlist
+stale-fail on every run.
+
+### `test/luajit-test/gate.lua`: pure parsing and verdict
+
+The driver's output parsing and the allowlist decision moved out of `run.lua`
+into `gate.lua`, which has no IO:
+
+- `M.parse(out)` returns `passed`, `failed` (or `passed == nil` when the driver
+  never reported a result), a set of failing test keys and their first-seen
+  order. Under `--quiet` the corpus driver only prints `[n/m] <file> --- <name>`
+  progress lines for failures, and that format is the allowlist key.
+- `M.check(expected, passed, failed, failures, order, known)` returns a list of
+  errors: driver crash, total-count change, unexpected failures, stale
+  allowlist entries. Every problem is reported, not just the first, and the
+  count error comes first as before.
+- The stale-allowlist message now sorts its keys. It used `pairs()` order
+  before, so the same failure could print its two keys in either order.
+
+`run.lua` keeps all IO and gained two options so fixtures can drive the real
+wrapper: `--dir DIR` (corpus directory, default this script's directory) and
+`--expect N` (test count, default the vendored 508). Unknown options, a missing
+option value, and a missing corpus `test.lua`/`known_failures.lua` exit 1 with
+a `luajit-test:` diagnostic; the last case fails before any timing run.
+
+### New `test/regression/tests/test_luajit_test_gate.lua` (51 assertions)
+
+- parse: the real 3-test shape with an interleaved traceback and a glued
+  summary, a summary without a failed count, `0 passed, 1 failed`, a crashing
+  driver (`passed == nil`), and duplicate progress lines deduplicated.
+- verdict: healthy, allowlisted failure, unexpected failure (named), stale
+  allowlist (named and sorted), count change (message explains the fix),
+  count + unexpected reported together in order, crash, and several unexpected
+  failures kept in corpus order.
+- real wrapper on fixture corpora (`test.lua` replays a canned output file):
+  exit 0 and exact summary line for a healthy corpus and for an allowlisted
+  failure, non-zero with the expected message for unexpected / stale / count
+  change / crash, the corpus output echoed on failure, the corpus driver
+  started under the wrapper's own interpreter (`arg[-1]`, proved by a fixture
+  that only reports a result when `jit` is present), unknown option, missing
+  `--dir`/`--expect` values, and a missing corpus directory.
+
+### Verification
+
+- Mutation checks: changing the progress-line pattern from `^[%d+/%d+] ...` to
+  `^[%d+%d+] ...` fails `parse collects only progress-tagged lines as
+  failures`; disabling the stale check (`if false then`) fails `a stale
+  allowlist is one error`. Both mutations were reverted.
+- Real wrapper unchanged: `luajit-test: 505/508 passed, 3 known failure(s)`,
+  exit 0; `--bogus` and `--dir /nope` exit 1 with the documented messages.
+- The new test runs in ~0.05 s (8 fixture child processes, no timing).
+- `./check.sh` passes: 15 regression files / 430 assertions (was 14 / 379),
+  plus the unchanged unit suite (101 assertions) and the external corpus
+  (505/508, 3 known failures).

@@ -12,9 +12,10 @@ public LuaJIT test corpus: `LuaJIT/LuaJIT-test` itself returns HTTP 404).
 | Not vendored | the repository's `bench/` subtree (this repo has its own `bench/`) |
 | License | public domain / contributed test code, see `UPSTREAM-README` |
 
-The corpus is unmodified except for the two files this wrapper adds
-(`run.lua`, `known_failures.lua`) and `UPSTREAM-README` (the original repository
-`README`, moved here so the corpus tree stays byte-identical to upstream).
+The corpus is unmodified except for the three files this wrapper adds
+(`run.lua`, `gate.lua`, `known_failures.lua`) and `UPSTREAM-README` (the
+original repository `README`, moved here so the corpus tree stays byte-identical
+to upstream).
 
 ## How it is run
 
@@ -36,6 +37,13 @@ positional test numbers. The gate fails when:
 - a test outside the allowlist fails (new regression), or
 - an allowlisted test starts passing (stale allowlist), or
 - the number of tests changes (`EXPECTED_TESTS` in `run.lua`).
+
+The output parsing and the allowlist verdict live in `gate.lua` (pure
+functions, no IO) so they can be tested without running the corpus;
+`test/regression/tests/test_luajit_test_gate.lua` does that and also drives the
+real wrapper against fixture corpora through `--dir DIR` (corpus directory) and
+`--expect N` (expected test count). Both options default to this directory and
+the vendored 508 tests, so `./check.sh` runs the wrapper with no arguments.
 
 ## Known failures
 

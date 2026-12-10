@@ -13,6 +13,10 @@
 --   * a change in the total number of tests fails the gate, so a corpus
 --     update is always noticed.
 --
+-- The output parsing and the verdict live in `gate.lua` (pure functions) so
+-- test/regression/tests/test_luajit_test_gate.lua can exercise every outcome
+-- against fixtures through `--dir`/`--expect`; this script only owns IO.
+--
 -- Nothing here depends on the current working directory; only the interpreter
 -- path (`arg[-1]`) and this script's own location are used.
 
@@ -25,8 +29,56 @@ if not own then
 end
 local here = own:match("^(.*)[/\\]") or "."
 local interpreter = (arg and arg[-1]) or "luajit"
-local driver = here .. "/test.lua"
-local known = assert(loadfile(here .. "/known_failures.lua"))()
+
+local USAGE = [=[
+usage: luajit test/luajit-test/run.lua [--dir DIR] [--expect N]
+
+  --dir DIR    run the corpus in DIR instead of this script's directory
+              (used by test_luajit_test_gate.lua to run fixtures)
+  --expect N   require N tests in total instead of the vendored 508
+]=]
+
+local function usage_error(msg)
+  io.stderr:write(("luajit-test: %s\n%s\n"):format(msg, USAGE))
+  os.exit(1)
+end
+
+local corpus = here
+local expected = EXPECTED_TESTS
+local i = 1
+while i <= #arg do
+  local a = arg[i]
+  if a == "--dir" then
+    local value = arg[i + 1]
+    if not value or value == "" then usage_error("--dir needs a directory") end
+    corpus = value
+    i = i + 2
+  elseif a == "--expect" then
+    local value = tonumber(arg[i + 1])
+    if not value or value < 0 then
+      usage_error("--expect needs a test count")
+    end
+    expected = value
+    i = i + 2
+  else
+    usage_error(("unknown option: %s"):format(tostring(a)))
+  end
+end
+
+local function load_corpus_file(path)
+  local chunk, err = loadfile(path)
+  if not chunk then
+    io.stderr:write("luajit-test: ", err, "\n")
+    os.exit(1)
+  end
+  return chunk
+end
+
+local gate = load_corpus_file(here .. "/gate.lua")()
+local driver = corpus .. "/test.lua"
+-- Fail before running anything when the corpus (or its allowlist) is missing.
+load_corpus_file(driver)
+local known = load_corpus_file(corpus .. "/known_failures.lua")()
 
 local function shell_quote(s)
   return "'" .. s:gsub("'", "'\\''") .. "'"
@@ -41,66 +93,17 @@ local function run()
   return out
 end
 
-local function parse(out)
-  local passed, failed = out:match("(%d+) passed, (%d+) failed")
-  if not passed then
-    passed = out:match("(%d+) passed")
-    failed = passed and 0 or nil
-  end
-  local failures, order = {}, {}
-  for line in out:gmatch("[^\r\n]+") do
-    local key = line:match("^%[%d+/%d+%] (.*)$")
-    -- The summary lines are assembled with io.write and may be glued to the
-    -- last progress line, so trim anything that is not part of the key.
-    if key and not failures[key] then
-      failures[key] = true
-      order[#order + 1] = key
-    end
-  end
-  return tonumber(passed), tonumber(failed), failures, order
-end
-
 local out = run()
-local passed, failed, failures, order = parse(out)
+local passed, failed, failures, order = gate.parse(out)
+local errors = gate.check(expected, passed, failed, failures, order, known)
 
-local function fail(message)
-  io.stderr:write("luajit-test: ", message, "\n")
+if #errors > 0 then
+  for _, message in ipairs(errors) do
+    io.stderr:write("luajit-test: ", message, "\n")
+  end
   io.stderr:write("--- corpus output ---\n", out)
   os.exit(1)
 end
 
-if not passed then
-  fail("corpus driver did not report a result (crash or timeout?)")
-end
-
-local total = passed + failed
-if total ~= EXPECTED_TESTS then
-  fail(("expected %d tests, corpus reported %d; update run.lua and VENDORED.md")
-    :format(EXPECTED_TESTS, total))
-end
-
-local unexpected = {}
-for _, key in ipairs(order) do
-  if not known[key] then
-    unexpected[#unexpected + 1] = key
-  end
-end
-
-local stale = {}
-for key in pairs(known) do
-  if not failures[key] then
-    stale[#stale + 1] = key
-  end
-end
-
-if #unexpected > 0 then
-  fail(("%d unexpected failure(s): %s"):format(#unexpected,
-    table.concat(unexpected, "; ")))
-end
-if #stale > 0 then
-  fail(("allowlist is stale, these now pass: %s"):format(
-    table.concat(stale, "; ")))
-end
-
 io.write(("luajit-test: %d/%d passed, %d known failure(s)\n")
-  :format(passed, total, failed))
+  :format(passed, passed + failed, failed))
