@@ -4,7 +4,11 @@
 -- interpreter process (so a crash or a global-state leak cannot affect the
 -- rest of the suite), and exits non-zero if any file fails.
 --
--- Usage: ./src/luajit test/regression/run.lua [--list]
+-- Usage: ./src/luajit test/regression/run.lua [--dir DIR] [--list]
+--
+--   --dir DIR   run the tests in DIR instead of <this script's dir>/tests
+--               (used by test_regression_runner.lua to test this runner)
+--   --list      print the test files that would run, one per line, and exit
 
 local script = (arg and arg[0]) or "test/regression/run.lua"
 local dir = script:match("^(.*)[/\\]") or "."
@@ -12,13 +16,24 @@ local testdir = dir .. "/tests"
 -- arg[-1] is the interpreter that started this script (e.g. ./src/luajit).
 local exe = (arg and arg[-1]) or "luajit"
 
+local USAGE = [=[
+usage: luajit test/regression/run.lua [--dir DIR] [--list]
+]=]
+
+local function usage_error(msg)
+  io.stderr:write(("regression: %s\n%s\n"):format(msg, USAGE))
+  os.exit(1)
+end
+
 local function quote(s)
   return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 
-local function list_tests()
+-- Only test_*.lua files are tests: a helper module dropped next to them must
+-- not be executed as one.
+local function list_tests(path)
   local files = {}
-  local pipe = io.popen("ls " .. quote(testdir) .. "/*.lua 2>/dev/null")
+  local pipe = io.popen("ls " .. quote(path) .. "/test_*.lua 2>/dev/null")
   if pipe then
     for path in pipe:lines() do
       files[#files + 1] = path
@@ -28,13 +43,30 @@ local function list_tests()
   return files
 end
 
-local files = list_tests()
+local want_list = false
+local i = 1
+while i <= #arg do
+  local a = arg[i]
+  if a == "--list" then
+    want_list = true
+    i = i + 1
+  elseif a == "--dir" then
+    local value = arg[i + 1]
+    if not value or value == "" then usage_error("--dir needs a directory") end
+    testdir = value
+    i = i + 2
+  else
+    usage_error(("unknown option: %s"):format(tostring(a)))
+  end
+end
+
+local files = list_tests(testdir)
 if #files == 0 then
   io.stderr:write(("regression: no test files found in %s\n"):format(testdir))
   os.exit(1)
 end
 
-if arg[1] == "--list" then
+if want_list then
   for _, path in ipairs(files) do
     print(path)
   end

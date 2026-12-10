@@ -1374,3 +1374,64 @@ legacy `[ABORT ...]`):
 - pins both script-mode failure modes (`cannot read diagnostics file`,
   `unrecognized JIT diagnostic line`) because `run_bench.sh` relies on the
   exit status.
+
+## Regression-runner self-coverage (2026-12-10)
+
+`./check.sh` runs every `test/regression/tests/test_*.lua` through
+`test/regression/run.lua`, but the runner was the last untested piece of the
+harness. Its discovery used `ls <dir>/*.lua`, while its own comment (and this
+log) documented `test_*.lua`: a helper module dropped into `tests/` would have
+been executed as a test. More importantly, `--list`, the failure summary and
+the per-file status handling had no coverage, so a regression there could
+silently shrink the suite or report a green run after failures.
+
+### `test/regression/run.lua` changes
+
+- Discovers only `test_*.lua` files, matching the documented contract.
+- New `--dir DIR` selects the test directory (default is still
+  `<script dir>/tests`), so the runner can be driven against fixtures.
+- `--list` and `--dir` are parsed independently, in either order.
+- Unknown options and a `--dir` without a value now exit 1 with a `usage:`
+  message. Previously any extra argument was ignored and the default suite ran,
+  which is exactly the kind of silent misdirection this gate exists to catch.
+- An empty or missing directory still exits 1 with
+  `regression: no test files found in <dir>`, and a failed child still makes
+  the runner exit 1 after every remaining file has run.
+
+### New `test/regression/tests/test_regression_runner.lua` (41 assertions)
+
+The test creates fixtures under a temporary directory and invokes the real
+runner with the same interpreter (`arg[-1]`) that `check.sh` uses:
+
+- all-passing fixture: exit 0, every file announced, sorted execution order,
+  the `regression: ok - 2 files` summary, and each child sees the runner's own
+  interpreter through `arg[-1]`,
+- `--list`: exact path-per-line output, in both argument orders, with zero
+  `==> running` lines (listing executes nothing),
+- failing fixture: the failing file is named in `regression: FAIL ...`, the
+  summary counts `1 of 2 files failed`, the exit status is non-zero, the
+  failing test's stderr is not swallowed, and the later test still runs
+  (`fixture-after-ran`), so one failure cannot hide the rest,
+- discovery contract: a `helper.lua` in `tests/` is neither listed nor
+  executed, while `test_real.lua` runs,
+- empty and missing directories, and `--list` on an empty directory, all exit
+  non-zero with the directory named,
+- a `--dir` path containing a space works (covers the `ls`/`os.execute`
+  quoting),
+- `--bogus` and a bare `--dir` exit non-zero with the option named and
+  `usage:` printed,
+- the real suite lists through the same entry point: this test and the
+  benchmark health gate are discoverable, every listed path exists and matches
+  `test_*.lua`, and listing runs nothing.
+
+The file runs in ~0.1 s (14 child processes, no timing).
+
+### Verification
+
+- Mutation checks: broadening the discovery glob to `*.lua` fails
+  `only test_*.lua files are counted`; replacing `failed = failed + 1` with
+  `failed = failed` fails `a failing test makes the runner exit non-zero`.
+  Both mutations were reverted.
+- `./check.sh` passes: 14 regression files / 379 assertions (was 13 / 338),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
