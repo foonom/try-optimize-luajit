@@ -1539,3 +1539,56 @@ untouched by this gate.
 - `./check.sh` passes: 16 regression files / 474 assertions (was 15 / 430),
   plus the unchanged unit suite (101 assertions, pinned by this gate) and the
   external corpus (505/508, 3 known failures).
+
+## Regression-harness self-coverage (2026-12-10)
+
+`test/regression/lib/harness.lua` is the single source of every
+JIT/interpreter parity verdict and every "this workload really compiled"
+verdict in the regression suite, but it was the one helper nothing tested. A
+bug in its result comparison (never finding a difference, or treating distinct
+tables as equal), a `jit_consistent` that silently ran both passes in the
+interpreter, or a `trace_count` that always returned 0 would make every parity
+and trace assertion in `test/regression/` vacuous while all tests still passed.
+
+### `harness.lua` changes
+
+- Exports `M.results_equal`, so the comparison definition itself can be tested
+  directly instead of only through end-to-end parity cases.
+- `jit_consistent` now reads the caller's global JIT state (`jit.status()`
+  returns the on/off boolean first, followed by the enabled optimization
+  names) and restores it after the 30 compiled calls. Previously it always
+  left the JIT on, which silently changed global state for any caller that had
+  disabled it. With the JIT enabled (every existing caller) behavior is
+  identical, so no workload, checksum, trace count or existing test count
+  changed.
+
+### New `test/regression/tests/test_regression_harness.lua` (52 assertions)
+
+- `results_equal`: equal/different scalars, `NaN == NaN` parity, `nil` vs
+  `false`, array tables, missing/extra elements, hash fields in either order,
+  holes, nested tables, packed-result arity (`n`) and cyclic tables (match,
+  mismatch, and cycle-vs-non-cycle).
+- `jit_consistent`: returns only the first compiled result, performs exactly
+  1 interpreted + 30 compiled calls (`calls == 31`), asserts through the shared
+  TAP helper with `<label>: JIT result matches interpreter`, and leaves the JIT
+  enabled when it was enabled and disabled when it was disabled.
+- `trace_count`: zero after `jit.flush()`, zero with limit 0, non-zero after a
+  hot loop, respects explicit limits, and returns to zero after another flush.
+- `assert_traced`: passes and counts an assertion for a hot function; with the
+  JIT globally off it records exactly one failed assertion with the documented
+  message instead of raising or looping forever.
+
+Each helper is loaded with a fresh `dofile`, so its assertion counter is
+independent of this test's own count.
+
+### Verification
+
+- Mutation checks (all reverted): making `results_equal` always return true
+  fails `different numbers differ`; dropping the JIT-state restore fails
+  `jit_consistent restores a disabled JIT`; making `trace_count` always return
+  0 fails the trace assertions; running 1 instead of 30 compiled calls fails
+  `jit_consistent runs once interpreted and 30 times compiled`.
+- New test runs in ~0.05 s (no child processes, no timing).
+- `./check.sh` passes: 17 regression files / 526 assertions (was 16 / 474),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).

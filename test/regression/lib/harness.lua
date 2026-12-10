@@ -47,6 +47,12 @@ local function results_equal(a, b, seen)
   return true
 end
 
+-- Exposed so the comparison itself can be regression-tested. NaNs compare
+-- equal (a wobbly NaN payload is still the same result for parity purposes),
+-- tables compare structurally with cycle protection, and packed results are
+-- compared by their `n` field as well as by key.
+M.results_equal = results_equal
+
 -- Runs fn(...) in the interpreter and in the JIT, then asserts both paths
 -- return the same values. Returns the JIT-compiled results (first value).
 function M.jit_consistent(fn, label, ...)
@@ -54,6 +60,10 @@ function M.jit_consistent(fn, label, ...)
   local function call()
     return pack(fn(unpack(args, 1, args.n)))
   end
+
+  -- Remember the caller's global JIT state: a test may call this helper while
+  -- JIT is turned off, and must not be left with it silently turned on.
+  local jit_was_on = jit.status()
 
   jit.flush()
   jit.off()
@@ -66,6 +76,7 @@ function M.jit_consistent(fn, label, ...)
     got = call()
   end
   jit.flush()
+  if not jit_was_on then jit.off() end
 
   M.ok(results_equal(expected, got),
     (label or "function") .. ": JIT result matches interpreter")
