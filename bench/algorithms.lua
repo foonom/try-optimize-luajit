@@ -58,25 +58,13 @@ local function matmul(n)
   return c[1][1] + c[n][n]
 end
 
-local function search_count(n, searches)
-  local t = {}
-  for i = 1, n do t[i] = i * 2 end
-  local hits = 0
-  for i = 1, searches do
-    local want = (i * 7919) % (n * 2)
-    local lo, hi = 1, n
-    while lo <= hi do
-      local mid = (lo + hi) >> 1
-      if t[mid] == want then hits = hits + 1 break
-      elseif t[mid] < want then lo = mid + 1
-      else hi = mid - 1 end
-    end
-  end
-  return hits
-end
+-- Binary search with a tail-recursive query driver, so the search loop is a
+-- root trace instead of an inner loop of a `for`. Shared with
+-- test/regression so the benchmark's exact search is covered by parity tests.
+local binary_search = dofile(dir .. "/lib/binary_search.lua")
 
 b.run("algorithms/sieve", 216816, function() return sieve(3000000) end)
 b.run("algorithms/quicksort", 106426113807872, function() return sort_sum(100000) end)
 b.run("algorithms/fib", 25000000, function() return fib_sum(1000000) end)
 b.run("algorithms/matmul", 5212, function() return matmul(200) end)
-b.run("algorithms/search", 59994, function() return search_count(10000, 120000) end)
+b.run("algorithms/search", 59994, function() return binary_search.count(10000, 120000) end)
