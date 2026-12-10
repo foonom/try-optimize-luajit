@@ -21,6 +21,9 @@
 --     never starts a trace that could reach a second loop,
 --   * quicksort records exactly one root loop trace (see below), which pins
 --     the single-loop sort shape rather than just its result,
+--   * the iteration family records two build-loop traces plus one root loop
+--     trace per driver (pairs/ipairs/next), so a driver that stopped being
+--     traced cannot hide behind a side trace,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -55,6 +58,9 @@ local EXPECTED = {
   ["coroutine/wrap"] = "320000400000",
   ["ffi/memcpy"] = "120",
   ["ffi/struct_sum"] = "1200000000000",
+  ["iter/ipairs"] = "12500012500000",
+  ["iter/next"] = "64000800000",
+  ["iter/pairs"] = "400002000000",
   ["numeric/bit_mix"] = "377065184",
   ["numeric/float_mix"] = "125000011250000",
   ["numeric/int_sum"] = "400000020000000",
@@ -78,6 +84,7 @@ local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
+  ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -132,7 +139,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 8, "bench/ contains the expected eight benchmark files")
+h.eq(#files, 9, "bench/ contains the expected nine benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -162,6 +169,14 @@ for _, path in ipairs(files) do
       -- trace (the nested-loop abort family) would come in over.
       h.eq(jv.loop_roots(out, "oop.lua:"), 3,
         base .. ": each metamethod workload records one root loop trace")
+    end
+    if base == "iter.lua" then
+      -- Two build loops (array part, hash part) plus one root loop trace per
+      -- iteration driver. A driver that stopped being traced (e.g. a future
+      -- loop shape that needs a side loop or is interpreted) comes in under 5;
+      -- an extra root trace from a nested hot loop comes in over.
+      h.eq(jv.loop_roots(out, "iter.lua:"), 5,
+        base .. ": both build loops and all three iteration drivers record root loop traces")
     end
     if base == "algorithms.lua" then
       h.eq(jv.loop_roots(out, "quicksort.lua:"), 1,

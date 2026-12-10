@@ -1968,3 +1968,105 @@ behind a side trace. No other file's checksum, ceiling or count changed.
 - `./check.sh` passes: 21 regression files / 710 assertions (was 20 / 659),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## Table-iteration benchmark family (2026-12-10)
+
+The `table.lua` family walks tables with numeric `for` loops, and no other
+family entered the Lua iteration protocol at all. That protocol is where the
+JIT replaces a function call with a loop continuation: `pairs` compiles to the
+specialized `ITERN` bytecode (recorded by `rec_itern`, no per-entry `next`
+call), `ipairs` is the generic `ITERC`/`ITERL` loop over the `ipairs_aux` fast
+function (`recff_ipairs_aux`), and explicit `next(t, k)` calls the `next` fast
+function (`recff_next`). None of those three traced paths was timed or
+diagnosed before, so a dispatch regression there would have been invisible.
+
+### New family (`bench/iter.lua` + `bench/lib/iter.lua`)
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `iter/pairs` | 10 rounds of `for _, v in pairs(t)` over 200k array entries plus 200k string-keyed hash entries | 400002000000 |
+| `iter/ipairs` | 25 rounds of `for _, v in ipairs(t)` over a 1M-entry array | 12500012500000 |
+| `iter/next` | 10 rounds of an explicit `next(t, k)` walk over an 80k + 80k table | 64000800000 |
+
+`M.build(n, with_hash)` fills `t[i] = i` (and `t["k"..i] = i`), so every
+driver sums known values and expects a closed form instead of a recorded magic
+number:
+
+- `pairs_sum` / `next_sum` = `rounds * n * (n + 1)` (array sum plus hash sum),
+- `ipairs_sum` = `rounds * n * (n + 1) / 2` (array part only, stops at nil).
+
+The `ipairs` array is larger because that iterator is much cheaper per element;
+rounds stay below the hot-loop threshold so each inner loop records its own
+root trace (the same sizing rule the comparator workload uses). Five-sample
+medians from three `RUNS=5` reports:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `iter/pairs` | 22.635 | 22.674 | 22.680 |
+| `iter/ipairs` | 26.482 | 26.518 | 26.527 |
+| `iter/next` | 21.379 | 21.389 | 21.309 |
+
+All inside the documented 15-30 ms band.
+
+### Trace diagnostics: 13 traces, zero aborts, in 25/25 fresh processes
+
+`bench/iter.lua` records **exactly 13 traces and zero aborts in 25/25 fresh
+`-jv` processes**, with 5 root loop traces every time:
+
+```
+[TRACE   1 iter.lua:25 loop]            build: array part
+[TRACE   3 iter.lua:27 loop]            build: hash part
+[TRACE   4 iter.lua:35 loop]            iter/pairs driver (ITERN)
+[TRACE   8 iter.lua:43 loop]            iter/ipairs driver (ITERC/ITERL + ipairs_aux)
+[TRACE  10 iter.lua:52 loop]            iter/next driver (next fast function)
+```
+
+`-jdump=b` confirms the intended bytecode rather than three copies of the same
+generic loop: the `pairs` loop is `ITERN 10 3 3`, the `ipairs` loop is
+`ITERC ...; . FUNCC ipairs_aux` / `ITERL`, and the explicit driver emits
+`GGET "next"; . FUNCC next`. No allowlist entry, no `jit.off` fallback, no new
+abort class.
+
+### New `test/regression/tests/test_iter.lua` (42 assertions)
+
+The loops live in `bench/lib/iter.lua`, so the test runs the benchmark's exact
+code:
+
+- the builder's shape (`t[i]`, `t["k"..i]`, contiguous array, no hash keys when
+  `with_hash` is false),
+- the no-round and empty-table edges,
+- a `rounds = 0..5` x `n = 0..40` grid against the closed forms,
+- **protocol-semantics** assertions, because every driver could be rewritten
+  as a numeric array walk with the same result on `M.build`'s tables: `pairs`
+  and `next` must visit string-keyed entries and `ipairs` must not, `ipairs`
+  must stop at the first nil while `pairs`/`next` walk past it, none of them
+  may follow an `__index` metamethod, and mutating an array or hash entry must
+  move the result by exactly the value delta,
+- JIT/interpreter parity at 5 x 300 (both parts) and 5 x 600 (array only) plus
+  `assert_traced` for all three drivers.
+
+Mutation checks (all reverted): rewriting `pairs_sum` as `for i = 1, #t`
+fails the grid (`expected 0, got 200` on the hash-key cases) and rewriting
+`ipairs_sum` as `pairs` fails it the same way, so the two drivers cannot
+collapse into each other.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **nine** benchmark
+files and 28 benchmarks: the three new checksums are pinned, `iter.lua` has
+`benchmarks = 3` and `trace_limit = 20` (~1.5x the stable 13), and it asserts
+exactly **5 root loop traces** (two build loops plus one per driver), so a
+driver that stopped being traced cannot hide behind a side trace. That
+assertion was mutation-checked by disabling the JIT inside `ipairs_sum`, which
+drops the count to 4 and fails. (77 -> 87 assertions.) No other file's
+checksum, ceiling or count changed.
+
+### Verification
+
+- Whole-suite `-jv` diagnostics after the change match the previously recorded
+  counts: algorithms 71, coroutine 9, ffi 6, numeric 3, oop 6, pattern 14,
+  string 8, table 12, and the new iter 13 — all with 0 aborts. Each file runs
+  in its own process, so the existing families are untouched.
+- `./check.sh` passes: 22 regression files / 762 assertions (was 21 / 710),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
