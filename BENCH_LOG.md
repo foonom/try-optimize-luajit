@@ -1118,3 +1118,57 @@ declaration.
 `./check.sh` now runs 10 regression files / 243 assertions. All five
 non-algorithmic benchmark families (numeric, table, string, coroutine, ffi) now
 have JIT/interpreter parity coverage of their exact benchmark code.
+
+## Algorithms benchmark parity coverage (2026-12-10)
+
+Last slice of the Phase 3 task "extend JIT/interpreter parity coverage"; it
+finishes `bench/algorithms.lua`, whose `sieve`, `quicksort` and `search`
+workloads were already covered. The remaining `sort_sum`, `fib_sum` and
+`matmul` drivers moved verbatim from `bench/algorithms.lua` into
+`bench/lib/algorithms.lua`, which also loads `bench/lib/quicksort.lua` through
+`debug.getinfo(1, "S").source`, so the module does not depend on the caller's
+cwd. `bench/algorithms.lua` is now a thin caller at the original sizes.
+
+- Both checksums are unchanged (`106426113807872` for `sort_sum(100000)`,
+  `25000000` for `fib_sum(1000000)`), and `matmul(200)` still returns `5212`.
+- `luajit -jv bench/algorithms.lua` records the same 61 traces / 0 aborts
+  before and after the move, in 25/25 fresh processes for each version; the
+  health gate's `algorithms.lua` ceiling of 78 and its zero-abort rule are
+  untouched. In particular the "exactly one quicksort root loop trace"
+  assertion still holds, because the sort itself stayed in
+  `bench/lib/quicksort.lua`.
+- Runtime is unchanged: 9 interleaved whole-benchmark process pairs give
+  medians `fib` 31.945 -> 31.890 ms, `quicksort` 15.367 -> 15.357 ms,
+  `matmul` 13.504 -> 13.446 ms, `search` 21.582 -> 21.575 ms and `sieve`
+  28.489 -> 28.787 ms (the sieve code is untouched; a separate 10-pair sample
+  gives 27.494 -> 27.932 ms, i.e. run-to-run noise). Two same-length filename
+  copies were used for the A/B, so JIT code placement does not confound it.
+
+### New `test/regression/tests/test_algorithms.lua` (25 assertions)
+
+- `sort_sum`: pins `n = 0, 1, 2, 3`, then compares every `n = 0..200` and
+  `n = 10000` against an independent LCG sum. This is the strongest cheap
+  oracle for the sort-and-sum driver: sorting cannot change the sum, so a sort
+  that drops, duplicates or truncates elements changes the result.
+- `fib_sum`: replicates the recurrence to pin F(50) = 12586269025 and
+  F(51) = 20365011074, pins `rounds = 0` and `rounds = 1`
+  (586269025 = F(50) mod 1e9), then checks the closed form
+  `(rounds * F(50)) % 1e9` for every `rounds = 0..100`, which catches an
+  off-by-one in the 50-round inner loop or a missing per-round reduction.
+- `matmul`: reference evaluation with `k` as the outer loop (the transpose of
+  the benchmark's loop order) plus the row/column build in the test, compared
+  for every `n = 1..40`; pins `n = 1` (8) and the benchmark `n = 200` (5212).
+- JIT/interpreter parity via `h.jit_consistent` at `sort_sum(20000)`,
+  `fib_sum(20000)` and `matmul(60)`, with expected values supplied from the
+  models above, so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for all three workloads, so the parity checks cannot
+  silently run only in the interpreter.
+- Pins the two full-size benchmark checksums directly and mutation-checked:
+  shifting `a[i][j]` to `(i + j + 1) % 7` fails the `n = 1` pin, using 49
+  Fib rounds fails the `rounds = 1` pin, and summing `1..n-1` in `sort_sum`
+  fails the first LCG-sum pin.
+
+`./check.sh` now runs 11 regression files / 268 assertions. Every benchmark
+family in `bench/` (all 18 benchmarks, including the five algorithms
+workloads) is now parity- and model-checked against the exact code the
+benchmark times.
