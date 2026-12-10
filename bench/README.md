@@ -8,14 +8,17 @@ Microbenchmarks for tracking LuaJIT performance and JIT diagnostics.
 make
 ./bench/run_bench.sh                  # markdown report, median of 5 runs
 RUNS=10 ./bench/run_bench.sh          # more samples
+./bench/run_bench.sh numeric.lua      # only the named bench files
 ./bench/run_bench.sh --append BENCH_LOG.md
 ```
 
 The script runs every `bench/*.lua` file with the freshly built `src/luajit`
-(override with `LUAJIT=/path/to/luajit`). It also performs one `-jv` run per
-file to count successful trace starts and aborted trace recordings
-(`[TRACE --- ...]` / `[ABORT ...]`). Trace counts are informational; trace
-aborts are the primary diagnostic signal.
+(override with `LUAJIT=/path/to/luajit`). Positional arguments select a subset
+by file name (`algorithms.lua`, `bench/algorithms.lua`); an unknown name is an
+error instead of a silent full run, which keeps single-file iteration honest.
+The script also performs one `-jv` run per selected file to count successful
+trace starts and aborted trace recordings (`[TRACE --- ...]` / `[ABORT ...]`).
+Trace counts are informational; trace aborts are the primary diagnostic signal.
 
 ## Writing a benchmark
 

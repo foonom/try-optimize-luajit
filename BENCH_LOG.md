@@ -1172,3 +1172,57 @@ cwd. `bench/algorithms.lua` is now a thin caller at the original sizes.
 family in `bench/` (all 18 benchmarks, including the five algorithms
 workloads) is now parity- and model-checked against the exact code the
 benchmark times.
+
+## Benchmark-harness filter and regression gate (2026-12-10)
+
+First slice of the new Phase 4 task. `test/regression/tests/test_bench_suite.lua`
+gates each `bench/*.lua` file under `-jv`, but `bench/run_bench.sh` -- the script
+that produces every table in this log -- had no test at all, and it silently
+ignored positional arguments (`./bench/run_bench.sh algorithms.lua` ran all six
+files), so single-file iteration could not be tested either.
+
+### `bench/run_bench.sh` change
+
+- Arguments are now parsed in a loop: `--append FILE` keeps its meaning and any
+  other positional argument is a benchmark file filter, accepted either as a
+  bare basename (`algorithms.lua`) or as a path (`bench/algorithms.lua`).
+- An unknown name exits 1 and prints the available files, instead of silently
+  falling back to the whole suite. The check happens before the timing loop, so
+  a typo cannot produce a report that looks complete.
+- Filtered runs are the same code path as full runs: one `-jv` diagnostics run
+  and `RUNS` timed runs per selected file, same markdown sections, same
+  abort-reason aggregation.
+- Measured at `RUNS=1`: `algorithms.lua` alone takes 0.50 s vs 1.70 s for the
+  full suite (3 samples each), which is what makes gating the script in
+  `./check.sh` affordable.
+
+### New `test/regression/tests/test_bench_harness.lua` (21 assertions, ~0.5 s)
+
+The test runs the real script (never a copy) with `RUNS=1` and a fixed
+`LUAJIT=<arg[-1]>`, so a failure points at the shipped harness:
+
+- Report structure: the `## Benchmark results` heading, the
+  `Timed runs per benchmark: 1 (median).` line, and numeric non-negative medians
+  parsed out of the report table.
+- Inventory and checksums: exactly `algorithms/{fib,matmul,quicksort,search,sieve}`
+  are reported, each with the checksum already pinned in `test_bench_suite.lua`.
+  This pins the awk pipeline that computes medians and joins them with the
+  checksum column.
+- Filtering: no `numeric/` or `string/` benchmark row appears, and the
+  `### JIT trace diagnostics` table has exactly one row, `algorithms.lua`, with
+  at least one trace and zero aborts. Abort-reason rows are timing dependent
+  (the health gate documents zero), so the test only asserts that any reason row
+  names the selected file.
+- `--append FILE`: the appendix is compared byte-for-byte with the printed
+  report (leading blank line included), so the log-writing path cannot drift.
+- Failure modes: `does_not_exist.lua` exits non-zero, names the file and lists
+  the available files; `RUNS=0` exits non-zero with
+  `RUNS must be a positive integer`.
+- Mutation-checked: forcing the filter branch off (`if false`) makes the test
+  fail on the benchmark inventory with all 18 benchmarks listed, i.e. the test
+  really distinguishes filtered from unfiltered runs. The suite passes 5/5
+  consecutive runs.
+
+`./check.sh` now runs 12 regression files / 289 assertions. Remaining Phase 4
+subtasks (baseline comparison mode, shared `-jv` parsing between the harness and
+the health gate) are recorded in `TASKS.md`.

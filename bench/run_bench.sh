@@ -4,6 +4,7 @@
 #
 # Usage:
 #   ./bench/run_bench.sh                 # print a markdown report
+#   ./bench/run_bench.sh numeric.lua     # only the named bench files
 #   ./bench/run_bench.sh --append FILE   # also append it to FILE
 #
 # Environment:
@@ -15,11 +16,20 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 luajit="${LUAJIT:-$root/src/luajit}"
 runs="${RUNS:-5}"
 append=""
+filters=()
 
-if [ "${1:-}" = "--append" ]; then
-  append="${2:?--append requires a file argument}"
-  shift 2
-fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --append)
+      append="${2:?--append requires a file argument}"
+      shift 2
+      ;;
+    *)
+      filters+=( "$1" )
+      shift
+      ;;
+  esac
+done
 
 if [ ! -x "$luajit" ]; then
   echo "run_bench.sh: $luajit is not executable; run make first" >&2
@@ -52,7 +62,25 @@ report="$tmp/report.md"
 : > "$reasons"
 
 shopt -s nullglob
-files=( "$root"/bench/*.lua )
+if [ "${#filters[@]}" -gt 0 ]; then
+  # Accept either a bare basename (numeric.lua) or a path (bench/numeric.lua).
+  files=()
+  for name in "${filters[@]}"; do
+    base="$(basename "$name")"
+    path="$root/bench/$base"
+    if [ ! -f "$path" ]; then
+      echo "run_bench.sh: no such benchmark file: $name" >&2
+      echo "run_bench.sh: available benchmark files:" >&2
+      for available in "$root"/bench/*.lua; do
+        echo "  $(basename "$available")" >&2
+      done
+      exit 1
+    fi
+    files+=( "$path" )
+  done
+else
+  files=( "$root"/bench/*.lua )
+fi
 if [ ${#files[@]} -eq 0 ]; then
   echo "run_bench.sh: no bench/*.lua files found" >&2
   exit 1
