@@ -27,6 +27,9 @@
 --   * the call family records one root loop trace each for its vararg and
 --     pcall drivers and one tail-recursion root trace for its tail-call
 --     driver, so none of the three call paths can silently become interpreted,
+--   * the closure family records a root loop trace for its upvalue counter,
+--     for the array builder and for its Lua-iterator for-in, so the closure
+--     body and the generic-for call path cannot silently become interpreted,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -60,6 +63,8 @@ local EXPECTED = {
   ["call/pcall"] = "23520016800000",
   ["call/tailcall"] = "8640007200000",
   ["call/vararg"] = "46080144000000",
+  ["closure/iterator"] = "17280014400000",
+  ["closure/upvalue"] = "24000000",
   ["coroutine/resume"] = "80000200000",
   ["coroutine/wrap"] = "320000400000",
   ["ffi/memcpy"] = "120",
@@ -89,6 +94,7 @@ local EXPECTED = {
 local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["call.lua"] = { benchmarks = 3, trace_limit = 12 },
+  ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -146,7 +152,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 10, "bench/ contains the expected ten benchmark files")
+h.eq(#files, 11, "bench/ contains the expected eleven benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -194,6 +200,21 @@ for _, path in ipairs(files) do
         base .. ": the vararg and pcall drivers record root loop traces")
       h.eq(jv.tail_roots(out, "call.lua:"), 1,
         base .. ": the tail-call driver records a tail-recursion root trace")
+    end
+    if base == "closure.lua" then
+      -- The flat upvalue loop, the array builder and the iterator for-in each
+      -- record one root loop trace. Each also records one side loop trace, and
+      -- a process occasionally records the counter closure's `return` as a
+      -- root trace too (6 or 7 traces total), so this budgets the non-root-loop
+      -- traces instead of pinning an exact total: 3 side loops + at most 1
+      -- return. A driver that stopped being traced comes in under 3 loop
+      -- roots; a nested-hot-loop rewrite adds two extra side traces for the
+      -- upvalue loop (3 -> 5 non-root traces) and exceeds the budget.
+      local roots = jv.loop_roots(out, "closure.lua:")
+      h.eq(roots, 3,
+        base .. ": the upvalue loop, array builder and iterator for-in record root loop traces")
+      h.ok(traces - roots <= 4,
+        base .. ": each loop records one side trace plus at most one return trace")
     end
     if base == "algorithms.lua" then
       h.eq(jv.loop_roots(out, "quicksort.lua:"), 1,

@@ -2210,3 +2210,153 @@ interpreted. (87 -> 98 assertions.)
 - `./check.sh` passes: 23 regression files / 811 assertions (was 22 / 762),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:25:25Z)
+
+LuaJIT: `LuaJIT 2.1.1796941180 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 22.234 | 963484782 |
+| algorithms/fib | 41.121 | 25000000 |
+| algorithms/matmul | 17.264 | 5212 |
+| algorithms/quicksort | 19.804 | 106426113807872 |
+| algorithms/search | 27.810 | 59994 |
+| algorithms/sieve | 35.179 | 216816 |
+| call/pcall | 18.639 | 23520016800000 |
+| call/tailcall | 19.150 | 8640007200000 |
+| call/vararg | 23.622 | 46080144000000 |
+| closure/iterator | 20.457 | 17280014400000 |
+| closure/upvalue | 25.371 | 24000000 |
+| coroutine/resume | 24.068 | 80000200000 |
+| coroutine/wrap | 24.255 | 320000400000 |
+| ffi/memcpy | 23.478 | 120 |
+| ffi/struct_sum | 20.250 | 1200000000000 |
+| iter/ipairs | 26.500 | 12500012500000 |
+| iter/next | 21.111 | 64000800000 |
+| iter/pairs | 22.635 | 400002000000 |
+| numeric/bit_mix | 26.353 | 377065184 |
+| numeric/float_mix | 24.595 | 125000011250000 |
+| numeric/int_sum | 21.953 | 400000020000000 |
+| oop/arith | 17.729 | 16800000 |
+| oop/chain | 18.977 | 60000000 |
+| oop/method | 20.257 | 46080028800000 |
+| pattern/gmatch | 19.535 | 1200000 |
+| pattern/gsub | 20.088 | 1011850 |
+| pattern/match | 19.341 | 432700 |
+| string/concat | 24.607 | 4735200 |
+| string/find | 22.149 | 12000000 |
+| string/format | 26.145 | 3866680 |
+| table/alloc_sum | 42.190 | 2000040000000 |
+| table/array_sum | 31.939 | 200010000000 |
+| table/hash_sum | 43.142 | 800400000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 8: Closure & Lua-Iterator Coverage (2026-12-10)
+
+### New `bench/closure.lua` family
+
+Every earlier family either stayed inside one function, called library code, or
+walked a table through a JIT fast path (`pairs`/`ipairs`/`next`). Two VM paths
+had no timed workload at all:
+
+* an upvalue read/write inside a Lua closure (`UGET`/`USETV`), which the JIT
+  inlines into the surrounding loop trace as a `FUNCF` section, and
+* a generic `for ... in f, state, var` loop whose iterator is an ordinary Lua
+  function (`ITERC`/`ITERL` around a `FUNCC` call), i.e. the per-yield call
+  every hand-written iterator pays.
+
+`bench/lib/closure.lua` holds the workloads (the sieve/quicksort/... pattern, so
+the regression test runs the benchmark's exact code):
+
+| Benchmark | Workload | Closed form | Checksum |
+| --- | --- | --- | ---: |
+| `closure/upvalue` | 2,000,000 x 12 counter-closure increments | `rounds * n` | 24000000 |
+| `closure/iterator` | 12 rounds of a Lua-iterator generic-for over `t[i] = i` | `rounds * m * (m + 1)`, `m = n / 2` | 17280014400000 |
+
+The iterator yields every second element, so its result differs from any full
+walk (an `ipairs` rewrite would change the checksum). Medians across three
+5-sample reports: upvalue 25.336 / 25.373 / 25.365 ms, iterator 20.382 / 20.464 /
+20.457 ms.
+
+Both loops are trace-clean: **zero aborts in 90 fresh processes** and 6 or 7
+traces. `-jdump=b` confirms the paths:
+
+* `closure/upvalue` records a `FUNCF` section with `UGET ; n`, `ADDVN 1`,
+  `USETV ; n` inside the loop trace, so the upvalue really is read and written
+  per iteration (not constant-folded),
+* `closure/iterator` records `UGET ; step_iter`, `FUNCC` into the iterator body
+  (`ADDVN 2`, `TGETV`, `ISEQP` for the nil test) and `ITERC`/`ITERL`, i.e. the
+  distinct generic-for-with-a-Lua-function path.
+
+The upvalue loop is flat (`n * rounds` iterations) on purpose: the nested
+rounds/inner-loop shape recorded three side traces for the upvalue driver
+instead of one, which only pads the trace count the gate budgets. The remaining variance is one extra root `return`
+trace when the counter closure's `return` gets hot before the loop trace inlines
+it (6 traces in 54/60 absolute-path runs, 7 in 6/60, always 3 root **loop**
+traces and 3 side traces). The health gate therefore asserts 3 root loop traces
+plus a budget (`traces - root loops <= 4`, i.e. 3 side loops + at most 1 return
+trace) instead of an exact total, and the trace ceiling is 12.
+
+### New `test/regression/tests/test_closure.lua` (30 assertions)
+
+- the `range` builder fixture and the no-round / zero-element edges,
+- a `rounds = 0..5` x `n = 0..40` grid against `rounds * n` and
+  `rounds * m * (m + 1)`,
+- iterator-protocol semantics: only even indices are yielded, a hole at an odd
+  index is stepped over (an `ipairs` rewrite would stop), hash keys are ignored,
+  and only even-element writes change the result,
+- a fresh counter per `upvalue_sum` call (a leaked global would accumulate),
+- **dispatch**: replacing `M.make_counter` with a counter starting at 1000 must
+  change the result to 1006, and replacing `M.step_iter` with a full-range
+  iterator must change 2 x `range(3)` from 4 to 12, so neither workload can be
+  "optimized" into plain local arithmetic or an `ipairs` walk,
+- JIT/interpreter parity at 5 x 200,000 (upvalue) and 5 x 100,000 (iterator),
+  plus `assert_traced` for both drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| plain local arithmetic instead of the closure | dispatch: counter ends at 6, not 1006 |
+| `ipairs` instead of the Lua-iterator generic-for | closed-form grid (0 vs 200) |
+| iterator stride 1 instead of 2 | closed-form grid (0 vs 200) |
+| nested upvalue loop | health gate: non-root traces 3 -> 5 (budget 4) |
+| change the upvalue workload size | health gate: benchmark exit 256 (checksum) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **eleven** benchmark
+files and 33 benchmarks, pins the two new checksums, gives `closure.lua`
+`benchmarks = 2` and `trace_limit = 12`, and asserts the file's loop-root /
+side-trace shape described above. (98 -> 108 assertions.)
+
+### Verification
+
+- No existing workload changed: the whole-suite `-jv` run still reports
+  algorithms 71, call 6, coroutine 9, ffi 6, iter 13, numeric 3, oop 6,
+  pattern 14, string 8, table 12 traces, all with 0 aborts; closure.lua adds 6-7.
+- `./check.sh` passes: 24 regression files / 851 assertions (was 23 / 811),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
