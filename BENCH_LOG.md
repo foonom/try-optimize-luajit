@@ -64,8 +64,9 @@ Shared helpers live in `test/regression/lib/harness.lua`, which reuses
 | `test_quicksort.lua` | the benchmark's exact sort (`bench/lib/quicksort.lua`) on random, sorted, reverse-sorted, all-equal, duplicate-heavy and organ-pipe arrays; empty/single/two-element and sub-range edges; JIT/interpreter parity; verifies a trace is created | 32 |
 | `test_binary_search.lua` | the benchmark's exact search (`bench/lib/binary_search.lua`): hits at both ends and the middle, misses below/above the range and in a hole, empty array, default `#t` bound; `count` against a linear scan and the interpreter; benchmark checksum; verifies traces are created | 14 |
 | `test_sieve.lua` | the benchmark's exact sieve (`bench/lib/sieve.lua`): known `pi(n)` for `n` in 0-10000, every `n <= 400` cross-checked against trial division, JIT/interpreter parity at `n = 50000`, benchmark checksum, verifies a trace is created | 14 |
+| `test_bench_suite.lua` | runs every `bench/*.lua` under `-jv` in a child process: all 18 benchmark checksums/inventory pinned, `traces >= 1`, per-file trace ceilings, documented abort budget for `algorithms.lua` (see the health-gate section) | 61 |
 
-Baseline total: **4 files, 67 assertions, all passing**.
+Baseline total: **5 files, 128 assertions, all passing** (~0.7 s for the gate).
 
 ## Benchmarks
 
@@ -324,9 +325,12 @@ against it.
 | search trace shape | aborted inside the driver `for` | root `loop` at `binary_search.lua:33` plus side exits `:37/:39/:44` |
 
 With this change every `bench/*.lua` file records **zero aborted trace
-recordings** (`./bench/run_bench.sh` prints "No aborted trace recordings"), so
-from here on any abort in a benchmark run is a regression signal rather than
-expected noise.
+recordings** in the five-run samples used at the time (`./bench/run_bench.sh`
+prints "No aborted trace recordings"), so from here on a new abort *class* is a
+regression signal. Correction (2026-12-10): zero aborts is not deterministic
+over many runs — `bench/algorithms.lua` records exactly one abort in ~9% of
+fresh processes, seen in the benchmark-suite health gate section at the end of
+this log.
 
 ### Result: runtime
 
@@ -498,12 +502,17 @@ the `[TRACE <n> ...]` lines, aborts are `[TRACE --- ...]` / `[ABORT ...]`:
 The recursive shapes are *not* deterministic: the recorder sometimes starts a
 root trace from inside a recursive call (at the function line) and aborts when
 it reaches the partition loop. That is exactly the side-trace churn this
-subtask targeted. The explicit stack keeps the partition loop as the only loop
-in the function, so the count is stable at 52 and every recording completes.
+subtask targeted. The explicit stack keeps the partition loop as the only
+*hot* loop, so the count is stable at 52 in the five-run samples and every
+recording completed. Correction (2026-12-10): the stack drain is still a
+second loop, so in ~4% of fresh processes it becomes the root trace first and
+the partition loop aborts the recording; see the benchmark-suite health gate
+section at the end of this log.
 
 All other benchmark files are unaffected: `coroutine.lua` 9, `ffi.lua` 6,
-`numeric.lua` 3, `string.lua` 8, `table.lua` 12 traces, each 0 aborts, so the
-abort-free baseline established in the previous optimization still holds.
+`numeric.lua` 3, `string.lua` 8, `table.lua` 12 traces, each 0 aborted
+recordings across 15 fresh processes per file, so the other files keep a
+deterministic abort-free baseline.
 
 ### Runtime: `algorithms/quicksort` median
 
@@ -638,6 +647,104 @@ luajit-test: 505/508 passed, 3 known failure(s)
 
 and exits 0; `./check.sh` now runs unit tests (101 assertions), the regression
 suite (4 files / 67 assertions) and this corpus, then prints `check.sh: OK`.
-This is test hardening only — no benchmark numbers change, and the abort-free
-`-jv` baseline for `bench/*.lua` is untouched.
+This is test hardening only — no benchmark numbers change, and the `-jv`
+baseline for `bench/*.lua` is untouched (see the health-gate section below for
+the correct reading of that baseline).
+
+## Regression hardening: benchmark-suite health gate (2026-12-10)
+
+This adds `test/regression/tests/test_bench_suite.lua`, which runs every
+`bench/*.lua` once under `luajit -jv` in a child process and gates `./check.sh`
+on the health of the benchmark suite instead of only on the algorithm
+libraries. It also corrects the "zero aborts" claims above: over 85 fresh
+processes, `bench/algorithms.lua` recorded exactly one aborted recording in
+8 runs (~9%), never more than one per run.
+
+### What the gate asserts (61 assertions, ~0.7 s)
+
+For each of the six benchmark files:
+
+| Check | Why |
+| --- | --- |
+| child exits 0 | every benchmark's own checksum assertion passed (`bench/lib/bench.lua` raises on a mismatch) |
+| exactly the expected benchmark names and checksums (18 total) | workload sizes cannot drift silently and the report cannot be emptied |
+| `traces >= 1` | the file really ran under the recorder; a JIT-less run would make the abort checks vacuous |
+| traces <= per-file ceiling | the pre-Phase-2 churn (163-1009 traces for `algorithms.lua`) fails the gate |
+| aborts limited to the documented reasons, at most 2 | a *new* abort class (or a sieve/unroll abort) fails immediately |
+| the other five files: zero aborts | those files are deterministically clean (15 fresh processes each) |
+
+`-jv` needs `src/jit` on `package.path`; without it `luajit` exits 1 with
+`unknown luaJIT command or jit.* modules not installed`. The gate injects
+`LUA_PATH=<repo>/src/?.lua;;` into the child environment itself, and the
+`traces >= 1` check stays as defense in depth for a build where `-jv` loads but
+records nothing.
+
+### The residual, non-deterministic aborts
+
+Method: `LUA_PATH=src/?.lua ./src/luajit -jv bench/algorithms.lua` in 85 fresh
+processes (25 + 60), parsing the `[TRACE --- ...]` lines (one process per run,
+never reusing JIT state).
+
+| Abort (trace start -- reason) | Occurrences |
+| --- | ---: |
+| `quicksort.lua:24 -- inner loop in root trace at quicksort.lua:32` (stack-drain loop becomes root, partition loop is nested) | 3 |
+| `inner loop in root trace at binary_search.lua:34` (a driver-loop root reaches the search loop) | 4 |
+| `binary_search.lua:33 -- leaving loop in root trace at binary_search.lua:29` (search loop root, tail-recursive query transition leaves it) | 1 |
+
+That is 8 aborting runs out of 85 (~9%), and no run recorded two aborts. The
+other five benchmark files recorded **zero** aborted recordings in 15 fresh
+processes each, with stable trace counts: `coroutine.lua` 9, `ffi.lua` 6,
+`numeric.lua` 3, `string.lua` 8, `table.lua` 12.
+
+Why this is non-deterministic: both residual cases have two loops in one traced
+call graph. Whichever loop crosses its hot count first becomes the root trace;
+when the recorder then reaches the other loop it cannot record a nested loop
+and aborts the recording (`inner loop in root trace`), and the tail-recursive
+query transition can instead produce `leaving loop in root trace`. Trace/GC
+timing decides the winner, so the reason *classes* are stable but the rate is
+not. This is the same effect the Phase 2 audit described for the recursive
+sort; the explicit stack reduced it from 0-5 aborts to ~0.04 per run but did
+not remove the second loop.
+
+### Result of the gate
+
+- `./check.sh` passes: 101 unit assertions, **5 regression files / 128
+  assertions**, 505/508 vendored corpus tests, `check.sh: OK` in ~4.7 s.
+- 20 consecutive gate runs passed; the ~9% algorithms abort rate fits inside
+  the per-run budget of 2.
+- Mutation checks: an injected `sieve.lua` abort failed with `algorithms.lua:
+  no undocumented abort reasons: expected 0, got 1`, while an injected real
+  quicksort abort passed; pointing the gate's `LUA_PATH` at a missing directory
+  failed at the exit-status assertion.
+- Observed trace counts used for the ceilings: `algorithms.lua` 50-60 (aborting
+  runs record extra side traces), the other files as listed above. Ceilings are
+  120 / 20 / 16 / 12 / 20 / 30 (algorithms / coroutine / ffi / numeric /
+  string / table).
+
+### Rejected fixes for the residual aborts
+
+A single flat state-machine loop (stack drain and partition in one loop) would
+make aborts structurally impossible. It was measured on the isolated
+100k-element LCG sort (the `sort_sum` workload), median of 9 interleaved A/B
+pairs of 5 sorts each, checksum-verified:
+
+| Merged-loop shape | Current | Merged | Delta |
+| --- | ---: | ---: | ---: |
+| flag tested first (`if scan then if i <= gt ...`) | 10.94 ms | 11.31 ms | +3.4% |
+| reordered flag, hot path identical to the partition loop | 13.62 ms | 20.03 ms | +47% |
+| no-flag state machine | 11.59 ms | 19.27 ms | +66% |
+
+The flag-first variant is the cheapest but still costs twice the ~1.8% the
+explicit stack gained, so it was rejected: a diagnostics improvement is not
+worth a benchmark regression. Extracting the partition into its own function
+(the stack loop calls `partition`) still aborted in 1 of 40 fresh processes,
+confirming that the recorder follows Lua calls into the callee's loop either
+way.
+
+A flattened binary-search driver (query transition and search step in one loop)
+matched the checksum (`59994`) and measured only 15.54 -> 15.58 ms (+0.4%), so
+it is a viable follow-up that would remove one abort family; it is left
+unchecked in `TASKS.md` for a later iteration.
+
+
 
