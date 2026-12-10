@@ -31,8 +31,9 @@
 --     for the array builder and for its Lua-iterator for-in, so the closure
 --     body and the generic-for call path cannot silently become interpreted,
 --   * the math family records one root loop trace per driver (floor/ceil,
---     three-argument min/max and abs/sqrt), so the fast-function lowering
---     cannot silently fall back to an interpreted call,
+--     three-argument min/max, abs/sqrt, constant-base pow, ldexp and the
+--     seeded PRNG) and no side traces, so the fast-function lowering cannot
+--     silently fall back to an interpreted call,
 --   * the string fast-function family records one root loop trace per driver
 --     (byte, char, sub, rep) for the same reason,
 --   * the conversion family records one root loop trace per driver (tostring
@@ -104,6 +105,9 @@ local EXPECTED = {
   ["iter/next"] = "64000800000",
   ["iter/pairs"] = "400002000000",
   ["math/clamp"] = "604800000",
+  ["math/ldexp"] = "920700000",
+  ["math/pow"] = "104857500000",
+  ["math/random"] = "2001687077",
   ["math/round"] = "96000008000000",
   ["math/sqrt"] = "5329332000",
   ["numeric/bit_mix"] = "377065184",
@@ -142,7 +146,7 @@ local FILES = {
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 5, trace_limit = 18 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
-  ["math.lua"] = { benchmarks = 3, trace_limit = 8 },
+  ["math.lua"] = { benchmarks = 6, trace_limit = 12 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -241,9 +245,15 @@ for _, path in ipairs(files) do
     if base == "math.lua" then
       -- One root loop trace per driver, and nothing else: each flat loop is a
       -- single trace, so a driver that fell back to an interpreted call (or
-      -- needed a side trace) is caught by the exact count.
-      h.eq(jv.loop_roots(out, "math.lua:"), 3,
+      -- needed a side trace) is caught by the exact count. The pow, ldexp and
+      -- PRNG drivers are pinned individually through the group count: a
+      -- math.random that stopped being recorded (or a math.pow that became a
+      -- generic C call) would drop the count below 6, and a stitched or
+      -- side-traced rewrite would raise it.
+      h.eq(jv.loop_roots(out, "math.lua:"), 6,
         base .. ": each fast-function driver records one root loop trace")
+      h.eq(traces, 6,
+        base .. ": the fast-function drivers record exactly six traces")
     end
     if base == "strfast.lua" then
       -- One root loop trace per string fast-function driver (byte, char, sub,

@@ -3669,3 +3669,152 @@ host-independent and are what the gate enforces.
 * Trace stability: 14 traces / 9 root loops / 0 aborts in 25/25 fresh processes.
 * Bench inventory: 16 files / 52 benchmarks (was 49); the filtered appended
   report adds only the five `ffi/*` rows.
+
+## Phase 16: Math Fast-Function Coverage, Part 2 (2026-12-10)
+
+Phase 9 timed the `IR_FPMATH` / `IR_MIN` / `IR_MAX` / `IR_ABS` half of the
+"Math library fast functions" section of `src/lj_ffrecord.c` (floor/ceil,
+three-argument min/max, abs/sqrt). Three recorder paths from the same section
+were still untimed and had no trace assertion:
+
+| Recorder | Lowering |
+| --- | --- |
+| `recff_math_pow` | `IR_POW` through `lj_opt_narrow_arith`, with a constant base and a variable integer exponent |
+| `recff_math_ldexp` | the only producer of `IR_LDEXP` |
+| `recff_math_random` | `IR_CALLN lj_prng_u64d`, a multiply by the range and `IR_FPMATH floor`, all inside the trace |
+
+### New workloads
+
+| Benchmark | Workload (`rounds` x `n`) | Checksum | Median (ms) |
+| --- | --- | --- | ---: |
+| `math/pow` | `20 x 100000` steps of `math.pow(2, i % 20)` | `104857500000` | 22.5 |
+| `math/ldexp` | `60 x 100000` steps of `math.ldexp(1.5, i % 10)` | `920700000` | 22.4 |
+| `math/random` | `40 x 100000` draws of `math.random(1, 1000)` after `math.randomseed(42)` | `2001687077` | 18.7 |
+
+All three are flat loops, and all three checksums are exact and
+host-independent:
+
+* `math/pow` only takes exponents `0 .. 19`, so every term is an integer and a
+  full period of `i % 20` sums `2^20 - 1 = 1048575` (20 rounds x 100000 steps
+  is 100000 full periods).
+* `math.ldexp` only takes exponents `0 .. 9` with a mantissa of `1.5`, so every
+  term is a dyadic rational (`1.5, 3, 6, ..., 768`) and a full period is
+  `1.5 * 1023 = 1534.5`; the chosen step count makes the total integral.
+* `math.random(1, 1000)` returns integers, and the driver applies the seed
+  itself so the benchmark's warm-up and timed call compute the same stream and
+  the checksum does not depend on how many draws an earlier caller consumed.
+
+The seeded PRNG is the one driver without an independent closed-form model
+(reimplementing the Tausworthe generator would just duplicate
+`src/lib_math.c`). Its regression coverage is therefore a pinned prefix of the
+stream plus range, reseed and seed-sensitivity assertions, and the gate pins the
+full checksum.
+
+### `-jdump=i` evidence
+
+```
+num  POW    +2      <exp>          <- math.pow, constant base
+num  LDEXP  +1.5    <exp>          <- math.ldexp
+num  CALLS  lj_prng_u64d  (...)    <- math.random
+num  MUL    <rnd>   +1000
+num  FPMATH <mul>   floor
+```
+
+### Trace shape
+
+`bench/math.lua` now records **exactly 6 traces / 6 root loop traces / 0
+aborts in 25/25** fresh `-jv` processes (was 3 traces for the three Phase 9
+drivers). There are no side traces: every driver is a single flat loop, so a
+driver that fell back to an interpreted C call would come in under 6 and a
+stitched or side-traced rewrite would come in over it.
+
+### Paths that stay out of the family (documented, not rejected as broken)
+
+* `math.fmod` has no recorder: `src/lib_math.c` registers it without
+  `LJLIB_REC`, so a hot `math.fmod` loop records as a stitched C call
+  (`TRACE 2 stitch math.fmod` plus a `(2/stitch)` side trace) and never as a
+  root loop trace. It works and is exact, but it is not a fast-function
+  lowering, so adding it would break the family's exact "one root loop trace
+  per driver" shape without covering a lowering.
+* `math.log`, `math.exp`, `math.sin`, ... are recorded (through
+  `recff_math_log`/`recff_math_call`), but their results are libm-dependent, so
+  a checksum would not be comparable across hosts. They are excluded for the
+  same reason the suite has no float-transcendental workload anywhere else.
+
+### Regression coverage in `test_math.lua` (33 -> 71 assertions)
+
+* Repeated-doubling models for `pow_sum` (`2^e` for `e = 0..19`) and
+  `ldexp_sum` (`1.5 * 2^e` for `e = 0..9`) that never call `math.pow` or
+  `math.ldexp`, and a reference loop for `random_sum` that calls
+  `math.random` directly.
+* Pinned small values and edges, including a full power period
+  (`pow_sum(1, 20) = 1048575`), the period wrap (step 21 adds `2^1` again),
+  `ldexp_sum(1, 10) = 1534.5`, and the first three seed-42 draws
+  (`957`, `966` cumulative, `5403` for ten draws) plus the seed-7 first ten
+  (`6154`).
+* A `rounds = 0..5` x `n = 0..40` grid against all three models, plus a
+  `[steps, 1000 * steps]` range check for every `random_sum` cell.
+* Reseed reproducibility (two calls agree) and seed sensitivity (seed 42 and
+  seed 7 differ) for `random_sum`.
+* Explicit "not plain arithmetic" pins (`pow_sum(1, 20)` is 1048575, not
+  `2 * sum(1..20) = 420`; `ldexp_sum(1, 10)` is 1534.5, not `1.5 * 10 = 15`).
+* JIT/interpreter parity at 5 x 20000 for `pow`/`ldexp` and 2 x 2000 for
+  `random`, and `assert_traced` for all six drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `math.pow(2, ...)` -> `math.pow(3, ...)` | pin `pow_sum(1, 1)` (2 vs 3) |
+| pow exponent period `% 20` -> `% 19` | pin `pow_sum(1, 19)` |
+| `math.ldexp(1.5, ...)` -> `math.ldexp(2.5, ...)` | pin `ldexp_sum(1, 1)` (3 vs 5) |
+| ldexp exponent period `% 10` -> `% 9` | pin `ldexp_sum(1, 10)` (1534.5 vs 769.5) |
+| `math.random(1, 1000)` -> `math.random(1, 999)` | pinned stream prefix (957 -> 956) |
+| the driver's `math.randomseed` line removed | pinned prefix (stream continues) and the seed-sensitivity assertion |
+| gate checksum for `math/pow` changed | "checksum for math/pow" |
+| gate root-loop count 6 -> 5 | "each fast-function driver records one root loop trace" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **six** `math.lua` benchmarks with a trace ceiling of 12, and asserts
+"6 root loop traces" plus "exactly 6 traces" (169 -> 173 assertions), so a
+`math.pow`/`math.ldexp`/`math.random` that became a generic C call cannot hide
+behind the file total.
+
+### Host note
+
+The Phase 13-15 hardware mismatch is still present. The three pre-existing math
+rows re-measured here are ~1.5-1.6x the values recorded on the Phase 1-12 host
+(`math/round` 18.8 -> 29.9 ms, `math/clamp` 18.8 -> 28.0 ms, `math/sqrt` 21.1
+-> 33.9 ms), and a filtered `numeric/int_sum` control run is 18.7 ms against
+the recorded 12.6 ms (+48%). The appended report is therefore filtered to
+`math.lua`: its three new rows are `new`, its three old rows are host-specific
+re-measurements, and the other 49 rows are untouched. Trace counts and
+checksums are host-independent and are what the gate enforces.
+
+
+## Benchmark results (2026-12-10T23:26:12Z)
+
+LuaJIT: `LuaJIT 2.1.1796944817 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| math/clamp | 27.998 | 604800000 |
+| math/ldexp | 22.393 | 920700000 |
+| math/pow | 22.500 | 104857500000 |
+| math/random | 18.708 | 2001687077 |
+| math/round | 29.881 | 96000008000000 |
+| math/sqrt | 33.928 | 5329332000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| math.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
