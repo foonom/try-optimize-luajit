@@ -6,12 +6,12 @@ if [ -f "Makefile" ] && [ -d "src" ]; then
   ./src/luajit -e 'assert(1 + 1 == 2)'
 
   shopt -s nullglob
-  for dir in test/regression test/unit; do
-    for f in "$dir"/*.lua; do
-      echo "==> running $f"
-      ./src/luajit "$f"
-    done
+  for f in test/unit/*.lua; do
+    echo "==> running $f"
+    ./src/luajit "$f"
   done
+
+  ./src/luajit test/regression/run.lua
 
   echo "check.sh: OK"
 else

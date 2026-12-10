@@ -16,8 +16,9 @@ Re-run the same commands when comparing against a new baseline.
 
 ## Smoke build check
 
-`./check.sh` builds the tree, runs a trivial Lua sanity assertion, and executes
-every `test/regression/*.lua` and `test/unit/*.lua` script. Result at bootstrap: **OK**.
+`./check.sh` builds the tree, runs a trivial Lua sanity assertion, runs every
+`test/unit/*.lua` script, and then runs the regression suite via
+`test/regression/run.lua`. Result at bootstrap: **OK**.
 
 ## Unit tests
 
@@ -36,6 +37,31 @@ Baseline total: **101 assertions, all passing**. The external
 (HTTP 404), and the nearest candidate, `LuaJIT/LuaJIT-test-cleanup`, currently
 reports 505/508 tests passing on this build. This is tracked as a follow-up in
 `TASKS.md`.
+
+## Regression suite
+
+`test/regression/` guards semantics rather than individual library calls. The
+runner `test/regression/run.lua` (invoked by `./check.sh`) discovers
+`test/regression/tests/test_*.lua`, prints `==> running <file>` for each, runs
+every file in its own interpreter process so a crash or global-state leak cannot
+hide later failures, and exits non-zero if any file fails. A new case only needs
+to be dropped into `test/regression/tests/`; no registration list or change to
+`check.sh` is required.
+
+Shared helpers live in `test/regression/lib/harness.lua`, which reuses
+`test/unit/lib/tap.lua` and adds:
+
+| Helper | Purpose |
+| --- | --- |
+| `h.jit_consistent(fn, label, ...)` | runs `fn` with the JIT off, then hot with the JIT on, and asserts identical results (this is the primary optimizer-safety check) |
+| `h.trace_count([limit])` | counts live traces via `jit.util.traceinfo` |
+| `h.assert_traced(fn, label)` | asserts `fn` produces at least one compiled trace |
+
+| File | Covers | Assertions |
+| --- | --- | --- |
+| `test_jit_core.lua` | JIT/interpreter parity for integer and float loops, `bit.*`, string building, table insert/lookup/delete, loop edge cases; verifies the integer loop is actually traced | 7 |
+
+Baseline total: **1 file, 7 assertions, all passing**.
 
 ## Benchmarks
 

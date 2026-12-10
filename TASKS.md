@@ -8,8 +8,9 @@ This is a draft and must be expanded upon and revised.
 
 ## Phase 1: Benchmark & Trace Diagnostics Harness
 - [x] Create `bench/run_bench.sh` and core microbenchmarks (`bench/*.lua`) covering numeric loops, table operations, string manipulation, coroutines, many standard algorithms, and FFI calls, logging median runtime and `luajit -jv` trace/abort counts to `BENCH_LOG.md`. (18 benchmarks, median of 5 runs; baseline recorded 2026-12-10)
-- [ ] Add regression test runner in `test/regression/` executed by `./check.sh`.
+- [x] Add regression test runner in `test/regression/` executed by `./check.sh`. (runner `test/regression/run.lua` discovers `test/regression/tests/test_*.lua`, runs each in its own interpreter process; first test `test_jit_core.lua` asserts JIT/interpreter result parity, see `BENCH_LOG.md`)
 
 ## Phase 2: Targeted Optimizations & Regression Hardening
 - [ ] Audit `luajit -jv` trace aborts across `bench/*.lua`, document findings in `BENCH_LOG.md`, and add subtasks below for the top optimization opportunities.
 - [ ] Implement first targeted hotspot or trace-abort optimization with regression tests and verify improvement against baseline.
+- [ ] Grow `test/regression/` beyond the JIT/interpreter parity test: add cases for each Phase 2 optimization and for the `algorithms.lua` trace-abort hotspots (sieve, quicksort, binary search).
