@@ -4118,3 +4118,162 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 19: Base-Library Type & Metatable Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+`type`, `getmetatable` and `setmetatable` are the three base-library functions
+every dispatch table, class constructor and generic serializer is built on, and
+all three are recorded by `src/lj_ffrecord.c` (`recff_type`, `recff_getmetatable`
+and `recff_setmetatable`). Nothing in the suite called any of them inside a
+traced loop: the `oop` family timed metamethod *dispatch* (methods, prototype
+reads, `__add`), the `raw` family timed the metamethod *bypass*, and `iter`
+walked tables through the iterator fast paths. A regression that turned `type()`
+into an untraced C call, broke its constant fold, or made `getmetatable`/
+`setmetatable` stub-call would have been invisible.
+
+The three lowerings are different in kind, which is why they are timed together:
+
+* `recff_type` replaces the call with a **constant string** chosen from the
+  argument's IR type at record time, so a traced `type()` dispatch keeps one
+  guard per value kind and the call itself disappears from the trace,
+* `recff_getmetatable` lowers to the object's metatable field load plus the
+  `__metatable` protection guard,
+* `recff_setmetatable` lowers to a metatable field store plus the write barrier,
+  so a class-style constructor is compiled rather than stub-called.
+
+`rawlen` remains a documented gap from Phase 18: the default (Lua 5.1) build
+does not register `recff_rawlen`, and the reflection functions are the natural
+neighbours of the already-covered `rawget`/`rawset`/`rawequal` trio.
+
+### New workloads in `bench/lib/refl.lua` and `bench/refl.lua`
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `refl/type` | 10 x 400000: `type()` over a five-kind probe, summed through a dispatch table | 12000000 | `3 * rounds * n` |
+| `refl/getmetatable` | 10 x 1000000: `getmetatable(v).tag` over two objects sharing one metatable | 70000000 | `7 * rounds * n` |
+| `refl/setmetatable` | 12 x 1000000: fresh table + `setmetatable(t, mt)` per step, sum the slot and the tag | 72000042000000 | `S(S+1)/2 + 3S`, `S = rounds * n` |
+
+`refl/type`'s probe holds a number, a string, a table, a function and a boolean,
+coded 1..5, so one full cycle adds 15 and every step adds
+`((step - 1) % 5) + 1`. The dispatch-table lookup (`CODE[type(v)]`) is part of
+the workload on purpose: it is the shape real `type()` dispatch uses, and it
+does not change the trace shape (an if-chain variant produced the same traces).
+
+`refl/getmetatable` deliberately builds **two** objects that share one metatable.
+The lowering guards the metatable identity, not the object identity, so one root
+trace covers both objects instead of fragmenting into a path per object; the
+shared metatable is the point of the benchmark (a per-object metatable would
+measure a different shape).
+
+`refl/setmetatable` is the class-constructor shape: allocate a table, attach the
+class/metatable, then read both the plain slot and the metatable's tag. The
+accumulated value is `Σ(step + 3)`; at `S = 12,000,000` it is
+72,000,042,000,000, still an exact integer below 2^53.
+
+### `-jdump=i` evidence
+
+The three lowerings really are compiled (colors stripped; one type path and the
+two metatable traces shown):
+
+```
+type_path 0023 >  fun EQ     0022  type          getmetatable 0022    tab FLOAD  0013  tab.meta
+          0027 >  p64 HREFK  0026  "number" @1                 0024    p64 HREF   0022  "__metatable"
+                                                              setmetatable 0004 }  tab TNEW   #3    #0
+                                                                           0018    p64 FREF   0004  tab.meta
+                                                                           0019 }  tab FSTORE 0018  0016
+```
+
+`type()` is gone from the loop body: only the `fun EQ type` identity guard and a
+constant `HREFK` for the type name remain, and each of the five value kinds
+records its own constant (`"number"`, `"string"`, `"table"`, `"function"`,
+`"boolean"` all appear as `HREFK` keys). `getmetatable` becomes a direct
+`FLOAD tab.meta` guarded by the `HREF "__metatable"` protection check.
+`setmetatable` becomes `FREF`/`FSTORE tab.meta` on the freshly allocated table,
+with the barrier folded into the `}`-marked `TNEW`/`FSTORE`.
+
+### Trace shape: 12 traces / 3 root loops / zero aborts in 25/25 processes
+
+`bench/refl.lua` records exactly **12 traces, 3 root loop traces and 0 aborts in
+25/25** fresh `-jv` processes: one root loop for `refl/type` plus nine side
+traces (one path per value kind and per kind transition needed to close the
+five-step cycle), and one root loop each for `refl/getmetatable` and
+`refl/setmetatable`. The count is identical in every process, so no allowlist
+entry is needed.
+
+### New coverage in `test/regression/tests/test_refl.lua` (70 assertions)
+
+* Pinned small values and the zero-round / zero-element edges, including the
+  per-kind codes (`type_sum(1, 3) = 6`, `type_sum(1, 5) = 15`,
+  `type_sum(1, 6) = 16` for the cycle wrap), `mt_sum(1, 5) = 35`, and
+  `setmt_sum(1, 10) = 85` (55 slots + 10 tags).
+* A `rounds = 0..3` x `n = 0..40` grid for all three drivers against models
+  built without calling `type`/`getmetatable`/`setmetatable` (plain arithmetic
+  and a closed form), so a workload that silently stopped calling them cannot
+  hide behind its own model.
+* The semantic contract the lowerings depend on: all ten `type()` names the VM
+  can return (`nil`, `boolean`, `number` for integers and floats, `string`,
+  `table`, `function`, `thread`, `userdata`, `cdata`); `getmetatable` of a plain
+  table/number is `nil`, of a string is its shared metatable, and the
+  `__metatable` protection both hides the table and makes `setmetatable` fail;
+  `setmetatable` returns its first argument, clears on `nil`, rejects a
+  non-table target/metatable, and an attached metatable still drives `__index`.
+* JIT/interpreter parity at 4 x 1000 and `assert_traced` for all three drivers.
+* Dispatch assertions per driver: wrapping the globals keeps the results and
+  observes `type` once per step (10 for `type_sum(2, 5)`), `getmetatable` once
+  per step (8 for `mt_sum(1, 8)`), `setmetatable` once per step (4 for
+  `setmt_sum(1, 4)`) plus its two build-time calls, and the matching
+  `getmetatable` read-back per constructor step. A no-op `setmetatable` makes
+  the read-back fail outright, which the "still runs" assertion catches.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| type code for `"string"` 2 -> 6 | `type_sum(1, 2)` / grid / checksum |
+| `{tag = 7}` -> `{tag = 8}` in `mt_sum` | `mt_sum(1, 1)`, grid |
+| `{tag = 3}` -> `{tag = 4}` in `setmt_sum` | `setmt_sum(1, 1)`, grid |
+| dropped `t[1]` from `setmt_sum` | `setmt_sum(1, 1) = 4`, grid |
+| `TYPE_CODE[type(v)]` -> `1` | "type_sum calls type once per loop step" (0 vs 10) |
+| `getmetatable(v).tag` -> `7` | "mt_sum calls getmetatable once per loop step" (0 vs 8) |
+| `setmetatable(t, mt)` -> no-op | `setmt_sum still runs with a wrapped setmetatable` (read-back errors) |
+| gate checksum for `refl/type` changed | "checksum for refl/type" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three checksums, expects
+**three** `refl.lua` benchmarks and eighteen benchmark files, and adds an exact
+"3 root loops / 12 traces" assertion (187 -> 198 assertions). The `refl.lua`
+trace ceiling is 16. `./check.sh` passes: 31 regression files / 1380 assertions,
+unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host is still the slower Phase 13-18 machine, so the appended report is
+filtered to `refl.lua`. Three filtered 5-sample reports: `refl/type`
+26.760/26.988/26.813 ms, `refl/getmetatable` 17.364/17.188/18.375 ms,
+`refl/setmetatable` 16.943/16.963/16.858 ms. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-10T23:51:56Z)
+
+LuaJIT: `LuaJIT 2.1.1796946241 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| refl/getmetatable | 17.438 | 70000000 |
+| refl/setmetatable | 16.233 | 72000042000000 |
+| refl/type | 25.571 | 12000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| refl.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

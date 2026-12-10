@@ -60,6 +60,12 @@
 --     builder and the rawequal walk) and nothing else at root level, so a
 --     raw* fast function that fell back to an interpreted C call cannot hide
 --     behind the file total,
+--   * the reflection family records one root loop trace per driver (type,
+--     getmetatable, setmetatable) and pins the exact trace total: the
+--     five-kind type probe produces one side path per value kind (nine in
+--     all), so a type() that stopped being folded to a constant, or a
+--     getmetatable/setmetatable lowering that needed a side trace, changes
+--     the total,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -127,6 +133,9 @@ local EXPECTED = {
   ["pattern/match"] = "432700",
   ["raw/access"] = "156000000",
   ["raw/equal"] = "1500000",
+  ["refl/getmetatable"] = "70000000",
+  ["refl/setmetatable"] = "72000042000000",
+  ["refl/type"] = "12000000",
   ["strfast/byte"] = "2970000000",
   ["strfast/char"] = "253499944",
   ["strfast/rep"] = "20400000",
@@ -162,6 +171,7 @@ local FILES = {
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["raw.lua"] = { benchmarks = 2, trace_limit = 20 },
+  ["refl.lua"] = { benchmarks = 3, trace_limit = 16 },
   ["strfast.lua"] = { benchmarks = 4, trace_limit = 10 },
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -215,7 +225,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 17, "bench/ contains the expected seventeen benchmark files")
+h.eq(#files, 18, "bench/ contains the expected eighteen benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -335,6 +345,19 @@ for _, path in ipairs(files) do
         base .. ": both builders and both raw-access drivers record root loop traces")
       h.eq(traces, 13,
         base .. ": the raw table-access drivers record four root loops and nine side traces")
+    end
+    if base == "refl.lua" then
+      -- One root loop trace per driver (type, getmetatable, setmetatable). The
+      -- type probe holds five kinds, and the recorder folds type() to a
+      -- constant string per kind, so the driver records one root loop plus nine
+      -- side traces (one path per value kind, some of which fork again); the
+      -- exact total of 12 is pinned, so a type() that stopped being folded (or
+      -- a getmetatable/setmetatable lowering that started needing a side trace
+      -- or an interpreted call) comes in under or over the count.
+      h.eq(jv.loop_roots(out, "refl.lua:"), 3,
+        base .. ": each reflection driver records one root loop trace")
+      h.eq(traces, 12,
+        base .. ": the reflection drivers record three root loops and nine side traces")
     end
     if base == "ffi.lua" then
       -- struct_sum records a store and a load loop, memcpy a fill and a copy
