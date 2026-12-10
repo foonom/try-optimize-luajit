@@ -1226,3 +1226,75 @@ The test runs the real script (never a copy) with `RUNS=1` and a fixed
 `./check.sh` now runs 12 regression files / 289 assertions. Remaining Phase 4
 subtasks (baseline comparison mode, shared `-jv` parsing between the harness and
 the health gate) are recorded in `TASKS.md`.
+
+## Baseline comparison mode for the benchmark harness (2026-12-10)
+
+Second slice of the Phase 4 harness task. Every table in this log was written
+by `bench/run_bench.sh`, but comparing a new run against an old one was a
+by-eye exercise: medians drift a few percent between processes, and a real
+regression is easy to miss or over-read. `--baseline FILE` now gates that
+comparison.
+
+### Usage and semantics
+
+- `./bench/run_bench.sh --baseline FILE [filters...]` prints the usual report
+  plus a `### Baseline comparison` section, and exits 1 if any measured
+  benchmark is a regression.
+- `FILE` is any markdown report containing benchmark rows
+  `| name | median | checksum |`: this script's own output, an appended report
+  file, or `BENCH_LOG.md`. Rows are recognised by a `name/benchmark` key
+  (e.g. `algorithms/fib`), so the `-jv` diagnostics table (`| algorithms.lua |
+  61 | 0 |`) and abort-reason rows are ignored. When a file holds several
+  reports (this log does), the **last** one wins.
+- A benchmark is a regression when its median exceeds
+  `baseline * (1 + BASELINE_TOLERANCE / 100) + BASELINE_SLACK_MS`. Defaults are
+  **20% and 0.5 ms**; both are environment overrides, and the report prints the
+  values it used. A changed checksum is reported as `CHECKSUM a -> b` and also
+  fails: the workload no longer matches, so the timing is not comparable.
+- Baseline-only benchmarks print as "not measured", so a filtered run
+  (`--baseline BENCH_LOG.md algorithms.lua`) compares just the selected file.
+  Benchmarks absent from the baseline are marked `new` and do not fail.
+- A missing baseline file, a file with no benchmark rows, a non-positive
+  `BASELINE_TOLERANCE` and a negative `BASELINE_SLACK_MS` all exit 1 *before*
+  any timing run, so a typo cannot produce a comparison against nothing.
+- The report is printed (and appended when `--append` is used) before the
+  non-zero exit, so a failing run still leaves the evidence in the log.
+
+Baselines are machine- and source-specific. Comparing the current tree against
+the 2026-12-10 initial table in this log flags `algorithms/fib` as a ~28%
+"regression" (24.969 -> ~31.9 ms) even though nothing regressed: the recorded
+numbers came from a different build/placement. Re-record a baseline on the
+same machine with `--append FILE` before gating a branch on it.
+
+### New coverage in `test/regression/tests/test_bench_harness.lua` (21 -> 40 assertions)
+
+The test reuses the report captured from its existing `RUNS=1` filtered run, so
+the primary use case is tested against real output without another synthetic
+format:
+
+- Passing comparison: the captured report, saved with one extra
+  `numeric/int_sum` row and a 100% tolerance, exits 0, prints the comparison
+  section and "passed" summary, lists the extra row as baseline-only, and the
+  comparison row for `algorithms/fib` matches
+  `| name | baseline | current | delta | 25000000 | ok |`, which pins the
+  five-column table shape.
+- Failing comparison: rewriting the `algorithms/fib` median to `0.001` and the
+  `algorithms/matmul` checksum to `999` makes the run exit non-zero, print
+  `REGRESSION`, `CHECKSUM 999 -> 5212` and `Baseline comparison FAILED`, and
+  still print `## Benchmark results`. Both failure classes are checked in one
+  run because the harness accumulates verdicts.
+- Failure modes: a row-less baseline prints "no benchmark rows in baseline
+  report", a missing file prints "cannot read baseline report", and
+  `BASELINE_TOLERANCE=0` is rejected before timing.
+- Mutation-checked: forcing every measured benchmark to `REGRESSION` fails the
+  passing-case assertion, removing the checksum branch fails the
+  `CHECKSUM 999 -> 5212` assertion, and listing every baseline row as
+  baseline-only fails the "not measured" assertion.
+- `run()` in the test now takes optional `KEY=VALUE` environment overrides, so
+  the tolerance is exercised without changing global test state. The whole
+  file runs in ~1.6 s (the original run plus two timed baseline runs; the
+  argument/parse failure modes exit before timing).
+
+`./check.sh` now runs 12 regression files / 308 assertions. The remaining
+Phase 4 subtask (sharing the `-jv` trace/abort parsing between the harness and
+the health gate) is recorded in `TASKS.md`.

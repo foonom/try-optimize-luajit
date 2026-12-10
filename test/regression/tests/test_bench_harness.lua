@@ -18,6 +18,10 @@
 --     row with at least one trace, and no row for any other bench file,
 --   * the abort-reason rows, when any appear, only name the selected file,
 --   * `--append FILE` writes exactly the printed report to FILE,
+--   * `--baseline FILE` diffs a later run against a recorded report: a
+--     re-recorded report passes (within tolerance) and baseline-only
+--     benchmarks are ignored, while a slowed benchmark or a changed checksum
+--     fails the run without suppressing the report,
 --   * an unknown file name and `RUNS=0` both exit non-zero with a diagnostic
 --     instead of running the whole suite or dividing by zero.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
@@ -42,15 +46,19 @@ local function sh_quote(s)
 end
 
 -- Runs the harness with a fixed interpreter and returns exit status plus the
--- combined stdout/stderr. `args` are passed through verbatim.
-local function run(runs, args)
+-- combined stdout/stderr. `args` are passed through verbatim; `env` is an
+-- optional list of KEY=VALUE overrides for the harness environment.
+local function run(runs, args, env)
   local outfile = os.tmpname()
   local cmd = {
     "env",
     "RUNS=" .. runs,
     "LUAJIT=" .. sh_quote(exe),
-    sh_quote(script),
   }
+  for _, e in ipairs(env or {}) do
+    cmd[#cmd + 1] = e
+  end
+  cmd[#cmd + 1] = sh_quote(script)
   for _, a in ipairs(args) do
     cmd[#cmd + 1] = sh_quote(a)
   end
@@ -61,6 +69,12 @@ local function run(runs, args)
   f:close()
   os.remove(outfile)
   return status, out
+end
+
+local function write_file(path, text)
+  local f = assert(io.open(path, "w"), "cannot write " .. path)
+  f:write(text)
+  f:close()
 end
 
 -- Returns the body of the section started by `heading`, up to the next `##`.
@@ -161,6 +175,70 @@ local appended = f:read("*a")
 f:close()
 os.remove(appendix)
 h.eq(appended, "\n" .. printed, "--append writes exactly the printed report")
+
+-- Baseline comparison mode: a recorded report (the one just printed) gates a
+-- later run. The 100% tolerance keeps this deterministic on a shared machine;
+-- the extra baseline-only row proves filtered runs ignore unmeasured files.
+local baseline_ok = os.tmpname()
+write_file(baseline_ok, printed .. "\n| numeric/int_sum | 1.000 | 0 |\n")
+local bstatus, bout = run("1", { "--baseline", baseline_ok, "algorithms.lua" },
+  { "BASELINE_TOLERANCE=100" })
+os.remove(baseline_ok)
+h.eq(bstatus, 0, "baseline comparison passes within tolerance")
+h.ok(bout:find("### Baseline comparison", 1, true) ~= nil,
+  "baseline comparison section is reported")
+h.ok(bout:find("Baseline comparison passed.", 1, true) ~= nil,
+  "baseline comparison summary reports success")
+h.ok(bout:find("Baseline-only benchmarks (not measured in this run): numeric/int_sum",
+  1, true) ~= nil, "baseline-only benchmarks are listed, not failed")
+h.ok(bout:match("| algorithms/fib | %d+%.%d+ | %d+%.%d+ | %+?%-?%d+%.%d%% | 25000000 | ok |")
+  ~= nil, "comparison table pairs baseline and current medians with a verdict")
+
+-- The 100% tolerance above would hide everything, so a tighter default run
+-- must fail on a measured slowdown and on a changed checksum, while still
+-- printing (and appending) the full report.
+local baseline_bad = os.tmpname()
+local slowed, nslow = printed:gsub("(| algorithms/fib | )%d+%.%d+", "%10.001")
+h.eq(nslow, 1, "test baseline slowed exactly one benchmark")
+local changed, nchange =
+  slowed:gsub("(| algorithms/matmul | %d+%.%d+ | )%d+", "%1999", 1)
+h.eq(nchange, 1, "test baseline changed exactly one checksum")
+write_file(baseline_bad, changed)
+local bad_status, bad_bout = run("1", { "--baseline", baseline_bad, "algorithms.lua" })
+os.remove(baseline_bad)
+h.ok(bad_status ~= 0, "baseline regression exits non-zero")
+h.ok(bad_bout:find("REGRESSION", 1, true) ~= nil,
+  "slowed benchmark is reported as a regression")
+h.ok(bad_bout:find("CHECKSUM 999 -> 5212", 1, true) ~= nil,
+  "changed checksum is reported")
+h.ok(bad_bout:find("Baseline comparison FAILED", 1, true) ~= nil,
+  "failed comparison summary names the failure")
+h.ok(bad_bout:find("## Benchmark results", 1, true) ~= nil,
+  "report is still printed when the comparison fails")
+h.ok(bad_bout:find("run_bench.sh: baseline comparison failed", 1, true) ~= nil,
+  "failed comparison is announced on stderr")
+
+-- A missing or row-less baseline must fail before any timing run rather than
+-- comparing against nothing.
+local empty_baseline = os.tmpname()
+write_file(empty_baseline, "no benchmark table here\n")
+local empty_status, empty_out = run("1", { "--baseline", empty_baseline, "algorithms.lua" })
+os.remove(empty_baseline)
+h.ok(empty_status ~= 0, "row-less baseline exits non-zero")
+h.ok(empty_out:find("no benchmark rows in baseline report", 1, true) ~= nil,
+  "row-less baseline is explained")
+
+local missing_status, missing_out =
+  run("1", { "--baseline", root .. "/bench/does_not_exist.md", "algorithms.lua" })
+h.ok(missing_status ~= 0, "missing baseline file exits non-zero")
+h.ok(missing_out:find("cannot read baseline report", 1, true) ~= nil,
+  "missing baseline file is explained")
+
+local tol_status, tol_out = run("1", { "algorithms.lua" },
+  { "BASELINE_TOLERANCE=0" })
+h.ok(tol_status ~= 0, "zero tolerance is rejected")
+h.ok(tol_out:find("BASELINE_TOLERANCE must be a positive number", 1, true) ~= nil,
+  "invalid tolerance is explained")
 
 -- Negative runs: a misspelled filter must fail loudly and list the choices,
 -- and an invalid RUNS must not reach the timing loop.
