@@ -60,11 +60,11 @@ Shared helpers live in `test/regression/lib/harness.lua`, which reuses
 | File | Covers | Assertions |
 | --- | --- | --- |
 | `test_jit_core.lua` | JIT/interpreter parity for integer and float loops, `bit.*`, string building, table insert/lookup/delete, loop edge cases; verifies the integer loop is actually traced | 7 |
-| `test_quicksort.lua` | the benchmark's exact sort (`bench/lib/quicksort.lua`) on random, sorted, reverse-sorted, all-equal and duplicate-heavy arrays; empty/single/two-element and sub-range edges; JIT/interpreter parity; verifies a trace is created | 18 |
+| `test_quicksort.lua` | the benchmark's exact sort (`bench/lib/quicksort.lua`) on random, sorted, reverse-sorted, all-equal, duplicate-heavy and organ-pipe arrays; empty/single/two-element and sub-range edges; JIT/interpreter parity; verifies a trace is created | 32 |
 | `test_binary_search.lua` | the benchmark's exact search (`bench/lib/binary_search.lua`): hits at both ends and the middle, misses below/above the range and in a hole, empty array, default `#t` bound; `count` against a linear scan and the interpreter; benchmark checksum; verifies traces are created | 14 |
 | `test_sieve.lua` | the benchmark's exact sieve (`bench/lib/sieve.lua`): known `pi(n)` for `n` in 0-10000, every `n <= 400` cross-checked against trial division, JIT/interpreter parity at `n = 50000`, benchmark checksum, verifies a trace is created | 14 |
 
-Baseline total: **4 files, 53 assertions, all passing**.
+Baseline total: **4 files, 67 assertions, all passing**.
 
 ## Benchmarks
 
@@ -460,3 +460,124 @@ earlier Phase 2 work established. `bench/lib/quicksort.lua` is unchanged.
   added later without keeping these boundary sizes identical to the reference.
 
 `./check.sh` passes with the new suite (4 files / 62 assertions).
+
+## Phase 2 optimization 3: explicit-stack quicksort (2026-12-10)
+
+This closes the "quicksort recursion side-trace volume" subtask. Even after the
+partition and unroll fixes, a standalone 100k-element sort recorded ~120 traces
+because recursive calls are traced at many different points. Three candidate
+shapes were measured with the two required metrics: `luajit -jv
+bench/algorithms.lua` trace count and the `algorithms/quicksort` median.
+
+Variants (each linked into a private copy of `bench/` so the numbers describe
+the real benchmark file):
+
+| Variant | Shape |
+| --- | --- |
+| baseline | current two-way recursion over the flat three-way partition |
+| pure | recurse into the smaller half and tail-call the larger half (no enclosing loop, so the partition stays the only loop) |
+| stack | explicit range stack, no recursion at all (**adopted**) |
+| stacksmall | explicit stack that pushes the larger range first to bound stack growth (extra size branch) |
+
+A small-range insertion-sort cutoff was not retried; the earlier evaluation
+already showed it adds aborts and does not reduce traces (see above).
+
+### Trace volume
+
+`luajit -jv bench/algorithms.lua`, two or more processes per variant. Traces are
+the `[TRACE <n> ...]` lines, aborts are `[TRACE --- ...]` / `[ABORT ...]`:
+
+| Variant | Traces per process | Aborts | Abort reasons |
+| --- | --- | ---: | --- |
+| baseline | 163, 165 | 0-5 | `inner loop in root trace` at the partition loop |
+| pure | 79, 79 | 2 | `inner loop in root trace` at the partition loop |
+| stack | 52, 52, 52, 52, 52 | **0** | none |
+| stacksmall | 72, 72, 72 | 3 | `inner loop in root trace` |
+
+The recursive shapes are *not* deterministic: the recorder sometimes starts a
+root trace from inside a recursive call (at the function line) and aborts when
+it reaches the partition loop. That is exactly the side-trace churn this
+subtask targeted. The explicit stack keeps the partition loop as the only loop
+in the function, so the count is stable at 52 and every recording completes.
+
+All other benchmark files are unaffected: `coroutine.lua` 9, `ffi.lua` 6,
+`numeric.lua` 3, `string.lua` 8, `table.lua` 12 traces, each 0 aborts, so the
+abort-free baseline established in the previous optimization still holds.
+
+### Runtime: `algorithms/quicksort` median
+
+Nine interleaved runs of the real benchmark file per variant (same process
+layout, four variants alternated; CPU ms):
+
+| Variant | Range | Median |
+| --- | ---: | ---: |
+| baseline | 12.265-12.365 | 12.324 |
+| pure | 12.038-12.119 | 12.065 |
+| stack | 12.078-12.480 | 12.095 |
+
+The explicit stack is ~1.8% faster than the recursive baseline on the benchmark
+workload; it is within 0.3% of the smaller-first recursion variant (the one
+12.480 ms sample is an outlier, the other eight are 12.06-12.19 ms). An
+in-process comparison (one warm-up sort, then the median of 10 timed sorts in
+three separate processes) agrees: baseline 12.10 ms, pure 11.95 ms, stack
+12.01 ms.
+
+The `RUNS=7 ./bench/run_bench.sh` report after the change gives
+`algorithms/quicksort` **12.101 ms** with the unchanged checksum
+`106426113807872`, and "No aborted trace recordings".
+
+### Degenerate inputs
+
+Second sort of an already-sorted 100k array (so the partition runs the full
+O(n log n) path), median of three interleaved processes (ms):
+
+| Shape | baseline | pure | stack |
+| --- | ---: | ---: | ---: |
+| random (re-sorted) | 4.47 | 4.30 | 4.35 |
+| sorted | 5.97 | 5.75 | 6.12 |
+| reverse-sorted | 5.93 | 5.74 | 6.10 |
+| all-equal | 0.28 | 0.27 | 0.27 |
+| duplicate-heavy | 0.85 | 0.85 | 0.87 |
+
+The explicit stack is ~2.5% slower than the recursion on already-sorted input
+(the range-table stores cost a little), still faster than the original baseline
+on unsorted input, and equal on the duplicate cases.
+
+### Range-stack occupancy
+
+Peak number of pending `(lo, hi)` pairs for `n = 100000` (instrumented copy,
+sorted afterwards):
+
+| random | sorted | reverse | all-equal | organ pipe | sawtooth |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 19 | 17 | 17 | 2 | 329 | 14 |
+
+The median-of-middle pivot keeps sorted/reverse balanced. The organ-pipe
+pattern (`t[i] = |i - n/2|`, the case the new regression shape models) gives
+maximally unbalanced partitions and is the worst practical occupancy, still
+only 329 pairs. The table is allocated once per `quicksort` call and holds
+`O(log n)` ranges on the benchmark input; empty ranges are pushed and skipped
+by the `lo < hi` guard. Being non-recursive, the sort also cannot overflow the
+C stack on adversarial inputs that would drive a recursion-based pivot deep.
+
+### Decision
+
+**Adopt the plain explicit-stack sort.** It is the only variant with both a
+deterministic, much lower trace count (52 vs 163-165) and zero aborted
+recordings, and it is slightly faster than the recursive baseline on the
+benchmark. The smaller-first recursion variant was rejected because it
+re-introduces two aborts per run; the size-balanced push order was rejected
+because its extra branch produced more traces and three aborts; the insertion
+cutoff was already rejected. `bench/lib/quicksort.lua` now contains the
+explicit-stack implementation.
+
+### Regression coverage
+
+`test/regression/tests/test_quicksort.lua` grew from 27 to **32 assertions**:
+a new `organ_pipe` shape is checked against `table.sort`, for JIT/interpreter
+parity, for every size `0..32`, and at 20,000 elements (where it is added to
+the deep-shape guard because it maximizes pending ranges). The existing deep
+sorted/reverse and degenerate-shape cases now exercise the non-recursive
+implementation unchanged.
+
+`./check.sh` passes: 4 regression files / 67 assertions, 101 unit assertions.

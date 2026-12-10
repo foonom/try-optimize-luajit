@@ -6,11 +6,14 @@
 -- is what removes the "inner loop in root trace" aborts documented in
 -- BENCH_LOG.md. Sorted, reverse-sorted, all-equal and duplicate-heavy arrays
 -- are the cases where the partition's pointer movement is most extreme.
+-- The implementation is non-recursive (explicit range stack), so "organ_pipe"
+-- is included to produce unbalanced splits and exercise many pending ranges.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 local quicksort = dofile(dir .. "/../../../bench/lib/quicksort.lua")
 
-local SHAPES = { "random", "sorted", "reverse", "all_equal", "duplicates" }
+local SHAPES = { "random", "sorted", "reverse", "all_equal", "duplicates",
+  "organ_pipe" }
 local N = 501
 
 local function build(shape, n)
@@ -29,6 +32,11 @@ local function build(shape, n)
     for i = 1, n do t[i] = 7 end
   elseif shape == "duplicates" then
     for i = 1, n do t[i] = i % 4 end
+  elseif shape == "organ_pipe" then
+    -- |i - n/2|: the median-of-middle pivot is the minimum, so every
+    -- partition is maximally unbalanced and the range stack grows.
+    local mid = math.floor(n / 2)
+    for i = 1, n do t[i] = math.abs(i - mid) end
   else
     error("unknown shape " .. tostring(shape))
   end
@@ -79,13 +87,12 @@ for _, shape in ipairs(SHAPES) do
   h.jit_consistent(run, "quicksort " .. shape, shape, N)
 end
 
--- Worst-case recursion depth: on a large sorted / reverse-sorted array the
--- recursive calls run deepest before the median pivot rebalances. This is the
--- guard requested by the "recursive quicksort unroll limit" evaluation in
--- BENCH_LOG.md, so a future recursion change cannot silently diverge under the
--- JIT.
+-- Depth guard: large sorted / reverse-sorted arrays and the unbalanced
+-- organ-pipe pattern keep the largest number of pending ranges alive (the
+-- explicit stack replaces recursion here), so a future container change
+-- cannot silently diverge under the JIT.
 local DEEP = 20000
-for _, shape in ipairs({ "sorted", "reverse" }) do
+for _, shape in ipairs({ "sorted", "reverse", "organ_pipe" }) do
   local got = run(shape, DEEP)
   local want = build(shape, DEEP)
   table.sort(want)
