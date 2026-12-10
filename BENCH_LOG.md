@@ -17,8 +17,9 @@ Re-run the same commands when comparing against a new baseline.
 ## Smoke build check
 
 `./check.sh` builds the tree, runs a trivial Lua sanity assertion, runs every
-`test/unit/*.lua` script, and then runs the regression suite via
-`test/regression/run.lua`. Result at bootstrap: **OK**.
+`test/unit/*.lua` script, then the regression suite via
+`test/regression/run.lua`, and finally the vendored external corpus via
+`test/luajit-test/run.lua`. Result at bootstrap: **OK**.
 
 ## Unit tests
 
@@ -581,3 +582,62 @@ sorted/reverse and degenerate-shape cases now exercise the non-recursive
 implementation unchanged.
 
 `./check.sh` passes: 4 regression files / 67 assertions, 101 unit assertions.
+
+## External test corpus gate: LuaJIT-test-cleanup (2026-12-10)
+
+This closes the last unchecked Phase 0 item, which was blocked on the missing
+`LuaJIT/LuaJIT-test` repository (still HTTP 404) and on the three failures the
+nearest corpus reports on this build.
+
+### What was vendored
+
+`test/luajit-test/` is the `test/` subtree of `LuaJIT/LuaJIT-test-cleanup` at
+commit `014708b` (2016-10-19), unmodified; `test/luajit-test/VENDORED.md`
+records the source, commit, license note and excludes the upstream `bench/`
+tree. The corpus index selects **508 tests**: `lang/`, `lib/` (including
+`lib/ffi` and the bytecode-dump cases under `bc/`), `computations.lua`,
+`trace/` (trace-start/abort expectations) and `opt/` (the optimizer corpus:
+sink, DSE, fold, fwd, loop). It needs no network, no writable cwd and no
+`$HOME`; a full run takes ~0.3 s.
+
+### Why there is a skip list, and how it is expressed
+
+The three failures are 2016-era expectations that LuaJIT 2.1 has since changed,
+not defects in this tree:
+
+| Test (`lib/contents.lua`) | Failure | Cause |
+| --- | --- | --- |
+| `pre-5.2 math` (line 58) | `assert(math.mod)` | `math.mod` alias removed in LuaJIT 2.1 |
+| `pre-5.2 string` (line 72) | `assert(string.gfind)` | `string.gfind` alias removed in LuaJIT 2.1 |
+| `pre-5.2 table` (line 80) | exact table contents | `table.move` added in LuaJIT 2.1 |
+
+Expected failures are keyed by **test name** in
+`test/luajit-test/known_failures.lua`, not by the corpus driver's positional
+test numbers (363/365/366 today, but they shift as soon as the corpus changes).
+`test/luajit-test/run.lua` runs the driver once with `--quiet` (which makes it
+print only failures), then:
+
+- fails if a failure is **not** in the allowlist (new regression),
+- fails if an allowlisted test **starts passing** (stale allowlist, so the list
+  cannot silently rot),
+- fails if the reported test count differs from the pinned `EXPECTED_TESTS`
+  (508), so a corpus update is always noticed.
+
+Both failure directions were checked by temporarily editing the allowlist: a
+removed entry produced `1 unexpected failure(s): lib/contents.lua --- pre-5.2
+math`, and an extra entry produced `allowlist is stale, these now pass:
+lib/contents.lua --- base`.
+
+### Result
+
+`./src/luajit test/luajit-test/run.lua` prints
+
+```
+luajit-test: 505/508 passed, 3 known failure(s)
+```
+
+and exits 0; `./check.sh` now runs unit tests (101 assertions), the regression
+suite (4 files / 67 assertions) and this corpus, then prints `check.sh: OK`.
+This is test hardening only — no benchmark numbers change, and the abort-free
+`-jv` baseline for `bench/*.lua` is untouched.
+

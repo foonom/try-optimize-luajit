@@ -13,6 +13,9 @@ if [ -f "Makefile" ] && [ -d "src" ]; then
 
   ./src/luajit test/regression/run.lua
 
+  echo "==> running test/luajit-test/run.lua"
+  ./src/luajit test/luajit-test/run.lua
+
   echo "check.sh: OK"
 else
   echo "LuaJIT source not initialized yet; skipping build check."
