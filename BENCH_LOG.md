@@ -60,8 +60,9 @@ Shared helpers live in `test/regression/lib/harness.lua`, which reuses
 | File | Covers | Assertions |
 | --- | --- | --- |
 | `test_jit_core.lua` | JIT/interpreter parity for integer and float loops, `bit.*`, string building, table insert/lookup/delete, loop edge cases; verifies the integer loop is actually traced | 7 |
+| `test_quicksort.lua` | the benchmark's exact sort (`bench/lib/quicksort.lua`) on random, sorted, reverse-sorted, all-equal and duplicate-heavy arrays; empty/single/two-element and sub-range edges; JIT/interpreter parity; verifies a trace is created | 18 |
 
-Baseline total: **1 file, 7 assertions, all passing**.
+Baseline total: **2 files, 25 assertions, all passing**.
 
 ## Benchmarks
 
@@ -213,3 +214,73 @@ Ranked by estimated payoff; added to `TASKS.md`.
    trace (or a proper inner loop) rather than aborting the enclosing `for`.
    Regression-test `search_count` against the interpreter, including misses and
    the below-range/above-range edges.
+
+## Phase 2 optimization 1: quicksort partition trace shape (2026-12-10)
+
+Change: the Hoare partition in `bench/algorithms.lua` (two scan loops nested
+inside `while i <= j do`) was replaced by a **single flat three-way partition
+loop**, moved to `bench/lib/quicksort.lua` so the regression suite tests the
+benchmark's exact sort. Values below the pivot move to the front, values above
+move to the back, and values equal to the pivot stay in place:
+
+```lua
+while i <= gt do
+  local v = t[i]
+  if v < pivot then ... lt, i advance ...
+  elseif v > pivot then ... gt retreats ...
+  else i = i + 1 end
+end
+```
+
+There are no nested loops, so the recorder can compile the partition as a root
+trace with side exits at the three data-dependent branches. Equal elements never
+enter the recursive calls, which keeps duplicate-heavy inputs linear.
+
+### Result: abort reasons and trace volume
+
+| Metric (`luajit -jv bench/algorithms.lua`) | Before | After (5 consecutive runs) |
+| --- | ---: | ---: |
+| `algorithms.lua` traces | 271-1009 | 165, 165, 165, 165, 165 |
+| `algorithms.lua` aborts | 4-31 | 1, 1, 1, 1, 1 |
+| quicksort abort reasons | partition `:22/:23/:24/:29`, recursion `:17`, loop unroll `:22` | **none** |
+| remaining abort | binary search `:80` | binary search `:69` (pre-existing, see subtask 3) |
+
+Quicksort now contributes zero aborted recordings; the only remaining abort is
+the already-documented binary-search inner loop. The `call unroll limit
+reached` aborts that came from tracing through the recursive calls also
+disappeared with the new trace shape (re-check before implementing the recursion
+cutoff subtask).
+
+### Result: runtime
+
+Checksum is unchanged (`106426113807872`), so the sorted multiset is identical.
+
+`RUNS=5 ./bench/run_bench.sh`: `algorithms/quicksort` median **15.772 ms**
+(baseline 15.595 ms; the difference is within run-to-run noise).
+
+An interleaved 10-process comparison (same machine, same day) shows the new
+partition is also more *stable*: the old bench ranged 14.903-26.194 ms with
+median ~16.1 ms (JIT trace churn produced multi-ms outliers), while the new one
+ranged 15.603-15.974 ms with median ~15.71 ms.
+
+Degenerate-input check (scratch script, `n = 100000`, one warm-up call, CPU ms;
+random is the mean of 10 timed calls, the rest a single call):
+
+| Input shape | Hoare partition (before) | Three-way partition (after) |
+| --- | ---: | ---: |
+| random | 15.490 | 15.536 |
+| sorted | 2.995 | 6.963 |
+| reverse-sorted | 3.072 | 6.896 |
+| all-equal | 3.016 | 0.781 |
+| duplicate-heavy | 4.427 | 1.388 |
+
+The new partition matches Hoare on the benchmark's random input, is much faster
+when duplicates are common, and is slower but still `O(n log n)` on already
+sorted/reverse-sorted input (median pivot avoids the quadratic case). The
+benchmark itself only feeds random input.
+
+Regression coverage: `test/regression/tests/test_quicksort.lua` (18 assertions)
+checks random, sorted, reverse-sorted, all-equal and duplicate-heavy arrays
+against `table.sort`, covers empty/single/two-element arrays and a sub-range,
+asserts JIT/interpreter parity for every shape, and verifies the sort actually
+creates a trace.

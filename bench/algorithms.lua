@@ -14,21 +14,10 @@ local function sieve(n)
   return count
 end
 
-local function quicksort(t, lo, hi)
-  if lo >= hi then return end
-  local pivot = t[(lo + hi) >> 1]
-  local i, j = lo, hi
-  while i <= j do
-    while t[i] < pivot do i = i + 1 end
-    while t[j] > pivot do j = j - 1 end
-    if i <= j then
-      t[i], t[j] = t[j], t[i]
-      i, j = i + 1, j - 1
-    end
-  end
-  quicksort(t, lo, j)
-  quicksort(t, i, hi)
-end
+-- Single-loop three-way partition: records as a root trace instead of
+-- aborting on nested scan loops. Shared with test/regression so the
+-- benchmark's exact sort is covered by the parity tests.
+local quicksort = dofile(dir .. "/lib/quicksort.lua")
 
 local function sort_sum(n)
   local t = {}
