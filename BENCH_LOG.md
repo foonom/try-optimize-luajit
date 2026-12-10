@@ -1497,3 +1497,45 @@ a `luajit-test:` diagnostic; the last case fails before any timing run.
 - `./check.sh` passes: 15 regression files / 430 assertions (was 14 / 379),
   plus the unchanged unit suite (101 assertions) and the external corpus
   (505/508, 3 known failures).
+
+## Unit-suite gate self-coverage (2026-12-10)
+
+`./check.sh` runs `test/unit/*.lua` with a bare bash glob and nothing checked
+the suite's shape. That was the last untested piece of the harness: a deleted
+unit file, a file that stopped asserting (or forgot `h.done()`, which is the
+only thing that prints the `ok - N assertions` summary), or a counting bug in
+the shared `test/unit/lib/tap.lua` helper would all leave the build green
+while coverage silently shrank.
+
+### New `test/regression/tests/test_unit_suite.lua` (44 assertions, ~0.15 s)
+
+- Inventory: exactly `test_bit.lua`, `test_core.lua`, `test_ffi.lua`,
+  `test_jit.lua` (sorted), so adding or removing a unit file is deliberate.
+- Runs each real unit file in a child process of the same interpreter
+  (`arg[-1]`) and asserts exit 0, the exact `ok - N assertions` summary
+  (13 / 46 / 14 / 28), no `not ok` line and no traceback. A test file that
+  forgets `h.done()` therefore fails (no summary line), and an assertion
+  deleted from a file fails on the count.
+- Pins the total at 101 assertions, the number `BENCH_LOG.md` reports.
+- Unit-tests the TAP helper itself, freshly `dofile`d per case: `ok`/`eq`/
+  `raises` increment the count, passes record no failure, `eq` and `raises`
+  failures raise with `not ok <n>` plus the expected/got values, `done()`
+  raises with the failure tally, and a clean `done()` prints exactly
+  `ok - 2 assertions` (captured by swapping `print`). Without this, a helper
+  that stopped counting would make every count pin vacuous.
+- Asserts `check.sh` still loops over `test/unit/*.lua`, runs each file, and
+  still invokes the regression runner and the external corpus, so a harness
+  edit cannot drop a suite from the build.
+
+No production code or benchmark workload changed; runtimes and checksums are
+untouched by this gate.
+
+### Verification
+
+- Mutation checks (all reverted): deleting `bit.tohex` width from
+  `test_bit.lua` fails the per-file count; removing `h.done()` from
+  `test_ffi.lua` fails `test_ffi.lua: assertion count`; changing `M.count =
+  M.count + 1` to a no-op in `tap.lua` fails the helper assertions.
+- `./check.sh` passes: 16 regression files / 474 assertions (was 15 / 430),
+  plus the unchanged unit suite (101 assertions, pinned by this gate) and the
+  external corpus (505/508, 3 known failures).
