@@ -20,6 +20,14 @@ The script also performs one `-jv` run per selected file to count successful
 trace starts and aborted trace recordings (`[TRACE --- ...]` / `[ABORT ...]`).
 Trace counts are informational; trace aborts are the primary diagnostic signal.
 
+The `-jv` line format lives in `bench/lib/jv.lua`, which is shared with the
+regression health gate (`test/regression/tests/test_bench_suite.lua`). It can
+also be run as a script (`luajit bench/lib/jv.lua CAPTURED_OUTPUT`) to print
+`traces`/`aborts`/`reason` rows for the shell harness, and it raises on a
+diagnostic-shaped line it does not recognize, so a format change in
+`src/jit/v.lua` cannot silently turn the reported counts (or the gate) into
+zero.
+
 ## Writing a benchmark
 
 Benchmarks use `bench/lib/bench.lua`, which warms up once, times one call, and

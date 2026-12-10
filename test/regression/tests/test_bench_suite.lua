@@ -33,6 +33,12 @@ local root = dir .. "/../../.."
 local benchdir = root .. "/bench"
 local exe = (arg and arg[-1]) or (root .. "/src/luajit")
 
+-- The -jv line patterns are shared with bench/run_bench.sh, which reports the
+-- same counts in BENCH_LOG.md. Keeping them in one module means a diagnostics
+-- format change cannot leave this gate counting zero events while the report
+-- still counts them (or vice versa); jv.parse raises on an unknown event line.
+local jv = dofile(root .. "/bench/lib/jv.lua")
+
 -- Per-benchmark checksums. These mirror the constants in bench/*.lua on
 -- purpose: the benchmark asserts its own value, and this test asserts that the
 -- harness reported the same benchmark inventory without drift.
@@ -91,35 +97,15 @@ local function run_bench(path)
 end
 
 local function parse(out)
-  local traces, aborts, benches = 0, {}, {}
+  local diag = jv.parse(out)
+  local benches = {}
   for line in out:gmatch("[^\n]+") do
-    if line:match("^%[TRACE +%d") then
-      traces = traces + 1
-    elseif line:match("^%[TRACE %-%-%-") or line:match("^%[ABORT") then
-      aborts[#aborts + 1] = line
-    end
     local name, checksum = line:match("^BENCH\t([^\t]+)\t[^\t]+\t(.+)$")
     if name then
       benches[#benches + 1] = { name = name, checksum = checksum }
     end
   end
-  return traces, aborts, benches
-end
-
--- Counts root loop traces that mention `needle` (plain text, e.g.
--- "quicksort.lua:"). A root loop line has no side-trace parent prefix:
---   [TRACE   3 quicksort.lua:20 loop]      root loop trace
---   [TRACE  10 (3/1) quicksort.lua:24 -> 3] side trace, not counted
---   [TRACE   4 quicksort.lua:31 -> 20]      root side trace from a loop exit
-local function loop_roots(out, needle)
-  local n = 0
-  for line in out:gmatch("[^\n]+") do
-    if line:match("^%[TRACE +%d+ [^%(]") and line:match(" loop%]$")
-      and line:find(needle, 1, true) then
-      n = n + 1
-    end
-  end
-  return n
+  return diag.traces, diag.aborts, benches
 end
 
 local function list_bench_files()
@@ -160,7 +146,7 @@ for _, path in ipairs(files) do
 
     h.eq(#aborts, 0, base .. ": no aborted trace recordings")
     if base == "algorithms.lua" then
-      h.eq(loop_roots(out, "quicksort.lua:"), 1,
+      h.eq(jv.loop_roots(out, "quicksort.lua:"), 1,
         base .. ": quicksort records exactly one root loop trace")
     end
   end

@@ -143,19 +143,21 @@ for f in "${files[@]}"; do
 
   # One verbose run per file: validate the checksum and collect JIT events.
   "$luajit" -jv "$f" > "$tmp/jv.out" 2> "$tmp/jv.err"
-  traces="$(grep -Ec '^\[TRACE +[0-9]' "$tmp/jv.err" || true)"
-  aborts="$(grep -Ec '^\[(TRACE ---|ABORT)' "$tmp/jv.err" || true)"
+  # bench/lib/jv.lua is the single definition of the -jv line format; the
+  # health gate (test/regression/tests/test_bench_suite.lua) parses the same
+  # module, so the report and the gate cannot disagree about what an event is.
+  # It exits non-zero on format drift, which set -e makes fatal here.
+  "$luajit" "$root/bench/lib/jv.lua" "$tmp/jv.err" > "$tmp/jv.tsv"
+  traces="$(awk -F '\t' '$1 == "traces" { print $2 }' "$tmp/jv.tsv")"
+  aborts="$(awk -F '\t' '$1 == "aborts" { print $2 }' "$tmp/jv.tsv")"
   printf '| %s | %s | %s |\n' "$base" "$traces" "$aborts" >> "$diagnostics"
 
   # Aggregate abort reasons per file, e.g. "inner loop in root trace at
   # algorithms.lua:23". This is what Phase 2 optimization work targets; the
   # totals alone are too noisy to act on.
-  grep -E '^\[(TRACE ---|ABORT)' "$tmp/jv.err" 2>/dev/null \
-    | sed -E 's/^\[(TRACE ---|ABORT)[^]]*-- ([^]]*)\]$/\2/' \
-    | sort | uniq -c | sort -rn \
-    | while read -r count reason; do
-        printf '| %s | %s | %s |\n' "$base" "$count" "$reason" >> "$reasons"
-      done || true
+  awk -F '\t' -v base="$base" \
+    '$1 == "reason" { printf "| %s | %s | %s |\n", base, $2, $3 }' \
+    "$tmp/jv.tsv" >> "$reasons"
 
   for run in $(seq 1 "$runs"); do
     "$luajit" "$f" >> "$results"

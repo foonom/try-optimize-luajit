@@ -1297,4 +1297,80 @@ format:
 
 `./check.sh` now runs 12 regression files / 308 assertions. The remaining
 Phase 4 subtask (sharing the `-jv` trace/abort parsing between the harness and
-the health gate) is recorded in `TASKS.md`.
+the health gate) was completed in the next change: `bench/lib/jv.lua` is now
+the single parser (see "Shared `-jv` diagnostics parser" below).
+
+## Shared `-jv` diagnostics parser (2026-12-10)
+
+`bench/run_bench.sh` (which writes the diagnostics tables in this log) and
+`test/regression/tests/test_bench_suite.lua` (which fails the suite on any
+aborted trace recording) counted the same `-jv` events with two separate copies
+of the patterns: bash `grep -Ec '^\[TRACE +[0-9]'` / `grep -Ec '^\[(TRACE ---|ABORT)'`
+plus a `sed` for reasons, and Lua `line:match` equivalents. If the output
+format in `src/jit/v.lua` changed, one copy could stop matching while the other
+still counted: the report would keep printing events (`0` aborts included) and
+the health gate would be silently vacuous. This was the last open Phase 4
+subtask.
+
+### `bench/lib/jv.lua`: one definition, two consumers
+
+The patterns now live in `bench/lib/jv.lua`, a plain-Lua module (it needs no
+`jit.*` module, so both consumers load it the same way):
+
+- `jv.parse(text)` returns `{ traces, aborts, reasons }`. Trace lines are
+  `^[TRACE +%d` (including `-- fallback to interpreter` lines); abort lines are
+  `^[TRACE ---` or `^[ABORT`. Abort reasons are the text after the **last**
+  ` -- ` before the closing `]`, aggregated worst-first with alphabetical ties,
+  preserving the old `sort | uniq -c | sort -rn` ordering.
+- `jv.is_root_loop(line)` / `jv.loop_roots(text, needle)` keep the unchanged
+  definition used to pin the quicksort shape: a ` loop]` trace with no
+  `(parent/exit)` side-trace prefix.
+- **Drift guard:** any other line that starts with `[` and mentions trace or
+  abort raises `jv: unrecognized JIT diagnostic line: ...`. Ordinary output
+  that merely contains the word "trace" is ignored.
+- Script mode (`luajit bench/lib/jv.lua CAPTURED_OUTPUT`) prints
+  `traces<TAB>n`, `aborts<TAB>n`, `reason<TAB>count<TAB>reason` rows and exits
+  non-zero on an unreadable file or on drift.
+
+`bench/run_bench.sh` now runs that script mode on the captured `-jv` stderr and
+reads the three row kinds with one `awk` each (the diagnostics count row and
+the abort-reason rows are unchanged). With `set -e`, a drift error aborts the
+report instead of publishing zero counts. `test_bench_suite.lua` `dofile`s the
+same module instead of its own `parse`/`loop_roots` copies.
+
+### Verification
+
+- Report parity: `RUNS=1 ./bench/run_bench.sh algorithms.lua` still reports
+  `| algorithms.lua | 61 | 0 |` and "No aborted trace recordings.", identical
+  to the pre-change output; the five medians/checksums are unchanged.
+- Reason extraction was checked on a synthetic summary with two abort reasons:
+  rows render as `| x.lua | 2 | inner loop in root trace at x.lua:3 |` and
+  `| x.lua | 1 | NYI: bytecode 42 at x.lua:9 |`, so the reason text keeps its
+  spaces.
+- Mutation check: changing the trace pattern in `bench/lib/jv.lua` to
+  `^[TRACEX` makes `test_jv_parser.lua` fail immediately with
+  `jv: unrecognized JIT diagnostic line: [TRACE   1 sieve.lua:16 loop]`
+  (and non-zero script mode), so the gate cannot go quiet.
+- `./check.sh` passes: 13 regression files / 338 assertions (was 12 / 308).
+
+### New `test/regression/tests/test_jv_parser.lua` (30 assertions)
+
+Pins the parser against the exact line shapes `src/jit/v.lua` emits (root and
+side loop traces, recorded side traces, a root side trace with `-> N`, a
+fallback trace, `[TRACE --- ... -- reason]` with both reason locations, and a
+legacy `[ABORT ...]`):
+
+- counts 6 recorded traces / 3 aborts from the sample and aggregates 3 reasons,
+  with padded 3-column trace numbers accepted,
+- counts 2 root loop traces, excludes side loop traces (`[TRACE 2 (1/0) ... loop]`),
+  excludes aborted quicksort lines and the `-> N` root side trace, and matches
+  plain-text needles (`sieve.lua:`, `algorithms.lua:`),
+- pins the drift guard for a renamed trace-number field and a lowercased tag,
+  and that ties/multiplicities sort worst-first,
+- runs the script mode on the sample and on a **real** `-jv` run of a small
+  loop (at least one trace) and compares its `traces`/`aborts` rows with the
+  library result, so the shell harness and the health gate demonstrably parse
+  identically,
+- pins both script-mode failure modes (`cannot read diagnostics file`,
+  `unrecognized JIT diagnostic line`) because `run_bench.sh` relies on the
+  exit status.
