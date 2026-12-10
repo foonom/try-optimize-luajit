@@ -58,6 +58,9 @@ local EXPECTED = {
   ["numeric/bit_mix"] = "377065184",
   ["numeric/float_mix"] = "125000011250000",
   ["numeric/int_sum"] = "400000020000000",
+  ["oop/arith"] = "16800000",
+  ["oop/chain"] = "60000000",
+  ["oop/method"] = "46080028800000",
   ["pattern/gmatch"] = "1200000",
   ["pattern/gsub"] = "1011850",
   ["pattern/match"] = "432700",
@@ -76,6 +79,7 @@ local FILES = {
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
+  ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["table.lua"] = { benchmarks = 3, trace_limit = 30 },
@@ -128,7 +132,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 7, "bench/ contains the expected seven benchmark files")
+h.eq(#files, 8, "bench/ contains the expected eight benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -152,6 +156,13 @@ for _, path in ipairs(files) do
     end
 
     h.eq(#aborts, 0, base .. ": no aborted trace recordings")
+    if base == "oop.lua" then
+      -- One root loop trace per workload. A workload that stopped being
+      -- traced would come in under 3; a shape that needed a second root
+      -- trace (the nested-loop abort family) would come in over.
+      h.eq(jv.loop_roots(out, "oop.lua:"), 3,
+        base .. ": each metamethod workload records one root loop trace")
+    end
     if base == "algorithms.lua" then
       h.eq(jv.loop_roots(out, "quicksort.lua:"), 1,
         base .. ": quicksort records exactly one root loop trace")

@@ -96,6 +96,8 @@ Coverage:
 | `bench/string.lua` | concatenation, substring search, formatting |
 | `bench/coroutine.lua` | `coroutine.resume`/`yield`, `coroutine.wrap` |
 | `bench/algorithms.lua` | sieve, quicksort, Fibonacci, matrix multiply, binary search, `table.sort` with a Lua comparator |
+| `bench/pattern.lua` | `string.gsub`, `string.gmatch`, pattern `string.match` |
+| `bench/oop.lua` | method calls through `__index`, prototype-chain reads, `__add` arithmetic |
 | `bench/ffi.lua` | struct field access, `memcpy` C calls |
 
 ### Baseline (2026-12-10, `RUNS=5`)
@@ -1864,3 +1866,105 @@ benchmark too (40 -> 41 assertions).
 - `./check.sh` passes: 20 regression files / 659 assertions (was 647), plus the
   unchanged unit suite (101 assertions) and external corpus (505/508, 3 known
   failures).
+
+## Metamethod / object-dispatch benchmark family (2026-12-10)
+
+Every earlier family measured field access, library calls or algorithms, but
+none entered the VM's **metamethod dispatch**: `__index` on a miss and `__add`
+on a metatable-bearing value. That is the path object-oriented Lua spends most
+of its time in, and it has its own traced fast path (the trace guards the
+metatable shape and caches the lookup), so a dispatch regression would be
+invisible in the rest of the suite.
+
+### New family (`bench/oop.lua` + `bench/lib/oop.lua`)
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `oop/method` | 12 rounds of 1.6M `obj:advance()` calls; the method is found through `__index` on the class table and the body writes a field | 46080028800000 |
+| `oop/chain` | 12 rounds of 500k reads of `leaf.unit` / `leaf.extra` / `leaf.own` through a two-hop prototype chain | 60000000 |
+| `oop/arith` | 12 rounds of 1.4M `acc + one` additions on vectors whose class defines `__add` | 16800000 |
+
+Each workload returns an exact integer, so the regression test recomputes it
+from a plain-loop model (no metatables) and the benchmark pins it:
+
+- `method_rounds` = `rounds * step * n * (n + 1) / 2` with `step = 3`,
+- `chain_rounds` = `rounds * n * 10` (`unit` 7 + `extra` 1 + `own` 2),
+- `arith_rounds` = `rounds * n`.
+
+Five-sample medians from three `RUNS=5` reports:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `oop/method` | 20.255 | 20.246 | 20.262 |
+| `oop/chain` | 18.977 | 18.978 | 18.986 |
+| `oop/arith` | 17.722 | 17.736 | 17.743 |
+
+All inside the documented 15-30 ms band. The outer round loop stays below the
+hot-loop threshold, so the inner loops record independently (the same sizing
+rule the comparator workload uses).
+
+### Trace diagnostics: 6 traces, zero aborts, in 25/25 fresh processes
+
+`bench/oop.lua` records **exactly 6 traces and zero aborts in 25/25 fresh
+`-jv` processes**: one root loop trace per workload plus one side trace each.
+
+```
+[TRACE   1 oop.lua:39 loop]            oop/method inner loop
+[TRACE   2 (1/4) oop.lua:37 -> 1]      side: advance() return
+[TRACE   3 oop.lua:56 loop]            oop/chain inner loop
+[TRACE   4 (3/3) oop.lua:55 -> 3]      side: chain re-lookup
+[TRACE   5 oop.lua:83 loop]            oop/arith inner loop
+[TRACE   6 (5/4) oop.lua:86 -> 5]      side: vector allocation
+```
+
+`-jdump` confirms the dispatch is *compiled*, not an interpreter fallback,
+which is the point of the family:
+
+- `oop/method` guards the looked-up function identity and walks the metatable
+  explicitly: `HREFK "__index"` on the class table's node, `HLOAD`, then
+  `HREFK "advance"` and `EQ` against `oop.lua:26`;
+- `oop/arith` inlines the `__add` body into the loop trace (`FUNCF` of the
+  metamethod, then `CALLT setmetatable` for the result).
+
+No allowlist entry, no `jit.off` fallback, and no new abort class.
+
+### New `test/regression/tests/test_oop.lua` (41 assertions)
+
+The loops live in `bench/lib/oop.lua`, so the test runs the benchmark's exact
+code:
+
+- pinned values including every edge (`0` rounds, `0` iterations,
+  `method_rounds(1, 3) = 18`, `chain_rounds(1, 4) = 40`,
+  `arith_rounds(3, 7) = 21`),
+- a `rounds = 0..5` x `n = 0..100` grid against plain-loop models that use no
+  metatables at all,
+- **dispatch** assertions, because a workload can be "optimized" into a plain
+  field read or an inlined method body and still return the right number:
+  the objects carry no `advance`/`__add` field of their own, the class and
+  prototype links are pinned, and mutating the exposed
+  `Counter.advance` / `chain_mid.extra` / `Vec.__add` must change the
+  workload's result (then be restored),
+- JIT/interpreter parity at 3 x 200 plus `assert_traced` for all three loops.
+
+Mutation checks (all reverted): inlining `advance`'s body into the loop (same
+checksum, so only the dispatch assertion catches it — `expected 3000, got 18`),
+changing `chain_mid.extra` to `99` (caught by the grid), and dropping the
+`__add` `+1000` stub (caught by the dispatch assertion). Breaking the `-jv`
+root-loop count (`oop.lua:` needle) fails the health gate.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **eight** benchmark
+files and 25 benchmarks: the three new checksums are pinned, `oop.lua` has
+`benchmarks = 3` and `trace_limit = 10` (~1.7x the stable 6), and it asserts
+exactly **3 root loop traces**, so a workload that stopped tracing cannot hide
+behind a side trace. No other file's checksum, ceiling or count changed.
+(67 -> 77 assertions.)
+
+### Verification
+
+- No existing workload changed: the other seven files report the same
+  checksums, trace counts and medians within noise.
+- `./check.sh` passes: 21 regression files / 710 assertions (was 20 / 659),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
