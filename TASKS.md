@@ -2,7 +2,7 @@
 This is a draft and must be expanded upon and revised.
 
 ## Phase 0: Bootstrap Repo & Baseline
-- [ ] Clone upstream LuaJIT (`https://github.com/LuaJIT/LuaJIT.git`) into the repository (preserving `.github/`, `AGENTS.md`, `TASKS.md`, `check.sh`), build `src/luajit`, and verify `./check.sh` passes.
+- [x] Clone upstream LuaJIT (`https://github.com/LuaJIT/LuaJIT.git`) into the repository (preserving `.github/`, `AGENTS.md`, `TASKS.md`, `check.sh`), build `src/luajit`, and verify `./check.sh` passes. (vendored upstream `b82d612`, LuaJIT 2.1.1796932516; see `BENCH_LOG.md`)
 - [ ] Clone or vendor LuaJIT test suites into `test/` and wire them into `./check.sh`.
 
 ## Phase 1: Benchmark & Trace Diagnostics Harness
