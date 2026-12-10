@@ -1065,3 +1065,56 @@ other families, the regression test loads the exact module the benchmark times.
 
 `./check.sh` now runs 9 regression files / 219 assertions. The remaining family
 is `ffi`, still a subtask in `TASKS.md`.
+
+## FFI benchmark parity coverage (2026-12-10)
+
+Fifth and last slice of the Phase 3 task "extend JIT/interpreter parity coverage
+to the non-algorithmic workloads". The `ffi.cdef` plus the `struct_sum` and
+`memcpy_rounds` loops moved verbatim from `bench/ffi.lua` into
+`bench/lib/ffi.lua`, and `bench/ffi.lua` is now a thin caller at the original
+sizes. As with the other families, the regression test loads the exact module
+the benchmark times, so it gets the same struct layout and the same C symbol
+declaration.
+
+- Both benchmark checksums are unchanged (`1200000000000`, `120`).
+- `luajit -jv bench/ffi.lua` still records 6 traces / 0 aborts in 10/10 fresh
+  processes before and after the move, well under the health gate's `ffi.lua`
+  ceiling of 16 traces and its zero-abort rule.
+- Runtime is unchanged. The first A/B looked like a ~1.5% memcpy regression
+  (17.9 -> 18.16 ms), but that was trace-code placement, not the refactor:
+  running the *same file content* copied to a different filename reproduces
+  either 17.9 or 18.2 ms, and the call form (module field vs. local alias) flips
+  with it. The controlled comparison below puts both versions in copies with
+  equal-length names: 9 interleaved process pairs give `ffi/memcpy`
+  18.147-18.191 ms (new) vs 18.137-18.226 ms (old), and `ffi/struct_sum`
+  15.690-15.961 ms (new) vs 15.703-15.950 ms (old), i.e. identical. The trace
+  count is 6 for both, so the split adds no trace churn.
+
+### New `test/regression/tests/test_ffi.lua` (24 assertions)
+
+- Pins small values for both loops, including the zero-round and zero-element
+  edges: `struct_sum(rounds = 0, n)` is 0 because no pass runs, and
+  `memcpy_rounds(0, size)` is 0 because a fresh `ffi.new` buffer is zero-filled
+  and nothing is copied. That second edge is what proves the workload really
+  goes through `memcpy`: with `rounds >= 1` the copied `i % 251` pattern yields
+  20 (1025 bytes), 120 (4096 bytes) and 900 (10000 bytes).
+- Cross-checks `rounds = 0..5` x `n = 0..100` of `struct_sum` against the closed
+  form `rounds * n^2` (per round `2 * n(n-1)/2 + n`), and a
+  `rounds = 0..5` x `{0, 1, 1024, 1025, 2048, 4096, 8192, 10000}` byte-size grid
+  of `memcpy_rounds` against a stepped source sum computed in the test. All
+  values are far below 2^53, so the comparisons are exact.
+- Asserts the checksum is independent of the copy count for `rounds = 1..5`
+  (the copies preserve the buffer), so a partial-copy or off-by-one `size`
+  bug in `memcpy_rounds` cannot pass.
+- JIT/interpreter parity via `h.jit_consistent` at `2x5000` points
+  (50,000,000) and `300x10000` bytes (900), with expected values supplied from
+  the models above, so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for both loops, so the parity checks cannot silently run
+  only in the interpreter.
+- Mutation-checked: changing `p[i].y = i + 1` to `i + 2` fails the pinned
+  small values, and changing the 1024-byte sampling stride to 512 fails the
+  1025-byte edge.
+
+`./check.sh` now runs 10 regression files / 243 assertions. All five
+non-algorithmic benchmark families (numeric, table, string, coroutine, ffi) now
+have JIT/interpreter parity coverage of their exact benchmark code.
