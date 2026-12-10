@@ -1697,3 +1697,86 @@ Pinned behaviour:
 - `./check.sh` passes: 19 regression files / 610 assertions (was 18 / 564),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## String pattern-matching benchmark family (2026-12-10)
+
+The suite had no workload that enters the string library's **pattern
+matcher**: `bench/lib/string.lua` covers `table.concat`, a *plain*
+`string.find` (`pos, true`, which takes the memchr-style fast path) and
+`string.format`. `string.gsub`, `gmatch` and pattern `match` are C code that a
+traced Lua loop calls into, so they measure the C-call/trace boundary around
+the matcher — a family every other benchmark file misses.
+
+### New family (`bench/pattern.lua` + `bench/lib/pattern.lua`)
+
+Three single-loop workloads, each returning a byte count so the result cannot
+be computed and discarded by the JIT:
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `pattern/gsub` | 350 rounds of building a 500-token `x<i>` line and rewriting it with `"x(%d+)"` -> `"<%1>"` (each token grows by the two angle brackets) | 1011850 |
+| `pattern/gmatch` | 1500 scans of a 40-block `alpha=1,beta=22,gamma=333,` line with `("(%a+)=(%d+)")`, summing capture lengths (20 bytes per block) | 1200000 |
+| `pattern/match` | 25 rounds of 2000 anchored `("k<i>=<7i>"):match("^(k%d+)=(%d+)$")` calls, summing key + value lengths | 432700 |
+
+Sizes are chosen for the documented 15-30 ms band on the reference machine;
+five-sample medians:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `pattern/gsub` | 20.276 | 20.226 | 20.153 |
+| `pattern/gmatch` | 19.782 | 19.968 | 19.702 |
+| `pattern/match` | 19.368 | 19.389 | 19.430 |
+
+### Trace diagnostics
+
+`bench/pattern.lua` records 14 traces (3 root loops + their side/stitch traces
+through `string.gsub`, `string.gmatch`, `string.gmatch_aux` and
+`string.match`) and **zero aborts in 25/25 fresh `-jv` processes**, with the
+trace count pinned at exactly 14 in all 25. Unlike the quicksort/binary-search
+families, the callbacks here never change the root trace, so no allowlist
+entry is needed; the gate ceiling is 20 (~1.4x).
+
+### New `test/regression/tests/test_pattern.lua` (28 assertions)
+
+The loops live in `bench/lib/pattern.lua`, so the test exercises the exact
+code the benchmark times, following the numeric/table/string/coroutine/ffi/
+algorithms pattern. It pins:
+
+- the two properties the byte models rely on, assertable directly:
+  `"x1,x2,x3":gsub("x(%d+)", "<%1>")` yields `"<1>,<2>,<3>"` (the leading `x`
+  and all digits are consumed, so each token grows by exactly 2 bytes), a
+  second match starts at the next non-digit, and `gmatch` yields exactly
+  `alpha:1,beta:22,gamma:333` (greedy `%a+`, so `(%d+)` never eats the comma),
+- independent byte counts built from plain concatenation and `tostring`
+  (never from the pattern calls under test), checked on full grids:
+  `rounds = 0..5` x `n = 0..100` for `gsub`/`match` and `rounds = 0..5` x
+  `blocks = 0..10` for `gmatch`,
+- pinned small values for every workload, including the zero-round, empty-line
+  and zero-record edges (`gsub_rounds(1, 3) = 11`, `gmatch_rounds(1, 1) = 20`,
+  `match_rounds(1, 10) = 40`),
+- JIT/interpreter parity at tracing sizes (20 x 200, 20 x 30, 5 x 500) plus
+  `assert_traced` for all three loops, so the parity checks cannot pass on the
+  interpreter alone.
+
+Mutation checks (all reverted): `"<%1>"` -> `"%1"` (one byte short per token),
+`(%d+)` -> `(%d)` in the gmatch pattern (drops digits), and `i * 7` -> `i` in
+the match workload each fail the corresponding pattern-semantics assertion or
+byte-model grid immediately.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **seven** benchmark
+files and 21 benchmarks: the three new checksums are pinned, `pattern.lua` has
+`benchmarks = 3` and `trace_limit = 20`, and the file keeps the universal
+"zero aborted recordings" rule. No other file's checksum, ceiling or count
+changed. (56 -> 65 assertions.)
+
+### Verification
+
+- `bench/algorithms.lua`, `numeric.lua`, `table.lua`, `string.lua`,
+  `coroutine.lua` and `ffi.lua` reports are byte-identical to before the new
+  file was added (same medians within noise, same checksums, same trace
+  counts), since no existing workload changed.
+- `./check.sh` passes: 20 regression files / 647 assertions (was 19 / 610),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).

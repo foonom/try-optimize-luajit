@@ -55,6 +55,9 @@ local EXPECTED = {
   ["numeric/bit_mix"] = "377065184",
   ["numeric/float_mix"] = "125000011250000",
   ["numeric/int_sum"] = "400000020000000",
+  ["pattern/gmatch"] = "1200000",
+  ["pattern/gsub"] = "1011850",
+  ["pattern/match"] = "432700",
   ["string/concat"] = "4735200",
   ["string/find"] = "12000000",
   ["string/format"] = "3866680",
@@ -70,6 +73,7 @@ local FILES = {
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
+  ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["table.lua"] = { benchmarks = 3, trace_limit = 30 },
 }
@@ -121,7 +125,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 6, "bench/ contains the expected six benchmark files")
+h.eq(#files, 7, "bench/ contains the expected seven benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path

@@ -1,5 +1,5 @@
 -- Regression: bench/lib/bench.lua is the shared driver behind every one of
--- the 18 benchmarks and therefore behind every number in BENCH_LOG.md, yet
+-- every benchmark and therefore behind every number in BENCH_LOG.md, yet
 -- nothing tested it. A broken warm-up/timed call ordering, a checksum that is
 -- no longer compared (or compared with `==` on formatted strings instead of
 -- on values), a wrong unit, or a changed output line would quietly corrupt or
