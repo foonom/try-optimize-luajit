@@ -1,0 +1,157 @@
+name: OpenCode LuaJIT Autonomous Loop
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_iterations:
+        description: "Max OpenCode iterations per runner"
+        required: false
+        default: "25"
+      max_runtime_seconds:
+        description: "Soft runtime budget in seconds before handoff (default 18000 = 5h)"
+        required: false
+        default: "18000"
+      state_branch:
+        description: "Git branch used to persist autonomous progress and AI docs"
+        required: false
+        default: "opencode-ralph-state"
+  repository_dispatch:
+    types: [continue_luajit_loop]
+
+permissions:
+  contents: write
+
+jobs:
+  run-loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      MAX_ITERATIONS: ${{ github.event.inputs.max_iterations || '25' }}
+      MAX_RUNTIME_SECONDS: ${{ github.event.inputs.max_runtime_seconds || '18000' }}
+      STATE_BRANCH: ${{ github.event.inputs.state_branch || 'opencode-ralph-state' }}
+
+    steps:
+      - name: Checkout Repository & State Branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare State Branch
+        run: |
+          set -euo pipefail
+          git config user.name "opencode-bot[bot]"
+          git config user.email "opencode-bot[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin "$STATE_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$STATE_BRANCH":"$STATE_BRANCH"
+            git checkout "$STATE_BRANCH"
+          else
+            git checkout -b "$STATE_BRANCH"
+            git push -u origin "$STATE_BRANCH"
+          fi
+
+          mkdir -p test/regression bench
+          test -f ./check.sh && chmod +x ./check.sh || true
+          test -f ./bench/run_bench.sh && chmod +x ./bench/run_bench.sh || true
+
+      - name: Install Dependencies & OpenCode
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl git ca-certificates
+          curl -fsSL https://opencode.ai/v2/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Run Autonomous OpenCode Loop
+        id: loop
+        run: |
+          set -u
+          START_TIME=$(date +%s)
+          export PATH="$HOME/.opencode/bin:$PATH"
+
+          REASON="max_iterations"
+          ITER=0
+
+          while [ "$ITER" -lt "$MAX_ITERATIONS" ]; do
+            NOW=$(date +%s)
+            ELAPSED=$((NOW - START_TIME))
+            if [ "$ELAPSED" -ge "$MAX_RUNTIME_SECONDS" ]; then
+              echo "Reached soft time budget (${ELAPSED}s >= ${MAX_RUNTIME_SECONDS}s)."
+              REASON="time_limit"
+              break
+            fi
+
+            ITER=$((ITER + 1))
+            echo "=========================================="
+            echo "Iteration ${ITER}/${MAX_ITERATIONS} (elapsed: ${ELAPSED}s)"
+            echo "=========================================="
+
+            LOG_FILE="/tmp/opencode_iter_${ITER}.log"
+            : > "$LOG_FILE"
+
+            PROMPT="Read TASKS.md, BENCH_LOG.md (if present), and recent git log (-n 5 --oneline). Pick the next unchecked task in TASKS.md. Make one small, well-scoped change for LuaJIT optimization, unit tests, or regression tests. Run ./check.sh before finishing; do not mark a task [x] unless ./check.sh exits 0. Update TASKS.md and BENCH_LOG.md/notes as needed, then commit your changes with a clear message."
+
+            set +e
+            opencode run "$PROMPT" 2>&1 | tee "$LOG_FILE"
+            RC=${PIPESTATUS[0]}
+            set -e
+
+            COMBINED_LOG="$LOG_FILE"
+            if [ -d "$HOME/.local/share/opencode/log" ]; then
+              cat "$LOG_FILE" "$HOME/.local/share/opencode/log"/*.log 2>/dev/null > /tmp/opencode_combined.log || true
+              COMBINED_LOG="/tmp/opencode_combined.log"
+            fi
+
+            if grep -qiE "Free usage limit reached|Rate limit exceeded|rate_limit|429" "$COMBINED_LOG"; then
+              echo "Detected OpenCode rate/quota limit. Stopping loop to hand off."
+              REASON="quota_exceeded"
+              break
+            fi
+
+            if [ "$RC" -ne 0 ]; then
+              echo "opencode exited with status $RC on iteration $ITER."
+              sleep 5
+            fi
+          done
+
+          echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+          echo "iterations_run=$ITER" >> "$GITHUB_OUTPUT"
+
+      - name: Commit & Push State to Git Branch
+        if: always()
+        run: |
+          set -euo pipefail
+          # Preserve key AI docs/notes even if ignored by broad rules
+          git add -f TASKS.md BENCH_LOG.md 2>/dev/null || true
+          git add -A
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(ralph): persist loop state (${LOOP_REASON:-checkpoint})"
+          fi
+
+          git pull --rebase origin "$STATE_BRANCH" || true
+          git push origin "HEAD:${STATE_BRANCH}"
+
+      - name: Trigger Next Runner
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOOP_REASON: ${{ steps.loop.outputs.reason }}
+          ITERATIONS_RUN: ${{ steps.loop.outputs.iterations_run }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+            -d "{\"event_type\":\"continue_luajit_loop\",\"client_payload\":{\"reason\":\"${LOOP_REASON:-unknown}\",\"iterations\":${ITERATIONS_RUN:-0}}}"
+
+      - name: Upload Loop Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-loop-logs-${{ github.run_id }}
+          path: /tmp/opencode_iter_*.log
+          if-no-files-found: ignore
