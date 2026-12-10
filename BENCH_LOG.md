@@ -2528,3 +2528,183 @@ side trace fails the gate. (108 -> 118 assertions.)
 - `./check.sh` passes: 25 regression files / 894 assertions (was 24 / 851 at the
   Phase 8 commit, plus 33 new and 10 gate assertions), plus the unchanged unit
   suite (101 assertions) and external corpus (505/508, 3 known failures).
+
+
+## Benchmark results (2026-12-10T22:45:07Z)
+
+LuaJIT: `LuaJIT 2.1.1796942212 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.643 | 963484782 |
+| algorithms/fib | 16.368 | 25000000 |
+| algorithms/matmul | 7.186 | 5212 |
+| algorithms/quicksort | 12.082 | 106426113807872 |
+| algorithms/search | 19.084 | 59994 |
+| algorithms/sieve | 21.028 | 216816 |
+| call/pcall | 10.253 | 23520016800000 |
+| call/tailcall | 8.635 | 8640007200000 |
+| call/vararg | 11.803 | 46080144000000 |
+| closure/iterator | 13.003 | 17280014400000 |
+| closure/upvalue | 10.718 | 24000000 |
+| coroutine/resume | 12.076 | 80000200000 |
+| coroutine/wrap | 12.457 | 320000400000 |
+| ffi/memcpy | 9.882 | 120 |
+| ffi/struct_sum | 9.266 | 1200000000000 |
+| iter/ipairs | 11.220 | 12500012500000 |
+| iter/next | 12.758 | 64000800000 |
+| iter/pairs | 12.426 | 400002000000 |
+| math/clamp | 18.779 | 604800000 |
+| math/round | 18.835 | 96000008000000 |
+| math/sqrt | 20.981 | 5329332000 |
+| numeric/bit_mix | 17.028 | 377065184 |
+| numeric/float_mix | 10.079 | 125000011250000 |
+| numeric/int_sum | 12.599 | 400000020000000 |
+| oop/arith | 14.971 | 16800000 |
+| oop/chain | 8.018 | 60000000 |
+| oop/method | 10.167 | 46080028800000 |
+| pattern/gmatch | 10.559 | 1200000 |
+| pattern/gsub | 10.883 | 1011850 |
+| pattern/match | 11.959 | 432700 |
+| strfast/byte | 18.840 | 2970000000 |
+| strfast/char | 17.690 | 253499944 |
+| strfast/rep | 20.526 | 20400000 |
+| strfast/sub | 18.248 | 311999980 |
+| string/concat | 14.200 | 4735200 |
+| string/find | 10.210 | 12000000 |
+| string/format | 16.054 | 3866680 |
+| table/alloc_sum | 24.365 | 2000040000000 |
+| table/array_sum | 13.583 | 200010000000 |
+| table/hash_sum | 28.000 | 800400000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| strfast.lua | 7 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 10: String Fast-Function Coverage (2026-12-10)
+
+### New `bench/strfast.lua` family
+
+The string family only covers `table.concat` / `string.find` /
+`string.format` and the pattern family only `gsub` / `gmatch` / `match`, so the
+recorder's *string* fast functions (`src/lj_ffrecord.c`, "String library fast
+functions") had no timed workload, even though they are the path that turns a
+library call into IR instead of a C call:
+
+* `string.byte` -> `IR_STRREF` + `IR_XLOAD` of one byte (the one-character case
+  of `recff_string_range`),
+* `string.char` -> `IR_TOSTR` per argument plus `IR_BUFPUT` / `IR_BUFSTR`,
+* `string.sub` -> `IR_SNEW` over the string's bytes (`recff_string_range`'s
+  string path),
+* `string.rep` -> `IRCALL_lj_buf_putstr_rep` plus `IR_BUFSTR`.
+
+`bench/lib/strfast.lua` holds the workloads (the sieve/quicksort/... pattern, so
+the regression test runs the benchmark's exact code). Every checksum is an
+exact integer well below 2^53 and is recomputed by an independent plain-Lua
+model in the test, never by calling the function under test:
+
+| Benchmark | Workload | Model | Checksum |
+| --- | --- | --- | ---: |
+| `strfast/byte` | 30 rounds of `string.byte(s, i)` over `("abcde"):rep(200000)` | `495 * n * rounds` (`"abcde"` sums to 495) | 2970000000 |
+| `strfast/char` | 4 x 250000 steps of `string.char(65 + i%26, 97 + (7i)%26, 48 + i%10, 10)` plus the length and all four bytes | `224 + i%26 + (7i)%26 + i%10` per step | 253499944 |
+| `strfast/sub` | 2 rounds of a five-byte `string.sub` window per start of `("abcde"):rep(300000)`, slice used as a table key | `rounds * (520 * n - 10)` | 311999980 |
+| `strfast/rep` | 12 x 100000 steps of `string.rep("ab", i % 16 + 1)` | 272 bytes per 16-step cycle = `17 * n * rounds` | 20400000 |
+
+Medians in the report above: byte 18.840 ms, char 17.690 ms, sub 18.248 ms,
+rep 20.526 ms.
+
+The `string.sub` driver feeds the slice to a table key on purpose. With only
+its length observed (`b = b + #string.sub(...)`) the optimizer folds the whole
+`IR_SNEW` away: `-jdump=i` then shows a `STRREF` + `XLOAD` straight from the
+source string, i.e. the fast function's allocation path never runs. Keying the
+slice forces the real string. The checksum is the same either way (the sum of
+the window lengths and their first bytes does not depend on the table), so the
+health gate pins the trace count - see below - to keep the allocation path
+covered.
+
+### Trace diagnostics: 7 traces, 4 root loops, zero aborts in 140/140 processes
+
+The file records **exactly 7 traces / 4 root loop traces / 3 side traces and 0
+aborts in 140/140** fresh `-jv` processes:
+
+* `byte`: the inner per-byte loop is the root loop trace, the nested `rounds`
+  loop records one side trace,
+* `char`: one flat loop, one root loop trace,
+* `sub`: the inner loop is the root loop trace, the tail-window path and the
+  table-keyed store record two side traces,
+* `rep`: one flat loop, one root loop trace.
+
+`-jdump=i` confirms the lowering: `STRREF` + `u8 XLOAD` for `string.byte`,
+`TOSTR CHAR` x4 + `BUFPUT` + `BUFSTR` for `string.char`, `str SNEW` for
+`string.sub`, and `CALLL lj_buf_putstr_rep` + `BUFSTR` for `string.rep`. No new
+abort family, no `jit.off` fallback, no allowlist entry.
+
+### New `test/regression/tests/test_strfast.lua` (36 assertions)
+
+- Pins the byte-workload pattern itself (`"abcde"` sums to 495) before using
+  that constant in the model, so a rewritten pattern cannot silently make the
+  model agree with a workload it no longer describes.
+- Pinned small values and the zero-round / empty-input edges for all four
+  drivers, including `char_sum(1, 1) = 233`, `sub_sum(1, 1) = 510` (with an
+  explicit assertion that it is *not* the unclipped 520) and
+  `rep_sum(1, 16) = 272`.
+- `rounds = 0..3` x `n = 0..20` grids for byte/char/sub and a `0..3` x `0..32`
+  grid for rep, against models built from the documented byte formulas with
+  plain arithmetic (no `string.byte` / `char` / `sub` / `rep` in the model).
+- JIT/interpreter parity at 5 x 2000 (byte, char), 3 x 1000 (sub) and 5 x 1000
+  (rep), plus `assert_traced` for all four drivers.
+
+Mutation checks (all reverted, each caught by a pinned value):
+
+| Mutation | Caught by |
+| --- | --- |
+| `string.byte(s, i)` -> `+ 1` | pin 4 (495 vs 500) |
+| pattern `"abcde"` -> `"abcdx"` | pin 4 (495 vs 514) |
+| `65 + i % 26` -> `64 + i % 26` in `string.char` | pin 7 (233 vs 232) |
+| `string.sub(s, i, i + 4)` -> `i + 3` | pin 12 (510 vs 509) |
+| drop the `string.byte(t, 1)` term | pin 12 (510 vs 15) |
+| `i % 16` -> `i % 8` in `string.rep` | pin 19 (272 vs 144) |
+| drop `seen[t] = true` (allocation path) | health gate: 7 -> 6 traces |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **thirteen** benchmark
+files and 40 benchmarks, pins the four new checksums, gives `strfast.lua`
+`benchmarks = 4` and `trace_limit = 10`, and asserts the exact shape: 4 root
+loop traces (one per driver) and 7 traces in total (4 root loops + 3 side
+traces). The exact total is what catches a "simplification" of the `sub` driver
+that stops allocating. (118 -> 130 assertions.)
+
+### Verification
+
+- No existing workload changed: every checksum in the appended report is
+  identical to the previous one and the whole-suite `-jv` counts are unchanged
+  (algorithms 71, call 6, closure 6-7, coroutine 9, ffi 6, iter 13, math 3,
+  numeric 3, oop 6, pattern 14, string 8, table 12 traces, all 0 aborts);
+  `strfast.lua` adds 7.
+- Trace stability was measured over 140 fresh processes (40 for the first
+  layout, 100 for the final one): always 7 traces, 4 root loops, 0 aborts. That
+  is why this family, unlike `closure.lua`, can pin the exact total.
+- `./check.sh` passes: 26 regression files / 942 assertions (was 25 / 894 at the
+  Phase 9 commit, plus 36 new and 12 gate assertions), plus the unchanged unit
+  suite (101 assertions) and external corpus (505/508, 3 known failures).

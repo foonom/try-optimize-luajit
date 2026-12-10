@@ -33,6 +33,8 @@
 --   * the math family records one root loop trace per driver (floor/ceil,
 --     three-argument min/max and abs/sqrt), so the fast-function lowering
 --     cannot silently fall back to an interpreted call,
+--   * the string fast-function family records one root loop trace per driver
+--     (byte, char, sub, rep) for the same reason,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -87,6 +89,10 @@ local EXPECTED = {
   ["pattern/gmatch"] = "1200000",
   ["pattern/gsub"] = "1011850",
   ["pattern/match"] = "432700",
+  ["strfast/byte"] = "2970000000",
+  ["strfast/char"] = "253499944",
+  ["strfast/rep"] = "20400000",
+  ["strfast/sub"] = "311999980",
   ["string/concat"] = "4735200",
   ["string/find"] = "12000000",
   ["string/format"] = "3866680",
@@ -108,6 +114,7 @@ local FILES = {
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
+  ["strfast.lua"] = { benchmarks = 4, trace_limit = 10 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["table.lua"] = { benchmarks = 3, trace_limit = 30 },
 }
@@ -159,7 +166,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 12, "bench/ contains the expected twelve benchmark files")
+h.eq(#files, 13, "bench/ contains the expected thirteen benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -204,6 +211,19 @@ for _, path in ipairs(files) do
       -- needed a side trace) is caught by the exact count.
       h.eq(jv.loop_roots(out, "math.lua:"), 3,
         base .. ": each fast-function driver records one root loop trace")
+    end
+    if base == "strfast.lua" then
+      -- One root loop trace per string fast-function driver (byte, char, sub,
+      -- rep). The byte driver records one side trace for its nested outer
+      -- loop; the sub driver records two side traces (the tail-window path),
+      -- because its slice is used as a table key, which keeps the fast
+      -- function's IR_SNEW alive instead of letting the optimizer fold the
+      -- slice away. That makes the total 7, so pinning it also catches a
+      -- "simplification" of the sub driver that silently stops allocating.
+      h.eq(jv.loop_roots(out, "strfast.lua:"), 4,
+        base .. ": each string fast-function driver records one root loop trace")
+      h.eq(traces, 7,
+        base .. ": string fast-function drivers record four root loops and three side traces")
     end
     if base == "call.lua" then
       -- The vararg and pcall drivers record one root loop trace each; the
