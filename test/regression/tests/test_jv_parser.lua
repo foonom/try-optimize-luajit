@@ -11,7 +11,9 @@
 --     legacy `[ABORT ...]` aborts), including padded trace numbers,
 --   * that root loop traces are distinguished from side loop traces and from
 --     root side traces that link to another trace, which is what pins the
---     quicksort single-loop shape,
+--     quicksort single-loop shape, and that root tail-recursion traces
+--     (BC_CALLT) are a third kind counted separately, which is what pins the
+--     tail-call benchmark,
 --   * that abort reasons are extracted after the last ` -- ` and aggregated
 --     worst-first,
 --   * that an event-shaped line with an unknown format raises instead of
@@ -46,6 +48,8 @@ local SAMPLE = table.concat({
   "[TRACE   3 (1/2) sieve.lua:16 -> 1]",
   "[TRACE  12 algorithms.lua:16 loop]",
   "[TRACE   4 quicksort.lua:31 -> 20]",
+  "[TRACE   5 call.lua:70 tail-recursion]",
+  "[TRACE   6 (5/6) call.lua:71 -> 5]",
   "[TRACE   7 foo.lua:13 -- fallback to interpreter]",
   "[TRACE --- quicksort.lua:31 -- leaving loop in root trace at quicksort.lua:50]",
   "[TRACE --- (2/1) binary.lua:9 -- NYI: bytecode 42 at binary.lua:11]",
@@ -56,7 +60,7 @@ local SAMPLE = table.concat({
 }, "\n") .. "\n"
 
 local parsed = jv.parse(SAMPLE)
-h.eq(parsed.traces, 6, "counts recorded traces, including fallback traces")
+h.eq(parsed.traces, 8, "counts recorded traces, including fallback traces")
 h.eq(#parsed.aborts, 3, "counts aborted trace recordings")
 h.eq(#parsed.reasons, 3, "aggregates one reason entry per distinct abort")
 
@@ -79,6 +83,26 @@ h.eq(jv.loop_roots(SAMPLE, "quicksort.lua:"), 0,
   "aborted quicksort lines and root side traces are not loop roots")
 h.eq(jv.loop_roots(SAMPLE, "algorithms.lua:"), 1,
   "finds the root loop trace by plain-text needle")
+
+-- Tail-recursion root traces are a separate kind: BC_CALLT produces
+-- "[TRACE 5 call.lua:70 tail-recursion]", which is a root trace but not a loop.
+h.eq(jv.is_root("[TRACE   5 call.lua:70 tail-recursion]"), true,
+  "a tail-recursion trace is a root trace")
+h.eq(jv.is_root_loop("[TRACE   5 call.lua:70 tail-recursion]"), false,
+  "a tail-recursion trace is not a root loop trace")
+h.eq(jv.is_root_tail("[TRACE   5 call.lua:70 tail-recursion]"), true,
+  "classifies a tail-recursion root trace")
+h.eq(jv.is_root_tail("[TRACE   2 (1/0) sieve.lua:16 loop]"), false,
+  "side loop traces are not tail-recursion roots")
+h.eq(jv.is_root_tail("[TRACE   4 quicksort.lua:31 -> 20]"), false,
+  "linked side traces are not tail-recursion roots")
+h.eq(jv.is_root_tail("[TRACE --- call.lua:70 -- NYI: return to lower frame]"),
+  false, "aborted recordings are not tail-recursion roots")
+h.eq(jv.tail_roots(SAMPLE), 1, "counts the one root tail-recursion trace")
+h.eq(jv.tail_roots(SAMPLE, "call.lua:"), 1,
+  "finds the tail-recursion trace by plain-text needle")
+h.eq(jv.tail_roots(SAMPLE, "sieve.lua:"), 0,
+  "other files have no tail-recursion roots")
 
 -- Drift guard: an unrecognized event-shaped line must raise, not vanish.
 local drift = {
@@ -135,7 +159,7 @@ local status, out = run({ sh_quote(exe), sh_quote(parser), sh_quote(sample_file)
 os.remove(sample_file)
 h.eq(status, 0, "script mode exits 0 on recognized diagnostics")
 local summary = rows(out)
-h.eq(summary.traces and summary.traces[1], "6", "script mode reports the trace count")
+h.eq(summary.traces and summary.traces[1], "8", "script mode reports the trace count")
 h.eq(summary.aborts and summary.aborts[1], "3", "script mode reports the abort count")
 h.eq(summary.reason and #summary.reason, 3,
   "script mode reports every aggregated abort reason")

@@ -12,6 +12,7 @@
 -- Recognized line shapes (see src/jit/v.lua):
 --
 --   [TRACE   1 sieve.lua:16 loop]                     recorded root loop
+--   [TRACE   5 call.lua:70 tail-recursion]            recorded root tail call
 --   [TRACE   2 (1/0) sieve.lua:16 loop]               recorded side loop
 --   [TRACE   3 (1/2) sieve.lua:16 -> 1]               recorded side trace
 --   [TRACE   7 foo.lua:13 -- fallback to interpreter] recorded, interpreted
@@ -67,12 +68,26 @@ function M.classify(line)
   return nil
 end
 
--- Root loop trace: a loop trace with no side-trace parent prefix and no
--- "-> N" link suffix, e.g. "[TRACE   1 quicksort.lua:29 loop]". Side loop
--- traces ("[TRACE   2 (1/0) ... loop]") are deliberately not root traces.
+-- Root trace: no side-trace parent prefix "(parent/idx)" and no "-> N" link
+-- suffix, e.g. "[TRACE   1 quicksort.lua:29 loop]". Side loop traces
+-- ("[TRACE   2 (1/0) ... loop]") are deliberately not root traces.
+function M.is_root(line)
+  return line:match("^%[TRACE +%d+ [^%(]") ~= nil
+end
+
+-- Root loop trace: a root trace whose type is "loop".
 function M.is_root_loop(line)
-  return line:match("^%[TRACE +%d+ [^%(]") ~= nil and
-         line:match(" loop%]$") ~= nil
+  return M.is_root(line) and line:match(" loop%]$") ~= nil
+end
+
+-- Root tail-recursion trace: BC_CALLT compiles to a trace that repeats through
+-- tail calls instead of through a loop bytecode, e.g.
+--   [TRACE   5 call.lua:70 tail-recursion]
+-- It is a root trace in the same trace-number namespace, so a workload whose
+-- only looping construct is a tail call records no root *loop* trace at all;
+-- gates that expect tails must count them separately.
+function M.is_root_tail(line)
+  return M.is_root(line) and line:match(" tail%-recursion%]$") ~= nil
 end
 
 -- Parses the captured -jv diagnostics. Returns
@@ -112,16 +127,25 @@ function M.parse(text)
   return result
 end
 
--- Counts root loop traces whose line contains `needle` (plain text).
-function M.loop_roots(text, needle)
+-- Counts root traces matching `pred` whose line contains `needle` (plain text).
+local function count_roots(text, pred, needle)
   local n = 0
   for line in text:gmatch("[^\n]+") do
-    if M.is_root_loop(line) and
-       (not needle or line:find(needle, 1, true)) then
+    if pred(line) and (not needle or line:find(needle, 1, true)) then
       n = n + 1
     end
   end
   return n
+end
+
+-- Counts root loop traces whose line contains `needle` (plain text).
+function M.loop_roots(text, needle)
+  return count_roots(text, M.is_root_loop, needle)
+end
+
+-- Counts root tail-recursion traces whose line contains `needle` (plain text).
+function M.tail_roots(text, needle)
+  return count_roots(text, M.is_root_tail, needle)
 end
 
 M.looks_like_event = looks_like_event

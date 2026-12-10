@@ -24,6 +24,9 @@
 --   * the iteration family records two build-loop traces plus one root loop
 --     trace per driver (pairs/ipairs/next), so a driver that stopped being
 --     traced cannot hide behind a side trace,
+--   * the call family records one root loop trace each for its vararg and
+--     pcall drivers and one tail-recursion root trace for its tail-call
+--     driver, so none of the three call paths can silently become interpreted,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -54,6 +57,9 @@ local EXPECTED = {
   ["algorithms/quicksort"] = "106426113807872",
   ["algorithms/search"] = "59994",
   ["algorithms/sieve"] = "216816",
+  ["call/pcall"] = "23520016800000",
+  ["call/tailcall"] = "8640007200000",
+  ["call/vararg"] = "46080144000000",
   ["coroutine/resume"] = "80000200000",
   ["coroutine/wrap"] = "320000400000",
   ["ffi/memcpy"] = "120",
@@ -82,6 +88,7 @@ local EXPECTED = {
 -- ~1.3x the stable counts and stay well below the pre-Phase-2 churn.
 local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
+  ["call.lua"] = { benchmarks = 3, trace_limit = 12 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 2, trace_limit = 16 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -139,7 +146,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 9, "bench/ contains the expected nine benchmark files")
+h.eq(#files, 10, "bench/ contains the expected ten benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -177,6 +184,16 @@ for _, path in ipairs(files) do
       -- an extra root trace from a nested hot loop comes in over.
       h.eq(jv.loop_roots(out, "iter.lua:"), 5,
         base .. ": both build loops and all three iteration drivers record root loop traces")
+    end
+    if base == "call.lua" then
+      -- The vararg and pcall drivers record one root loop trace each; the
+      -- tail-call driver has no loop at all and records a tail-recursion root
+      -- trace instead (BC_CALLT). Counting both kinds pins that all three call
+      -- paths are still compiled rather than interpreted.
+      h.eq(jv.loop_roots(out, "call.lua:"), 2,
+        base .. ": the vararg and pcall drivers record root loop traces")
+      h.eq(jv.tail_roots(out, "call.lua:"), 1,
+        base .. ": the tail-call driver records a tail-recursion root trace")
     end
     if base == "algorithms.lua" then
       h.eq(jv.loop_roots(out, "quicksort.lua:"), 1,

@@ -2070,3 +2070,143 @@ checksum, ceiling or count changed.
 - `./check.sh` passes: 22 regression files / 762 assertions (was 21 / 710),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## Call-boundary benchmark family (2026-12-10)
+
+Every workload in the suite up to here either stayed inside one function or
+called library code. The JIT's function-entry and function-exit paths were
+never timed: a vararg callee (`BC_FUNCV` header, `BC_VARG` reads, plus the
+`select` fast function), a protected call (`recff_pcall`) and a tail call
+(`BC_CALLT`), which the recorder compiles as a `tail-recursion` root trace
+instead of a loop. A dispatch regression in any of those paths was invisible.
+
+### New family (`bench/call.lua` + `bench/lib/call.lua`)
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `call/vararg` | 12 x 1.6M calls to a vararg helper that sums `select(1..3, ...)` and adds `select("#", ...)` | 46080144000000 |
+| `call/pcall` | 12 x 1.4M successful `pcall(callee, i)` calls | 23520016800000 |
+| `call/tailcall` | 12 x 1.2M-element tail-recursive sum (`return step(i + 1, n, acc + i)`) | 8640007200000 |
+
+Each checksum is a closed form, not a recorded magic number:
+
+- `vararg_sum` = `rounds * 3 * n * (n + 5) / 2` — the three forwarded values
+  contribute `3i + 3`, the argument count contributes `3`,
+- `pcall_sum` = `rounds * n * (n + 1)` — each protected call returns `2i`,
+- `tail_sum` = `rounds * n * (n + 1) / 2` — each tail step adds one element.
+
+The vararg and pcall helpers/callees are exported as `M.pick` / `M.double` and
+read once per call (outside the timed loop), so the hot loop has no extra table
+lookup while the regression test can still swap them (below). Five-sample
+medians from three `RUNS=5` reports:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `call/vararg` | 23.682 | 23.745 | 23.615 |
+| `call/pcall` | 18.484 | 18.466 | 18.447 |
+| `call/tailcall` | 19.133 | 19.156 | 19.187 |
+
+All inside the documented 15-30 ms band.
+
+### Trace diagnostics: 6 traces, zero aborts, in 40/40 fresh processes
+
+`bench/call.lua` records **exactly 6 traces and zero aborts in 40/40 fresh
+`-jv` processes** (20 before and 20 after the final helper hoist):
+
+```
+[TRACE   1 call.lua:47 loop]              call/vararg driver
+[TRACE   2 (1/3) call.lua:46 -> 1]        side trace of the rounds loop
+[TRACE   3 call.lua:60 loop]              call/pcall driver
+[TRACE   4 (3/4) call.lua:59 -> 3]        side trace of the rounds loop
+[TRACE   5 call.lua:70 tail-recursion]    call/tailcall driver (BC_CALLT)
+[TRACE   6 (5/6) call.lua:71 -> 5]        side trace of the rounds loop
+```
+
+`-jdump=b` confirms that each driver really enters the recorder path it claims:
+
+- `call/vararg`: the trace starts at the caller's loop and contains the inlined
+  helper as `. FUNCV 6`, four `VARG` reads and four `. FUNCC select` calls, then
+  `FORL`;
+- `call/pcall`: `GGET "pcall"; FUNCC pcall` with the callee inlined as
+  `. FUNCF 2`, so the protected call, the callee and its return value all stay
+  inside the trace;
+- `call/tailcall`: repeated `CALLT 3 4` + `FUNCF`, and the trace stops with
+  `---- TRACE 5 stop -> tail-recursion` (a root trace, no loop bytecode).
+
+`-jdump=i` additionally shows the `HREFK "select"`/`EQ select` and
+`HREFK "pcall"`/`EQ pcall` identity guards, i.e. the fast functions are really
+resolved rather than called through a slow path.
+
+### Documented rejections: `FNEW` and the `pcall` error path
+
+Two obviously related shapes cannot be kept abort-free, so they are **not**
+workloads (a benchmark of either would be interpreted and would trip the health
+gate):
+
+| Shape | `-jv` result (12 x 400k) | Isolated time |
+| --- | --- | ---: |
+| closure created inside a loop | 1 trace, **11 aborts** (`NYI: bytecode`, `FNEW` at `lj_record.c:2764`) | ~372 ms |
+| `error` raised out of `pcall` | 3 traces, **5 aborts** (`NYI: return to lower frame`) | ~1.7 s |
+
+Both are recorder limitations, not workload bugs: `BC_FNEW` is in the NYI list
+next to `BC_UCLO`, and an unwind out of a protected call cannot be recorded. The
+traced equivalents of the same work take ~6 ms (vararg call) and ~9 ms
+(success-only `pcall`), which is why the compiled variants are the workloads.
+An inline closure as the `xpcall` handler hits the `FNEW` abort as well.
+
+### New `test/regression/tests/test_call.lua` (29 assertions)
+
+The loops live in `bench/lib/call.lua`, so the test runs the benchmark's exact
+code:
+
+- the no-round / no-iteration edges and a `rounds = 0..5` x `n = 0..40` grid
+  against the three closed forms,
+- **vararg forwarding**: swapping `M.pick` for `function(...) return
+  select("#", ...) end` must turn 2 x 5 into `2 * 5 * 3 = 30` (values gone,
+  count kept), for a constant helper into `2 * 5 * 1000`, and a fixed-arity
+  helper must still work because it is the caller that forwards; restoring the
+  helper restores 150,
+- **protected call**: swapping `M.double` for a raising function must *not*
+  escape `pcall_sum` (a direct call would) and must yield 0, a `return 7`
+  callee must yield `2 * 10 * 7`, and restoring the callee restores 220,
+- **tail call**: `tail_sum(1, 200000)` returns the closed form, which a
+  non-tail recursion cannot do without overflowing the stack,
+- JIT/interpreter parity at 5 x 3000 for all three drivers plus
+  `assert_traced`, so the parity checks are not running interpreted only.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| compute `3i + 6` in the loop instead of calling the helper | "forwards exactly three arguments" (150 vs 30) |
+| plain call instead of `pcall` | "a raising callee does not escape pcall_sum" |
+| helper drops `select(3, ...)` and the count | closed-form grid, then the benchmark checksum |
+| rewrite the tail recursion as a loop | health gate: root loop traces 2 -> 3 (and the tail trace count drops to 0) |
+
+### Shared parser and gate changes
+
+`bench/lib/jv.lua` already knew the `loop` root-trace shape, but the tail-call
+family records `tail-recursion` root traces, which `loop_roots` must not count
+and the gate must count separately. The module now exposes `is_root`,
+`is_root_loop`, `is_root_tail`, `loop_roots` and `tail_roots`, implemented on
+top of one root-trace predicate, and its header documents the new line shape.
+`test/regression/tests/test_jv_parser.lua` pins it (a `tail-recursion` line is a
+root trace but not a root *loop* trace; side/linked/aborted forms are none of
+them), 30 -> 39 assertions. Script-mode output is unchanged (`traces`/`aborts`/
+`reason` rows only), so `bench/run_bench.sh` needed no edit.
+
+`test/regression/tests/test_bench_suite.lua` now expects **ten** benchmark
+files and 31 benchmarks: the three new checksums are pinned, `call.lua` has
+`benchmarks = 3` and `trace_limit = 12` (2x the stable 6), and it asserts
+exactly **2 root loop traces** plus exactly **1 tail-recursion root trace**, so
+neither the traced call paths nor the tail shape can silently become
+interpreted. (87 -> 98 assertions.)
+
+### Verification
+
+- No existing workload changed: the whole-suite `-jv` run still reports
+  algorithms 71, coroutine 9, ffi 6, iter 13, numeric 3, oop 6, pattern 14,
+  string 8, table 12 traces, all with 0 aborts; the new call.lua adds 6.
+- `./check.sh` passes: 23 regression files / 811 assertions (was 22 / 762),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
