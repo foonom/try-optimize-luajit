@@ -10,7 +10,7 @@ on:
       max_runtime_seconds:
         description: "Soft runtime budget in seconds before handoff (default 18000 = 5h)"
         required: false
-        default: "1800"
+        default: "7200"
       state_branch:
         description: "Git branch used to persist autonomous progress and AI docs"
         required: false
