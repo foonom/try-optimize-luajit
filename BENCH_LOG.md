@@ -975,3 +975,50 @@ exact module the benchmark times.
 
 `./check.sh` now runs 7 regression files / 177 assertions. The remaining
 families (string, coroutine, ffi) stay as per-family subtasks in `TASKS.md`.
+
+
+
+## String benchmark parity coverage (2026-12-10)
+
+Third slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The `concat_rounds`, `find_rounds` and
+`format_rounds` loops plus the shared 10 KB `haystack` moved verbatim from
+`bench/string.lua` into `bench/lib/string.lua`, and `bench/string.lua` is now a
+thin caller at the original sizes. As with the other families, the regression
+test loads the exact module the benchmark times.
+
+- All three benchmark checksums are unchanged (`4735200`, `12000000`,
+  `3866680`).
+- `luajit -jv bench/string.lua` records the same 8 traces / 0 aborts before and
+  after the move, in 10/10 fresh processes each. That is still well under the
+  health gate's `string.lua` ceiling of 20 traces and its zero-abort rule.
+- Process runtime is unchanged: 15 interleaved runs of the whole benchmark
+  against the pre-move file (`git show HEAD:bench/string.lua`) give a 153 ms
+  median for both; a `RUNS=3` suite sample reports 24.880 / 22.168 / 26.381 ms
+  for concat / find / format, matching earlier string samples.
+
+### New `test/regression/tests/test_string.lua` (26 assertions)
+
+- Pins the haystack (`string.rep("abc123xyz,", 1000)`, 10000 bytes), so a
+  changed block count or needle in the library cannot silently move the search
+  total.
+- Pins small values for all three loops, including the zero-round and
+  zero-element edges.
+- Cross-checks whole ranges against independent byte-length models instead of
+  another copy of the loops:
+  - `concat_rounds` on a `rounds = 0..5` x `n = 0..100` grid against
+    `rounds * (4n + decimal digits of 1..n + n - 1)`,
+  - `find_rounds` on `rounds = 0..5` against `rounds * 1000 matches * 6 bytes`
+    (one `123xyz` per block, none crossing a block boundary),
+  - `format_rounds` for `n = 0..300` against
+    `sum(#i + 9 + #floor(i/2))`, because `%.2f` always renders `i * 0.5` as
+    `floor(i/2)` plus `.00`/`.50`.
+- JIT/interpreter parity via `h.jit_consistent` at `5x300` (11455 bytes),
+  `3` scans (18000 bytes) and `2000` records (30676 bytes), with the expected
+  value supplied from the models above so a parity pass cannot hide a wrong
+  result.
+- `h.assert_traced` for each loop, so the parity checks cannot silently run only
+  in the interpreter.
+
+`./check.sh` now runs 8 regression files / 205 assertions. The remaining
+families (coroutine, ffi) stay as per-family subtasks in `TASKS.md`.
