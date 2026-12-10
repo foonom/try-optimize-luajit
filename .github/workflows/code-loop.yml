@@ -6,11 +6,11 @@ on:
       max_iterations:
         description: "Max OpenCode iterations per runner"
         required: false
-        default: "25"
+        default: "50"
       max_runtime_seconds:
         description: "Soft runtime budget in seconds before handoff (default 18000 = 5h)"
         required: false
-        default: "18000"
+        default: "1800"
       state_branch:
         description: "Git branch used to persist autonomous progress and AI docs"
         required: false
