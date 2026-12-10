@@ -1592,3 +1592,52 @@ independent of this test's own count.
 - `./check.sh` passes: 17 regression files / 526 assertions (was 16 / 474),
   plus the unchanged unit suite (101 assertions) and external corpus
   (505/508, 3 known failures).
+
+## Benchmark-driver self-coverage (2026-12-10)
+
+`bench/lib/bench.lua` is the shared driver behind all 18 benchmarks, and
+therefore behind every number in this log: it runs one warm-up call, one timed
+call, compares the checksum and prints the `BENCH<TAB>name<TAB>milliseconds<TAB>checksum`
+line that `bench/run_bench.sh` turns into the results and baseline tables. It
+was the last untested piece of `bench/`, so a wrong call order, a dropped
+checksum comparison, a changed unit or a changed line shape could corrupt or
+invalidate every recorded report while the suite (which only checks the final
+numbers) stayed green.
+
+### New `test/regression/tests/test_bench_driver.lua` (38 assertions, ~0.1 s)
+
+- Output contract: exactly one `BENCH` line per run with exactly four
+  tab-separated fields, the benchmark name verbatim, milliseconds matching
+  `%d+%.%d%d%d`, and the reported checksum taken from the *timed* call (proved
+  in discover mode, where the two calls can return different values).
+- Call sequence: one warm-up plus one timed call on success; a warm-up
+  mismatch must skip the timed call, so a failing benchmark never contributes
+  a timing to the median.
+- Checksum rendering: integers and negative integers keep all digits,
+  fractional values are not rounded, strings are reported raw, `2^53-1` keeps
+  all digits and `2^53` falls back to `9.007199254741e+15` (the `%.0f`/
+  `tostring` boundary the report depends on).
+- Checksums are compared as values, not as formatted text: a `"42"` string
+  does not match the number `42`, even though both print as `42`. Both failure
+  messages are pinned exactly, including their level-2 attribution to the
+  benchmark's call site rather than to `bench.lua`, and a failed run prints no
+  report line.
+- Discover mode: `BENCH_DISCOVER=1` disables both checks and still reports a
+  line; `"0"`, `"true"` and an unset variable all keep the checks enabled (the
+  flag is compared with `== "1"` at load time).
+- Units: a workload that burns 25 ms of CPU reports at least 10 ms, and a
+  trivial workload reports under 10 ms, so a `ms`/`s` mix-up cannot pass.
+
+### Verification
+
+- Mutation checks (all reverted): `%.3f` -> `%.6f` fails "milliseconds are
+  reported with exactly three decimals"; integer `%.0f` -> `tostring` fails
+  the 2^53 digit pin; removing the timed call fails "runs once for warm-up and
+  once timed"; disabling the checksum checks fails "a string checksum does not
+  match the number 42"; `BENCH_DISCOVER ~= nil` fails "BENCH_DISCOVER=0 keeps
+  checksum checks enabled"; `dt * 1000` -> `dt` fails the millisecond pin.
+- No production code or benchmark workload changed; runtimes, checksums and
+  trace counts are untouched by this gate.
+- `./check.sh` passes: 18 regression files / 564 assertions (was 17 / 526),
+  plus the unchanged unit suite (101 assertions) and the external corpus
+  (505/508, 3 known failures).
