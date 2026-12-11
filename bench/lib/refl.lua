@@ -1,7 +1,7 @@
 -- Base-library type/metatable reflection workloads shared by bench/refl.lua
 -- and test/regression/tests/test_refl.lua.
 --
--- src/lj_ffrecord.c records the three base-library fast functions timed here:
+-- src/lj_ffrecord.c records the four base-library fast functions timed here:
 --
 --   * recff_type replaces type(v) with a constant string chosen from the
 --     argument's IR type at record time, so a traced type() dispatch keeps one
@@ -12,15 +12,22 @@
 --     field load (FLOAD ... tab.meta) plus the __metatable protection guard,
 --   * recff_setmetatable lowers setmetatable(t, mt) to a metatable field store
 --     (FREF/FSTORE ... tab.meta) plus the write barrier, so a class-style
---     constructor is compiled rather than stub-called.
+--     constructor is compiled rather than stub-called,
+--   * recff_debug_getmetatable lowers debug.getmetatable(v) to the raw
+--     metatable field load (tab.meta for tables, udata.meta for userdata) and
+--     deliberately *bypasses* __metatable protection. Unlike getmetatable it
+--     has no metamethod lookup, and for every other value kind (string,
+--     number, ...) the metatable is a GC constant resolved at record time, so
+--     the call disappears from the trace entirely.
 --
--- No other family timed any of the three. `oop` exercises metamethod dispatch
+-- No other family timed any of the four. `oop` exercises metamethod dispatch
 -- (method calls, prototype reads, __add) and `raw` the metamethod *bypass*, but
--- nothing called type()/getmetatable()/setmetatable() inside a traced loop, so
--- a regression that turned one of them into an untraced C call -- or that broke
--- the constant fold -- would have been invisible.
+-- nothing called type()/getmetatable()/setmetatable()/debug.getmetatable()
+-- inside a traced loop, so a regression that turned one of them into an
+-- untraced C call -- or that broke the constant fold -- would have been
+-- invisible.
 --
--- All three drivers are single flat loops and return exact integers below 2^53.
+-- All four drivers are single flat loops and return exact integers below 2^53.
 -- getmetatable() is timed over objects that share one metatable on purpose: the
 -- lowering guards the metatable identity, not the object identity, so one root
 -- trace covers both objects.
@@ -67,6 +74,39 @@ function M.setmt_sum(rounds, n)
     local t = {step}
     setmetatable(t, mt)
     s = s + t[1] + getmetatable(t).tag
+  end
+  return s
+end
+
+-- 4. debug.getmetatable() over a four-kind probe, covering all three recorder
+-- branches:
+--
+--   * a table whose metatable carries __metatable protection. debug.getmetatable
+--     returns the real metatable (tag 7) where getmetatable would return the
+--     lock string, so a lowering that respected the protection would add 2.
+--   * a userdata (newproxy(true)) with a tagged metatable (udata.meta, tag 11),
+--   * a string and a number: the recorder resolves their metatables at record
+--     time, so a step adds 2 (the string metatable has no tag) and 1 (a number
+--     has no metatable) respectively.
+--
+-- One full cycle of four steps adds 7+11+2+1 = 21, so the total is
+-- 21 * rounds * n / 4 for multiples of four.
+function M.dbgmt_sum(rounds, n)
+  local mt = {tag = 7, __metatable = "locked"}
+  local t = setmetatable({}, mt)
+  local u = newproxy(true)
+  getmetatable(u).tag = 11
+  local probe = {t, u, "s", 42}
+  local s = 0
+  for step = 1, rounds * n do
+    local mtv = debug.getmetatable(probe[(step - 1) % 4 + 1])
+    if mtv == nil then
+      s = s + 1                 -- number: no metatable
+    elseif mtv.tag == nil then
+      s = s + 2                 -- string metatable: no tag
+    else
+      s = s + mtv.tag           -- table (7) or userdata (11)
+    end
   end
   return s
 end

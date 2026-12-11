@@ -1,5 +1,5 @@
 -- Regression: the base-library reflection workloads used by bench/refl.lua must
--- keep their results against independent models, must keep calling the three
+-- keep their results against independent models, must keep calling the four
 -- base-library functions they are named after, and must produce identical
 -- results when JIT compiled and when interpreted.
 --
@@ -7,12 +7,14 @@
 -- exact code. Small sizes are used here; the benchmark checksums themselves are
 -- pinned by test/regression/tests/test_bench_suite.lua.
 --
--- src/lj_ffrecord.c records all three: type() as a constant string chosen from
+-- src/lj_ffrecord.c records all four: type() as a constant string chosen from
 -- the argument's IR type at record time, getmetatable() as a metatable field
--- load plus the __metatable protection guard, and setmetatable() as a metatable
--- field store plus the write barrier. The models below never call any of the
--- three, so a workload that stopped calling them (or a dispatch that silently
--- became a constant) cannot hide behind its own model.
+-- load plus the __metatable protection guard, setmetatable() as a metatable
+-- field store plus the write barrier, and debug.getmetatable() as the raw
+-- metatable field load that bypasses __metatable protection (with strings and
+-- numbers resolved to a constant at record time). The models below never call
+-- any of the four, so a workload that stopped calling them (or a dispatch that
+-- silently became a constant) cannot hide behind its own model.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 local refl = dofile(dir .. "/../../../bench/lib/refl.lua")
@@ -26,6 +28,10 @@ local refl = dofile(dir .. "/../../../bench/lib/refl.lua")
 --   * getmetatable: every step adds the shared metatable's tag, 7.
 --   * setmetatable: each step adds the stored slot value `step` plus the newly
 --     attached metatable's tag, 3.
+--   * debug.getmetatable: the four-probe cycle adds the protected table's real
+--     metatable tag (7), the userdata's metatable tag (11), 2 for the string
+--     metatable (it has no tag) and 1 for a number (no metatable), i.e. 21 per
+--     full cycle.
 local function type_model(rounds, n)
   local s = 0
   for step = 1, rounds * n do
@@ -41,6 +47,16 @@ end
 local function setmt_model(rounds, n)
   local steps = rounds * n
   return steps * (steps + 1) / 2 + 3 * steps
+end
+
+local function dbgmt_model(rounds, n)
+  local steps = rounds * n
+  local tail = {7, 11, 2, 1}
+  local s = ((steps - steps % 4) / 4) * 21
+  for i = 1, steps % 4 do
+    s = s + tail[i]
+  end
+  return s
 end
 
 -- Pinned small values, including the zero-round and zero-element edges.
@@ -68,9 +84,18 @@ h.eq(refl.setmt_sum(1, 2), 9, "two objects add 1+2 plus two tags")
 h.eq(refl.setmt_sum(1, 10), 85, "ten objects add 55 plus ten tags")
 h.eq(refl.setmt_sum(2, 5), 85, "two cycles over five steps is the same total")
 
+h.eq(refl.dbgmt_sum(0, 10), 0, "debug.getmetatable with no rounds is 0")
+h.eq(refl.dbgmt_sum(10, 0), 0, "debug.getmetatable with no steps is 0")
+h.eq(refl.dbgmt_sum(1, 1), 7, "the protected table adds its real metatable's tag, not the lock")
+h.eq(refl.dbgmt_sum(1, 2), 18, "the userdata adds 7 + its metatable's tag (11)")
+h.eq(refl.dbgmt_sum(1, 3), 20, "the string adds 2 for the tag-less string metatable")
+h.eq(refl.dbgmt_sum(1, 4), 21, "the number adds 1 for having no metatable")
+h.eq(refl.dbgmt_sum(1, 8), 42, "two cycles over the four probes add 42")
+h.eq(refl.dbgmt_sum(2, 6), 63, "three cycles is the same total regardless of grouping")
+
 -- Cross-check whole grids against the models rather than another copy of the
 -- workload loop.
-local type_bad, mt_bad, setmt_bad = 0, 0, 0
+local type_bad, mt_bad, setmt_bad, dbgmt_bad = 0, 0, 0, 0
 for rounds = 0, 3 do
   for n = 0, 40 do
     if refl.type_sum(rounds, n) ~= type_model(rounds, n) then
@@ -82,16 +107,21 @@ for rounds = 0, 3 do
     if refl.setmt_sum(rounds, n) ~= setmt_model(rounds, n) then
       setmt_bad = setmt_bad + 1
     end
+    if refl.dbgmt_sum(rounds, n) ~= dbgmt_model(rounds, n) then
+      dbgmt_bad = dbgmt_bad + 1
+    end
   end
 end
 h.eq(type_bad, 0, "type matches its model on a 0..3 x 0..40 grid")
 h.eq(mt_bad, 0, "getmetatable matches its model on a 0..3 x 0..40 grid")
 h.eq(setmt_bad, 0, "setmetatable matches its model on a 0..3 x 0..40 grid")
+h.eq(dbgmt_bad, 0, "debug.getmetatable matches its model on a 0..3 x 0..40 grid")
 
--- The semantic contract the three lowerings depend on. type() must report the
+-- The semantic contract the four lowerings depend on. type() must report the
 -- kind the trace folds to, getmetatable() must return the attached table and
--- honour __metatable, and setmetatable() must attach a metatable (returning its
--- argument) and refuse a protected or non-table one.
+-- honour __metatable, setmetatable() must attach a metatable (returning its
+-- argument) and refuse a protected or non-table one, and debug.getmetatable()
+-- must bypass __metatable and still report metatables for tables and userdata.
 h.eq(type(0), "number", "type of an integer is number")
 h.eq(type(0.5), "number", "type of a float is number")
 h.eq(type("s"), "string", "type of a string is string")
@@ -116,6 +146,20 @@ local prot = setmetatable({}, {__metatable = lock})
 h.ok(getmetatable(prot) == lock, "getmetatable respects __metatable protection")
 h.ok(not pcall(setmetatable, prot, {}), "setmetatable refuses a protected metatable")
 
+-- debug.getmetatable() is the deliberate protection bypass, and it also covers
+-- the value kinds the recorder resolves to a constant.
+local prot_mt = {__metatable = lock}
+local prot2 = setmetatable({}, prot_mt)
+h.ok(getmetatable(prot2) == lock, "getmetatable still returns the lock string")
+h.ok(debug.getmetatable(prot2) == prot_mt, "debug.getmetatable bypasses __metatable")
+h.eq(debug.getmetatable(1), nil, "debug.getmetatable of a number is nil")
+h.ok(debug.getmetatable("") == getmetatable(""),
+  "debug.getmetatable of a string is the shared string metatable")
+local proxy = newproxy(true)
+h.ok(debug.getmetatable(proxy) == getmetatable(proxy),
+  "debug.getmetatable of a userdata returns its metatable")
+h.ok(debug.getmetatable(proxy) ~= nil, "the newproxy userdata really has a metatable")
+
 local t = {}
 h.ok(setmetatable(t, mt) == t, "setmetatable returns its first argument")
 h.ok(getmetatable(t) == mt, "the metatable is attached")
@@ -133,12 +177,15 @@ h.eq(h.jit_consistent(refl.mt_sum, "mt_sum", 4, 1000),
   mt_model(4, 1000), "mt_sum 4 x 1000: JIT result matches the interpreter")
 h.eq(h.jit_consistent(refl.setmt_sum, "setmt_sum", 4, 1000),
   setmt_model(4, 1000), "setmt_sum 4 x 1000: JIT result matches the interpreter")
+h.eq(h.jit_consistent(refl.dbgmt_sum, "dbgmt_sum", 4, 1000),
+  dbgmt_model(4, 1000), "dbgmt_sum 4 x 1000: JIT result matches the interpreter")
 
--- All three loops must actually be compiled; otherwise the parity checks above
+-- All four loops must actually be compiled; otherwise the parity checks above
 -- only exercised the interpreter.
 h.assert_traced(function() return refl.type_sum(4, 1000) end, "type_sum")
 h.assert_traced(function() return refl.mt_sum(4, 1000) end, "mt_sum")
 h.assert_traced(function() return refl.setmt_sum(4, 1000) end, "setmt_sum")
+h.assert_traced(function() return refl.dbgmt_sum(4, 1000) end, "dbgmt_sum")
 
 -- Dispatch assertions: the checksums alone cannot prove type()/getmetatable()/
 -- setmetatable() are still called (a dispatch table indexed by a constant, a
@@ -172,9 +219,22 @@ h.eq(get_calls, 4, "setmt_sum reads the attached metatable back once per loop st
 
 type, getmetatable, setmetatable = real_type, real_get, real_set
 
+-- debug.getmetatable is looked up as a field of the debug table, so it gets its
+-- own wrapper. One call per step plus the same total catches a workload that
+-- inlined the tag arithmetic (the checksum alone cannot tell).
+local dbg_calls = 0
+local real_dbg = debug.getmetatable
+debug.getmetatable = function(v) dbg_calls = dbg_calls + 1; return real_dbg(v) end
+local ok4, dv = pcall(function() return refl.dbgmt_sum(3, 4) end)
+debug.getmetatable = real_dbg
+h.ok(ok4, "dbgmt_sum still runs with a wrapped debug.getmetatable")
+h.eq(dv, 63, "three cycles of four probes with a wrapped debug.getmetatable is 63")
+h.eq(dbg_calls, 12, "dbgmt_sum calls debug.getmetatable once per loop step")
+
 -- The originals are back in place.
 h.eq(refl.type_sum(2, 5), 30, "type is unchanged after the wrappers are removed")
 h.eq(refl.mt_sum(1, 8), 56, "getmetatable is unchanged after the wrappers are removed")
 h.eq(refl.setmt_sum(1, 4), 22, "setmetatable is unchanged after the wrappers are removed")
+h.eq(refl.dbgmt_sum(1, 4), 21, "debug.getmetatable is unchanged after its wrapper is removed")
 
 h.done()

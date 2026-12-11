@@ -178,6 +178,7 @@ local EXPECTED = {
   ["pattern/match"] = "432700",
   ["raw/access"] = "156000000",
   ["raw/equal"] = "1500000",
+  ["refl/debug_getmetatable"] = "21000000",
   ["refl/getmetatable"] = "70000000",
   ["refl/setmetatable"] = "72000042000000",
   ["refl/type"] = "12000000",
@@ -226,7 +227,7 @@ local FILES = {
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["raw.lua"] = { benchmarks = 2, trace_limit = 20 },
-  ["refl.lua"] = { benchmarks = 3, trace_limit = 16 },
+  ["refl.lua"] = { benchmarks = 4, trace_limit = 20 },
   ["strfast.lua"] = { benchmarks = 7, trace_limit = 18 },
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -341,13 +342,22 @@ for _, path in ipairs(files) do
       -- rounds loop; the sub driver records two side trace loops (the
       -- tail-window path), because its slice is used as a table key, which
       -- keeps the fast function's IR_SNEW alive instead of letting the
-      -- optimizer fold the slice away. That makes the total 13, so pinning it
-      -- also catches a "simplification" of the sub driver that silently stops
-      -- allocating, or a new driver that stopped being compiled.
+      -- optimizer fold the slice away. That normally makes the total 13, so
+      -- the root count pins that every driver is still compiled, and a
+      -- "simplification" of the sub driver that silently stopped allocating
+      -- still shows up as a missing side trace.
+      --
+      -- The rep_sep driver's k = 1 (no-seed) side path has two recorded
+      -- shapes on this host: one side trace returning to its parent
+      -- (12/2 -> 12), or a self-looping side trace plus a nested one
+      -- (12/0 loop, then 13/2 -> 12). Both are the same compiled code; the
+      -- shape depends on how many iterations the side trace records before
+      -- it closes, and about 1 run in 100-400 takes the 14-trace shape, so
+      -- 13 or 14 is accepted here (both are within the file's ceiling).
       h.eq(jv.loop_roots(out, "strfast.lua:"), 7,
         base .. ": each string fast-function driver records one root loop trace")
-      h.eq(traces, 13,
-        base .. ": string fast-function drivers record seven root loops and six side traces")
+      h.ok(traces == 13 or traces == 14,
+        base .. ": string fast-function drivers record seven root loops and 13 or 14 traces, got " .. traces)
     end
     if base == "strops.lua" then
       -- One root loop trace per driver (lower, upper, reverse) and nothing
@@ -415,17 +425,21 @@ for _, path in ipairs(files) do
         base .. ": the raw table-access drivers record four root loops and nine side traces")
     end
     if base == "refl.lua" then
-      -- One root loop trace per driver (type, getmetatable, setmetatable). The
-      -- type probe holds five kinds, and the recorder folds type() to a
-      -- constant string per kind, so the driver records one root loop plus nine
-      -- side traces (one path per value kind, some of which fork again); the
-      -- exact total of 12 is pinned, so a type() that stopped being folded (or
-      -- a getmetatable/setmetatable lowering that started needing a side trace
-      -- or an interpreted call) comes in under or over the count.
-      h.eq(jv.loop_roots(out, "refl.lua:"), 3,
+      -- One root loop trace per driver (type, getmetatable, setmetatable,
+      -- debug.getmetatable). The type probe holds five kinds, and the recorder
+      -- folds type() to a constant string per kind, so that driver records one
+      -- root loop plus nine side traces (one path per value kind, some of which
+      -- fork again); the debug.getmetatable probe holds four kinds and its
+      -- recorder folds the string and number branches to constants, so it adds
+      -- one root plus three side traces (table metatable load, userdata
+      -- metatable load, and the nil/tag branch). The exact total of 16 is
+      -- pinned, so a type() that stopped being folded (or a getmetatable/
+      -- setmetatable/debug.getmetatable lowering that started needing a side
+      -- trace or an interpreted call) comes in under or over the count.
+      h.eq(jv.loop_roots(out, "refl.lua:"), 4,
         base .. ": each reflection driver records one root loop trace")
-      h.eq(traces, 12,
-        base .. ": the reflection drivers record three root loops and nine side traces")
+      h.eq(traces, 16,
+        base .. ": the reflection drivers record four root loops and twelve side traces")
     end
     if base == "buffer.lua" then
       -- One root loop trace per driver (put, chunked get, formatted putf,

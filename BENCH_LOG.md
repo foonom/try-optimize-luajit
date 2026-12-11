@@ -5538,3 +5538,161 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 28: debug.getmetatable() Recorder Coverage (2026-12-11)
+
+`src/lj_ffrecord.c` has a dedicated recorder for `debug.getmetatable`
+(`recff_debug_getmetatable`) that the reflection family never reached: Phase 19
+timed `type`/`getmetatable`/`setmetatable`, and even the buffer tests only used
+`debug.getmetatable` *outside* a traced loop (to reach a protected buffer
+metatable). The recorder is deliberately different from `getmetatable`:
+
+* for a table it emits a raw `FLOAD ... tab.meta` plus a null guard; for a
+  userdata a raw `FLOAD ... udata.meta` plus the same guard,
+* it does **not** perform the `__metatable` protection lookup that
+  `recff_getmetatable` records, so a protected metatable is returned as-is,
+* for every other value kind the metatable is resolved from the global base
+  metatable table at record time and becomes a GC constant (`basemt_obj`), so a
+  string probe contributes the shared string metatable as a constant and a
+  number probe contributes `nil` with no IR at all.
+
+A regression there (e.g. routing `debug.getmetatable` through the protecting
+`recff_getmetatable`, or dropping the record-time constant fold) changes the
+result for a protected table from its real tag to the lock string, and stops
+the call from disappearing from the trace — neither was observable anywhere in
+the suite.
+
+### Workload
+
+New `M.dbgmt_sum(rounds, n)` in `bench/lib/refl.lua` (benchmark
+`refl/debug_getmetatable`, 4 x 1000000 steps, checksum 21000000) walks a
+four-kind probe in a flat loop:
+
+| probe | recorder path | per-step add |
+| --- | --- | ---: |
+| table with `__metatable = "locked"` | `FLOAD tab.meta` (bypasses the lock) | 7 (tag) |
+| `newproxy(true)` userdata with a tagged metatable | `FLOAD udata.meta` | 11 (tag) |
+| string `"s"` | constant string metatable at record time | 2 (no tag) |
+| number `42` | constant `nil` at record time | 1 |
+
+One full cycle therefore adds `7+11+2+1 = 21`, and the checksum is exactly
+`21 * rounds * n / 4` for multiples of four. A dispatch that respected
+`__metatable` would add 2 instead of 7, and a lost userdata/string/number
+branch changes the cycle sum, so the checksum pins all three recorder branches.
+
+### `-jdump=i` evidence
+
+The table and userdata branches keep the call lowered to a metatable field
+load behind the fast-function identity guard, while the string/number branches
+leave only the `.tag` read:
+
+```
+fun  EQ   debug.getmetatable      ; identity guard of the fast function
+tab  FLOAD 0025 tab.meta          ; table branch: raw metatable load
+int  HREFK ... "tag"
+...
+tab  FLOAD 0025 udata.meta        ; userdata branch (side trace)
+int  HREFK ... "tag"
+...
+tab  FLOAD {string-mt} tab.meta   ; string branch: constant metatable, no call
+p64  HREF  {string-mt} "tag"      ; nil slot guard -> +2
+```
+
+### Trace shape: 16 traces / 4 root loops / 0 aborts in 260 processes
+
+The new driver records one root loop plus three side traces (table metatable
+load, userdata metatable load, and the nil/tag branch split), exactly the shape
+the standalone prototype recorded. `bench/refl.lua` moves from *12 traces / 3
+root loops* to **16 traces / 4 root loops / 0 aborts**, stable in 260 fresh
+`-jv` processes (60 + 200 in two samples), so the gate pins both counts
+exactly; the file's trace ceiling rises 16 -> 20.
+
+### New coverage in `test/regression/tests/test_refl.lua` (70 -> 92 assertions)
+
+* Pinned values and edges: `dbgmt_sum(1,1) = 7` (the protected table adds its
+  real tag, not the lock), `(1,2) = 18`, `(1,3) = 20`, `(1,4) = 21`,
+  `(1,8) = 42`, `(2,6) = 63` (same total for a different grouping), and the
+  zero-round / zero-step edges.
+* A `rounds = 0..3` x `n = 0..40` grid against a model built from the
+  documented cycle, with no `debug.getmetatable` call in the model (the
+  partial-cycle tail `{7, 11, 2, 1}` is added explicitly).
+* The protection contract: `getmetatable(prot)` returns the lock while
+  `debug.getmetatable(prot)` returns the real metatable; numbers return `nil`;
+  a string returns the shared string metatable; a userdata returns its own.
+* JIT/interpreter parity at 4 x 1000 (21000) and `assert_traced`.
+* A wrapper around the `debug.getmetatable` field that observes exactly one
+  call per loop step and keeps the total (12 calls for 3 x 4), which catches the
+  checksum-identical "inline the tag arithmetic" rewrite.
+
+Mutation checks (all reverted): `debug.getmetatable` -> `getmetatable`
+(caught by the 7-vs-2 pin and the grid), dropping the userdata tag (caught by
+the `(1,2) = 18` pin), and replacing the loop body with a literal
+`{7, 11, 1, 1}` tag table (same checksum, caught only by the wrapper count).
+The gate was mutation-checked against a changed benchmark size (checksum) and a
+dropped `b.run` (benchmark inventory).
+
+### Gate hardening: the strfast trace count is 13 or 14, not always 13
+
+While validating this change, `./check.sh` failed once on an unrelated
+pre-existing flake: `strfast.lua` recorded 14 traces instead of the 13 pinned
+by Phase 26. A 400-process capture found the extra trace: the `rep_sep`
+driver's `k = 1` (no-seed) side path is sometimes recorded as one side trace
+returning to its parent (`12/2 -> 12`, 13 traces total) and sometimes as a
+self-looping side trace plus a nested one (`12/0 loop`, then `13/2 -> 12`, 14
+traces). Both are the same compiled code; the split depends on how many
+iterations the side trace records before it closes, and occurred in about
+1/100-1/400 fresh processes (1/40 of full gate runs). The gate now accepts 13
+or 14 traces and still pins the exact seven root loops, so a missing driver or
+a new interpreted fallback still fails. Verified 40/40 clean gate runs after
+the change (previously 1/40 failed); `refl.lua` stayed at exactly 16 traces in
+260 runs.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the `refl/debug_getmetatable`
+checksum, expects **four** `refl.lua` benchmarks, raises the trace ceiling
+16 -> 20, and moves the exact shape from "3 root loops / 12 traces" to "4 root
+loops / 16 traces" (245 -> 246 assertions; the trace-count relaxation for
+`strfast` keeps its assertion count unchanged).
+
+### Host note
+
+This host measures the pre-existing reflection rows differently from the Phase
+19 host (`refl/type` 25.571 -> 31.8 ms, `refl/getmetatable`
+17.438 -> 22.9-25.1 ms, `refl/setmetatable` 16.233 -> 19.6 ms), so the appended
+report is filtered to `refl.lua` to avoid rewriting the other 90 rows. An
+interleaved old/new A/B (5 x 3-sample filtered runs each, same filename) leaves
+the existing rows unchanged within noise (`type` 31.901 -> 31.936 ms,
+`setmetatable` 19.633 -> 19.649 ms, `getmetatable` 23.524 -> 24.450 ms with a
+21.97-25.15 ms spread in both versions). The new row measures 21.317 / 21.336 /
+21.637 ms over three 5-sample filtered reports. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+### Verification
+
+`./check.sh` passes: **34 regression files / 1938 assertions** (was 34 / 1915;
+`test_refl.lua` 70 -> 92, `test_bench_suite.lua` 245 -> 246), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:38:45Z)
+
+LuaJIT: `LuaJIT 2.1.1796951919 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| refl/debug_getmetatable | 21.396 | 21000000 |
+| refl/getmetatable | 24.897 | 70000000 |
+| refl/setmetatable | 19.630 | 72000042000000 |
+| refl/type | 31.830 | 12000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| refl.lua | 16 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
