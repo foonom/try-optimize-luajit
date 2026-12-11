@@ -6367,3 +6367,88 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 35: 64-bit cdata Arithmetic & tonumber(cdata) Coverage (2026-12-11)
+
+The suite timed the 64-bit `bit.*` fast functions on cdata operands
+(bench/lib/bit64.lua) and pointer arithmetic through a cast (bench/lib/ffi.lua,
+`ffi.string(buf + i % 16, 16)`), but never *numeric* arithmetic on an int64
+cdata value and never `tonumber(cdata)`. That leaves two recorders in
+`src/lj_crecord.c` untimed: `recff_cdata_arith` -> `crec_arith_int64` (i64
+add/sub/mul, div/mod and the comparison guard, each producing an `i64 CNEWI`
+cdata result) and `lj_crecord_tonumber` (a num `CONV ... i64` inside the trace
+instead of an interpreted C call).
+
+The new `bench/cdata.lua` + `bench/lib/cdata.lua` (24th benchmark file) adds:
+
+* `cdata/arith` (1600 x 20,000): `a = I(r)`, `b = I(i)`, `c = a*b + b - a`,
+  accumulate `c` when `c > I(0)` (always true, so the comparison guard never
+  side-exits). Step `(r, i)` contributes `r*(i-1) + i`, so with
+  `S = n(n+1)/2` and `T = rounds(rounds+1)/2` the total is
+  `S*(T + rounds) - n*T` = **256467208000000**;
+* `cdata/divmod` (600 x 10,000): `v = I(i*1000003 + r)`, `d = I(1000 + r)`,
+  accumulate `v/d + v%d` (C integer division, exact for these positives);
+  checksum **23497125644211**, recomputed by a model that uses `math.floor`;
+* `cdata/tonumber` (160 x 20,000): `tonumber(a * I(i) + I(r))`, accumulated
+  modulo a prime (`M.tonumber_mod = 1000000007`) so the checksum stays an exact
+  integer below 2^53 while the loop still runs for ~22 ms; checksum
+  **38388128**. Without the modulus the sum would be far past 2^53, and the
+  test pins both the reduced value and the unreduced one.
+
+`-jdump=i` shows the real lowerings inside the traces: `i64 CONV int`,
+`i64 MUL`/`ADD`/`SUB`, `i64 GT +0`, one `cdt CNEWI +11` per intermediate and
+an `i64 PHI` for the loop-carried accumulator (arith); `i64 FLOAD
+cdata.int64` plus `i64 DIV`/`MOD` (divmod); and `i64 CONV int` -> `i64 MUL` ->
+`i64 ADD` -> `num CONV ... i64` after the `fun EQ tonumber` guard (tonumber).
+None of these paths had any coverage before: the bit64 checksums only see bit
+operations and the ffi checksums only see memory.
+
+`-jv` records **exactly 6 traces / 3 root loop traces / 3 side traces and
+0 aborts in 25/25** fresh processes (one root per driver plus one side trace
+for its outer rounds loop), so no allowlist entry was needed.
+
+New coverage in `test/regression/tests/test_cdata.lua` (56 assertions): pinned
+values and zero edges for all three drivers, a 0..3 x 0..40 grid against models
+built from plain Lua numbers (no cdata and no ffi), the raw-type contract
+(`ffi.istype("int64_t", M.arith_raw(...))` and `M.divmod_raw(...)`, which is
+what catches the checksum-identical plain-number rewrite of `arith_raw`), the
+C division semantics (`7 / -2 == -3`, `7 % -2 == 1`, and the 2^32/2, 2^40%7
+pins that a 32-bit narrowing would fail), a wrapped global `tonumber` that
+observes one call per step (catching a direct `i * 1000003 + r` rewrite that
+keeps the checksum), JIT/interpreter parity at 4 x 2000 / 4 x 500 / 4 x 2000,
+and `assert_traced` for all three drivers. Mutation-checked: dropping the
+`-a` term (670 -> 770), replacing the `%` with a no-op (50015215 ->
+5050015250), `I(r)` -> `I(1)` (670 -> 400), and a plain-number accumulator
+that keeps the arith checksum at 670 and is caught only by the
+`ffi.istype("int64_t", ...)` assertion.
+
+`test/regression/tests/test_bench_suite.lua` now expects 24 benchmark files
+with three `cdata.lua` benchmarks, the three new checksums, a trace ceiling of
+8 and the exact "3 root loops / 6 traces" shape.
+
+### Verification
+
+`./check.sh` passes: **37 regression files / 2282 assertions**, unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T02:48:34Z)
+
+LuaJIT: `LuaJIT 2.1.1796956856 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| cdata/arith | 18.466 | 256467208000000 |
+| cdata/divmod | 22.953 | 23497125644211 |
+| cdata/tonumber | 21.835 | 38388128 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| cdata.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
