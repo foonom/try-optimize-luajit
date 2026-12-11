@@ -5826,3 +5826,127 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 30: tostring() Metamethod and Primitive Branches (2026-12-11)
+
+### Why the suite had a gap
+
+`recff_tostring` has four branches and the conversion family only timed one of
+them (`tostring(number)` -> `IR_TOSTR`). The other three were untimed and
+trace-unchecked:
+
+* a string argument is **passed through unchanged** (no IR at all, because the
+  string base metatable's `__tostring` is deliberately ignored),
+* `true`/`false`/`nil` are **folded to constant strings at record time**
+  (`lj_strfmt_obj`),
+* a table or userdata with a `__tostring` metamethod is **tailcalled** to it
+  through `recff_metacall` -> `lj_record_tailcall`, then the metamethod body is
+  recorded as its own trace.
+
+The last point matters most: no other benchmark reaches `recff_metacall`. The
+`oop` family exercises metamethod *dispatch* through `__index`/`__add` (index
+and arithmetic recorders), and the reflection family exercises
+`getmetatable`/`setmetatable`, but the "call the metamethod as a function"
+path that `tostring(obj)`, `pairs(obj)` (Lua 5.2) and `ipairs(obj)` share was
+never timed. A recorder that stopped passing the string through, lost the
+primitive constant fold, or fell back to an interpreted C call for `__tostring`
+was invisible to both the checksums and the health gate.
+
+### Workload
+
+New `M.tostring_kinds(rounds, n)` in `bench/lib/conv.lua` walks one flat loop
+over `i = 1 .. n * rounds` and cycles a four-kind probe on `i % 4`:
+
+| `i % 4 + 1` | value | `#tostring(v)` |
+| ---: | --- | ---: |
+| 1 | `"abc"` (string pass-through) | 3 |
+| 2 | `true` (constant fold) | 4 |
+| 3 | `nil` (constant fold) | 3 |
+| 4 | probe table, `__tostring = function(self) return "v" .. self.v end` | 1 + digits(i) |
+
+`probe_obj.v = i` is stored unconditionally each step, so the object branch
+formats the current `i`. The probe table, metatable and values are exposed as
+`M.probe_obj` / `M.probe_mt` / `M.probe_vals` so the regression test can replace
+a value or the metamethod and prove the driver reads them. Benchmark
+`conv/tostring_kinds` (12 x 40000 = 480000 steps) checksums **2012223**, which
+the test also derives with an integer-only model (no `tostring` in the model).
+
+### JIT trace shape
+
+`bench/conv.lua` records **exactly 6 traces / 3 root loops / 3 side traces and
+0 aborts**, identical in 20/20 fresh processes (and 30/30 for an isolated copy
+of the probe); the new driver is trace 3 (`conv.lua:72 loop`) with side traces
+at `conv.lua:75` for the branch paths. `-jdump=i` shows the lowerings: the
+existing number drivers' `HREFK "tostring"` + `fun EQ tostring` + `TOSTR INT`,
+and for the probe `HREFK "tostring"` + `fun EQ tostring` followed by
+`HREFK "__tostring"` + `fun EQ <metamethod>` and the metamethod trace's
+`TOSTR NUM` for `"v" .. self.v`. So the string pass-through and the primitive
+folds really disappear from the trace while the `__tostring` call is still
+recorded (as a tail call) rather than interpreted.
+
+### Regression coverage
+
+`test/regression/tests/test_conv.lua` grows from 35 to **63 assertions**:
+
+* pinned edges and one-step/one-cycle values (`(1,1)=4`, `(1,2)=7`, `(1,3)=9`,
+  `(1,4)=12`, `(1,8)=24`, `(2,6)=37`, zero-round/zero-step = 0),
+* the direct conversion semantics the branches stand for (`tostring("abc")`
+  returns the same string, `tostring(true)=="true"`, `tostring(nil)=="nil"`,
+  `tostring(probe_obj)` calls `__tostring`),
+* a `rounds = 0..3` x `n = 0..40` grid against `tostring_kinds_model`, built
+  from `digit_count` with plain integer arithmetic,
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for all three drivers,
+* dispatch assertions: a wrapped global `tostring` observes exactly one call
+  per loop step (4 for 4 steps) and keeps the result, a wrapped
+  `probe_mt.__tostring` observes exactly one call per four-step cycle, and
+  replacing `probe_vals[1]` with a two-byte word changes `(1,4)` from 12 to 11.
+
+Mutation checks (all reverted): `__tostring` returning a constant `"v"` fails
+the pinned step-3 value and the grid; the model's `true` term changed from 4 to
+5 fails the grid; the gate was mutation-checked against a wrong checksum and a
+dropped `b.run`.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects three `conv.lua`
+benchmarks, the new checksum, a trace ceiling of 10 (was 8), and pins the exact
+"3 root loops / 6 traces" shape (256 -> 257 assertions), so a probe branch
+that stopped being compiled or started needing an extra trace fails even when
+the checksum still passes.
+
+### Host note
+
+The appended report is filtered to `conv.lua` to avoid rewriting the other
+rows; this host measures the pre-existing `conv/tostring` and `conv/tonumber`
+rows higher than the Phase 12 host (26.06 / 30.06 ms vs 18.7 / 20.4 ms).
+Checksums and trace counts are host-independent and are what the gate enforces.
+Three filtered 5-sample reports gave `conv/tostring_kinds`
+16.478/16.548/16.456 ms.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 2013 assertions** (was 35 / 1984;
+`test_conv.lua` 35 -> 63, `test_bench_suite.lua` 256 -> 257), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:56:20Z)
+
+LuaJIT: `LuaJIT 2.1.1796953795 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| conv/tonumber | 30.058 | 450001500000 |
+| conv/tostring | 26.064 | 1688895 |
+| conv/tostring_kinds | 16.483 | 2012223 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| conv.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

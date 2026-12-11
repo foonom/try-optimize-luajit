@@ -50,7 +50,11 @@
 --     rep with a separator) for the same reason,
 --   * the conversion family records one root loop trace per driver (tostring
 --     and tonumber) and no side traces, so a conversion that silently fell
---     back to an interpreted C call is caught,
+--     back to an interpreted C call is caught; the four-kind tostring probe
+--     adds one root loop plus three side traces (one per value-kind branch),
+--     so a pass-through string, a true/nil constant fold or the __tostring
+--     tail call that stopped being recorded cannot hide behind the file
+--     total,
 --   * the bit family records one root loop trace per driver (n-ary
 --     band/bor/bxor + bnot, variable shifts/rotates, tobit/bswap/tohex) and no
 --     side traces, so a bit fast function that stopped being recorded cannot
@@ -153,6 +157,7 @@ local EXPECTED = {
   ["closure/upvalue"] = "24000000",
   ["conv/tonumber"] = "450001500000",
   ["conv/tostring"] = "1688895",
+  ["conv/tostring_kinds"] = "2012223",
   ["coroutine/resume"] = "80000200000",
   ["coroutine/wrap"] = "320000400000",
   ["ffi/alloc"] = "2400024000000",
@@ -224,7 +229,7 @@ local FILES = {
   ["buffer.lua"] = { benchmarks = 9, trace_limit = 32 },
   ["call.lua"] = { benchmarks = 5, trace_limit = 14 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
-  ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
+  ["conv.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 5, trace_limit = 18 },
   ["fmt.lua"] = { benchmarks = 3, trace_limit = 8 },
@@ -410,14 +415,18 @@ for _, path in ipairs(files) do
         base .. ": the bit fast-function drivers record exactly three traces")
     end
     if base == "conv.lua" then
-      -- One root loop trace per driver, and nothing else: both conversions are
-      -- flat loops, so a driver that fell back to an interpreted C call (or
-      -- needed a side trace, e.g. a non-constant conversion argument) is caught
-      -- by the exact count.
-      h.eq(jv.loop_roots(out, "conv.lua:"), 2,
-        base .. ": the tostring and tonumber drivers record one root loop trace each")
-      h.eq(traces, 2,
-        base .. ": the conversion drivers record exactly two traces and no side traces")
+      -- One root loop trace per driver. The number/string conversions are flat
+      -- loops with no side traces; the four-kind tostring probe branches on
+      -- the value kind at runtime and records three side traces (the __tostring
+      -- call path and the string/boolean/nil paths that are not in the root).
+      -- Pinning the root count catches a driver that fell back to an
+      -- interpreted C call, and the exact total catches a probe branch that
+      -- stopped being compiled (for example a __tostring that was not
+      -- tailcalled but interpreted).
+      h.eq(jv.loop_roots(out, "conv.lua:"), 3,
+        base .. ": the tostring, tonumber and tostring_kinds drivers record one root loop trace each")
+      h.eq(traces, 6,
+        base .. ": the conversion drivers record three root loops and three side traces")
     end
     if base == "raw.lua" then
       -- Both drivers are two flat loops each: the array builder plus the
