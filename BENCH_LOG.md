@@ -5075,3 +5075,178 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 25: Serialization & Raw Buffer Access Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+Phases 20 and 24 covered `put`, `get`, `putf`, `__len`, `skip`, `set` (string
+branch), `__tostring`, `reserve` and `commit`. `src/lib_buffer.c` marks seven
+more entries `LJLIB_REC(.)`, and `src/lj_ffrecord.c` lowers each distinctly:
+
+* `recff_buffer_encode` / `recff_buffer_decode` (module level):
+  `IRCALL lj_serialize_encode` / `IRCALL lj_serialize_decode` through a
+  `tmp` ref. Both may throw, so each call is followed by an `IR_USE` (they
+  compile as `IR_CALLA`, not `IR_CALLS`), and `decode` types its result from
+  `lj_serialize_peektype` and emits a typed `VLOAD` of the out slot.
+* `recff_buffer_method_encode` / `recff_buffer_method_decode`: the same
+  serializer on an `SBufExt` (`lj_serialize_put` / `lj_serialize_get`), plus
+  the `sbuf.r` pointer store **after** the `VLOAD` type check, so a failed
+  decode does not move the read pointer.
+* `recff_buffer_method_set` (cdata branch): `IRCALL lj_bufx_set` with the
+  cdata pointer and length; the buffer borrows the memory instead of copying
+  it.
+* `recff_buffer_method_putcdata`: `lj_crecord_topcvoid` for the source,
+  `IRCALL lj_buf_putmem` plus an `IR_USE` (the copy can allocate/fail).
+* `recff_buffer_method_ref`: two `FLOAD sbuf.r` / `sbuf.w`, the shared
+  `recff_sbufx_len` subtraction, and a `uint8_t *` cdata result.
+
+A decode that returned the wrong slot type, an encode/decode pair that did
+not advance the read pointer, a `putcdata` that copied in the wrong direction,
+or a `ref` length that included the write pointer would change no existing
+checksum and no existing trace count.
+
+### New workloads in `bench/lib/buffer.lua` and `bench/buffer.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `buffer/codec` | 20 x 8000 module `buffer.encode({i, i+1, i+2})` / `buffer.decode`, adding `#enc + out[1] + 3*out[3]` | 2565920000 |
+| `buffer/encbuf` | 25 x 10000 `buf:encode(v)` / `buf:decode()` on one buffer, adding `out[1] + 3*out[3]` | 5002000000 |
+| `buffer/ref` | 40 x 16000 `buf:set(src, 32)` then `n` x `buf:putcdata(src, 32)`, byte-summing the `buf:ref()` region | 337941120 |
+
+The serialization format is fixed by `src/lj_serialize.c`: a table is one tag
+byte plus a one-byte array count, and each number is one tag byte plus an
+8-byte little-endian double (this build has no dual-number mode). One codec
+step therefore adds `29 + i + 3*(i+2) = 4i + 35`, i.e. `rounds * (2n^2 + 37n)`
+over all steps. The method-level buffer drops the record length from the sum,
+so it adds `i + 3*(i+2) = 4i + 6` and `rounds * (2n^2 + 8n)`. The ref driver
+copies a 32-byte cycle (`byte k = k + 1`, sum 528) once with `set` and `n` more
+times with `putcdata`, then reads the `(n+1)*32` payload back through `ref`,
+so one round adds `(n+1) * 528`.
+
+Both `buf:encode` appends a record to the buffer and `buf:decode` consumes it,
+so the read pointer follows the write pointer and the buffer is reset once per
+round. The checksum deliberately uses decoded values rather than record
+lengths: a codec that silently switched to a formatted representation would
+change `buffer/codec`'s `#enc` term but not `buffer/encbuf`'s, and the
+`test_buffer.lua` record-length pins catch it anyway.
+
+### Trace and gate changes
+
+`-jv` records **exactly 21 traces / 11 root loop traces / 10 side traces in
+60/60** fresh processes. Each new driver is one root loop plus one side trace
+for the once-per-round call (`buf:reset()` for `encbuf`, the 32-byte source
+fill for `ref`); `ref` needs a third loop for the pointer read-back, and its
+outer rounds loop records as an extra root at the end. The trace ceiling rises
+8 -> 32 and the exact shape assertion (6 -> 11 roots, 12 -> 21 traces) is
+mutation-checked by the existing checksum/add-a-loan reasoning: a lowering
+that fell back to an interpreted C call drops the count.
+
+`-jdump=i` confirms every new lowering in a compiled trace:
+
+```
+TRACE 13  str CALLA lj_serialize_encode / int CALLA lj_serialize_decode
+TRACE 15  p64 CALLS lj_serialize_put / lj_serialize_get
+TRACE 20  nil CALLS lj_bufx_set (...) +32 ...)      (set cdata branch)
+TRACE 17  p64 CALLS lj_buf_putmem (..., +32)        (putcdata)
+TRACE 20  p64 FLOAD sbuf.r / sbuf.w, SUB            (ref length)
+```
+
+### A retried GC abort is not a structural abort
+
+The 21 recorded traces are deterministic, but 13 of 60 fresh `-jv` runs also
+show:
+
+```
+[TRACE --- buffer.lua:106 -- error thrown or hook called during recording at buffer.lua:108]
+[TRACE   5 buffer.lua:106 loop]
+```
+
+`gc_call_finalizer` in `src/lj_gc.c` calls `lj_trace_abort`, so any GC step
+that runs a finalizer while a trace is recording aborts it. The string-buffer
+objects are finalized userdata, and the driver before `putf_sum` leaves one
+garbage, so the abort is asynchronous and LuaJIT immediately restarts the same
+trace at the same origin and records it. With `collectgarbage("stop")` the
+abort disappears (40/40 clean), confirming the mechanism; it is not a workload
+shape like the quicksort/binary-search aborts.
+
+Previously the health gate treated every abort line as fatal, which made
+`buffer.lua` flaky, so `bench/lib/jv.lua` now has `origin()` (the location and
+`(parent/idx)` prefix shared by an abort and its retry) and returns separate
+`retried` and `unretried` abort lists. `test_bench_suite.lua` fails only on
+`unretried` aborts: an abort with a later successful recording at the same
+origin is a compiled trace with a restart blip, while a structural abort (NYI
+bytecode, an unroll limit, a repeating error) never records and still fails.
+`test_jv_parser.lua` pins the classification (39 -> 62 assertions), including
+that an earlier recording is not a retry and that a same-line recording in a
+different trace is. The report keeps counting raw aborts so the diagnostics
+stay honest; a filtered report simply may show `1` where the health gate
+reports zero unexplained aborts.
+
+### Test coverage
+
+`test/regression/tests/test_buffer.lua` grows 155 -> 232 assertions:
+
+* pinned record lengths (`nil`/`false`/`true` = 1, integer/float = 9, `"hi"`
+  = 3, `{1,2,3}` = 29) and round trips of nil/false/true/integer/float/string
+  and a nested table;
+* `buf:encode` chaining and per-record `buf:decode` order, and decode of an
+  exhausted, non-serialized or truncated buffer raising;
+* `buf:ref` length == `#buf`; `putcdata` copies (later source writes are
+  invisible) while `set`'s cdata branch borrows (later source writes are
+  visible); a fresh buffer's `ref` is empty but returns a pointer;
+* a `rounds x n` 0..3 x 0..40 grid for codec/encbuf/ref against arithmetic
+  models, plus the existing six;
+* JIT/interpreter parity at 3 x 200 and `assert_traced` for all nine drivers;
+* wrappers around the module `buffer.encode`/`buffer.decode` and the
+  metatable `encode`/`decode`/`ref`/`putcdata`/`set` observing one call per
+  step or round, which catches the checksum-identical direct-indexing rewrite.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| codec `decode` returns its argument | `codec_sum` value / record-length pins |
+| `buffer.encode` record length off by one | `codec_sum(1,1) = 39` |
+| dropped `#enc` term from `codec_sum` | `codec_sum(1,1)` / grid |
+| `putcdata` direction swapped | `ref_sum(1,0)` / borrowed-vs-copied assertions |
+| dropped `ref` read from `ref_sum` | `ref_sum(1,1) = 1056` |
+| `buf:set(src)` not borrowing | `set` cdata mutation assertion |
+| `encbuf_sum` not resetting per round | `encbuf` grid / reset count |
+
+### Gate and suite totals
+
+`test/regression/tests/test_bench_suite.lua` now pins the three new checksums,
+expects **nine** `buffer.lua` benchmarks (21 benchmark files / 79 benchmarks),
+raises the `buffer.lua` trace ceiling to 32 and pins the exact
+"11 root loops / 21 traces" shape (236 -> 239 assertions). `./check.sh` passes:
+34 regression files / 1825 assertions, unit suite 101, external corpus
+505/508.
+
+## Benchmark results (2026-12-11T00:56:00Z)
+
+LuaJIT: `LuaJIT 2.1.1796948785 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| buffer/codec | 23.323 | 2565920000 |
+| buffer/encbuf | 16.565 | 5002000000 |
+| buffer/get | 19.519 | 412000000 |
+| buffer/put | 15.391 | 26178776000 |
+| buffer/putf | 15.773 | 3608759000 |
+| buffer/ref | 16.126 | 337941120 |
+| buffer/reserve | 18.371 | 7200012000000 |
+| buffer/set | 18.440 | 285525000 |
+| buffer/skip | 16.828 | 31992000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| buffer.lua | 21 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

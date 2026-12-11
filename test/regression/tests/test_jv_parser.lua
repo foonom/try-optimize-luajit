@@ -15,7 +15,9 @@
 --     (BC_CALLT) are a third kind counted separately, which is what pins the
 --     tail-call benchmark,
 --   * that abort reasons are extracted after the last ` -- ` and aggregated
---     worst-first,
+--     worst-first, and that an abort retried successfully at the same origin
+--     (the shape of a GC-finalizer interruption, which aborts and restarts the
+--     recording) is reported separately from an abort that never records,
 --   * that an event-shaped line with an unknown format raises instead of
 --     being skipped (diagnostics-format drift guard), while ordinary program
 --     output that merely mentions "trace" is ignored,
@@ -62,6 +64,8 @@ local SAMPLE = table.concat({
 local parsed = jv.parse(SAMPLE)
 h.eq(parsed.traces, 8, "counts recorded traces, including fallback traces")
 h.eq(#parsed.aborts, 3, "counts aborted trace recordings")
+h.eq(#parsed.retried, 0, "none of the sample aborts is followed by a retry")
+h.eq(#parsed.unretried, 3, "every sample abort is unexplained")
 h.eq(#parsed.reasons, 3, "aggregates one reason entry per distinct abort")
 
 h.eq(parsed.reasons[1].count, 1, "reason counts start at one")
@@ -128,7 +132,63 @@ h.eq(ordered.reasons[1].reason, "inner loop in root trace at a.lua:2",
   "the most frequent reason is the repeated one")
 h.eq(ordered.reasons[2].count, 1, "the rarer reason comes second")
 
--- Script mode (used by bench/run_bench.sh) must agree with the library.
+-- Aborts that are retried successfully at the same origin are classified
+-- separately: LuaJIT aborts an in-progress recording when the GC runs a
+-- finalizer (gc_call_finalizer in src/lj_gc.c calls lj_trace_abort), then
+-- starts the same trace over and records it. The abort line and the retry
+-- line share the origin "(parent/idx) location" prefix.
+local RETRY = table.concat({
+  "[TRACE   5 buffer.lua:106 loop]",
+  "[TRACE --- (5/4) buffer.lua:104 -- error thrown or hook called during recording]",
+  "[TRACE   6 (5/4) buffer.lua:104 -> 5]",
+  "[TRACE --- buffer.lua:200 -- error thrown or hook called during recording]",
+  "[TRACE   7 buffer.lua:201 loop]",
+  "[TRACE --- (2/1) binary.lua:9 -- NYI: bytecode 42 at binary.lua:11]",
+  "[ABORT legacy abort line]",
+}, "\n") .. "\n"
+
+h.eq(jv.origin("[TRACE   6 (5/4) buffer.lua:104 -> 5]"),
+  "(5/4) buffer.lua:104", "origin strips the trace number and link suffix")
+h.eq(jv.origin("[TRACE --- (5/4) buffer.lua:104 -- error thrown or hook called during recording]"),
+  "(5/4) buffer.lua:104", "an abort shares the origin of its retry")
+h.eq(jv.origin("[TRACE   1 sieve.lua:16 loop]"), "sieve.lua:16",
+  "origin strips the trace type")
+h.eq(jv.origin("[TRACE   5 call.lua:70 tail-recursion]"), "call.lua:70",
+  "origin strips the tail-recursion type")
+h.eq(jv.origin("[TRACE   7 foo.lua:13 -- fallback to interpreter]"), "foo.lua:13",
+  "origin strips the fallback suffix")
+h.eq(jv.origin("[TRACE --- quicksort.lua:31 -- leaving loop in root trace at quicksort.lua:50]"),
+  "quicksort.lua:31", "origin of an abort drops the reason")
+h.eq(jv.origin("[ABORT legacy abort line]"), nil,
+  "a legacy abort line has no recognizable origin")
+h.eq(jv.origin("ordinary output"), nil, "non-events have no origin")
+
+local retried = jv.parse(RETRY)
+h.eq(retried.traces, 3, "counts the recorded traces in the retry sample")
+h.eq(#retried.aborts, 4, "counts every aborted recording in the retry sample")
+h.eq(#retried.retried, 1, "only the abort followed by a same-origin trace is retried")
+h.eq(#retried.unretried, 3, "the other aborts stay unexplained")
+h.eq(retried.retried[1],
+  "[TRACE --- (5/4) buffer.lua:104 -- error thrown or hook called during recording]",
+  "the retried abort is the GC-interrupted side trace")
+h.eq(retried.unretried[1],
+  "[TRACE --- buffer.lua:200 -- error thrown or hook called during recording]",
+  "a retry at a different line does not explain the abort")
+h.eq(retried.unretried[2],
+  "[TRACE --- (2/1) binary.lua:9 -- NYI: bytecode 42 at binary.lua:11]",
+  "a structural abort with no retry stays unexplained")
+h.eq(retried.reasons[1].reason, "error thrown or hook called during recording",
+  "a retried abort still contributes to the aggregated reason counts")
+
+-- A recording that happened before the abort does not count as its retry.
+local backwards = jv.parse(table.concat({
+  "[TRACE   1 x.lua:5 loop]",
+  "[TRACE --- x.lua:5 -- error thrown or hook called during recording]",
+}, "\n"))
+h.eq(#backwards.retried, 0, "an earlier recording is not a retry")
+h.eq(#backwards.unretried, 1, "an abort with no later recording is unexplained")
+
+
 local function run(args)
   local outfile = os.tmpname()
   local cmd = table.concat(args, " ") .. " > " .. sh_quote(outfile) .. " 2>&1"
@@ -161,6 +221,10 @@ h.eq(status, 0, "script mode exits 0 on recognized diagnostics")
 local summary = rows(out)
 h.eq(summary.traces and summary.traces[1], "8", "script mode reports the trace count")
 h.eq(summary.aborts and summary.aborts[1], "3", "script mode reports the abort count")
+h.eq(summary.retried and summary.retried[1], "0",
+  "script mode reports zero retried aborts for the sample")
+h.eq(summary.unretried and summary.unretried[1], "3",
+  "script mode reports every unexplained abort")
 h.eq(summary.reason and #summary.reason, 3,
   "script mode reports every aggregated abort reason")
 
@@ -193,6 +257,9 @@ h.eq(real_summary.traces and real_summary.traces[1], tostring(real.traces),
   "script mode agrees with the library on a real run")
 h.eq(real_summary.aborts and real_summary.aborts[1], tostring(#real.aborts),
   "script mode agrees on the real abort count")
+h.eq(real_summary.unretried and real_summary.unretried[1],
+  tostring(#real.unretried),
+  "script mode agrees on the real unexplained abort count")
 os.remove(jv_err)
 os.remove(workload)
 

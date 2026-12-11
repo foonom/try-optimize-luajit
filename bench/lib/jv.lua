@@ -90,20 +90,62 @@ function M.is_root_tail(line)
   return M.is_root(line) and line:match(" tail%-recursion%]$") ~= nil
 end
 
+-- Origin of a recording event: the trace number, recorded-trace type and link
+-- suffix are removed, so the same attempted trace has the same origin on its
+-- abort line and on its successful retry:
+--   [TRACE   6 (5/4) buffer.lua:104 -> 5]                -> "(5/4) buffer.lua:104"
+--   [TRACE --- (5/4) buffer.lua:104 -- error thrown ...] -> "(5/4) buffer.lua:104"
+--   [TRACE   1 sieve.lua:16 loop]                        -> "sieve.lua:16"
+--   [TRACE --- quicksort.lua:31 -- leaving loop ... ]    -> "quicksort.lua:31"
+--   [TRACE   7 foo.lua:13 -- fallback to interpreter]    -> "foo.lua:13"
+-- Returns nil for lines that are not recording events.
+function M.origin(line)
+  local kind = M.classify(line)
+  if kind == "abort" then
+    return line:match("^%[TRACE %-%-%- (.-) %-%-")
+  elseif kind == "trace" then
+    local body = line:match("^%[TRACE +%d+ (.-)%]$")
+    if not body then return nil end
+    body = body:gsub(" %-%-.+$", "")
+    body = body:gsub(" %-> %d+$", "")
+    body = body:gsub(" loop$", "")
+    body = body:gsub(" tail%-recursion$", "")
+    return body
+  end
+  return nil
+end
+
 -- Parses the captured -jv diagnostics. Returns
 --   { traces = <n>,                        recorded traces
 --     aborts = { line, ... },              aborted recording lines in order
+--     retried = { line, ... },             aborts retried successfully later
+--     unretried = { line, ... },           aborts with no later recording
 --     reasons = { { count, reason }, ... } abort counts, worst first }
+--
+-- An aborted recording is "retried" when a later event records a trace with
+-- the same origin (see M.origin). That is the shape of an asynchronous abort:
+-- LuaJIT's GC aborts an in-progress recording when it runs a finalizer
+-- (gc_call_finalizer in src/lj_gc.c calls lj_trace_abort), the trace then
+-- starts over and is recorded normally. Such an abort is not a health problem
+-- -- the trace is still compiled -- while an abort with no matching recording
+-- (NYI bytecode, a loop-unroll limit, a repeating error) means the trace was
+-- never recorded and must stay fatal for the benchmark health gate.
+--
 -- Raises on a diagnostic-looking line that does not match a known shape.
 function M.parse(text)
-  local result = { traces = 0, aborts = {}, reasons = {} }
+  local result = { traces = 0, aborts = {}, retried = {}, unretried = {},
+                   reasons = {} }
   local counts, count_order = {}, {}
+  local events = {}
   for line in text:gmatch("[^\n]+") do
     local kind, reason = M.classify(line)
     if kind == "trace" then
       result.traces = result.traces + 1
+      events[#events + 1] = { kind = "trace", origin = M.origin(line) }
     elseif kind == "abort" then
       result.aborts[#result.aborts + 1] = line
+      events[#events + 1] = { kind = "abort", line = line,
+                              origin = M.origin(line), reason = reason }
       if counts[reason] then
         counts[reason] = counts[reason] + 1
       else
@@ -112,6 +154,22 @@ function M.parse(text)
       end
     elseif looks_like_event(line) then
       error("jv: unrecognized JIT diagnostic line: " .. line, 0)
+    end
+  end
+  for i, event in ipairs(events) do
+    if event.kind == "abort" then
+      local retried = false
+      for j = i + 1, #events do
+        if events[j].kind == "trace" and events[j].origin == event.origin then
+          retried = true
+          break
+        end
+      end
+      if retried then
+        result.retried[#result.retried + 1] = event.line
+      else
+        result.unretried[#result.unretried + 1] = event.line
+      end
     end
   end
   for _, reason in ipairs(count_order) do
@@ -174,6 +232,8 @@ if select("#", ...) > 0 then
   end
   io.write("traces\t", result.traces, "\n")
   io.write("aborts\t", #result.aborts, "\n")
+  io.write("retried\t", #result.retried, "\n")
+  io.write("unretried\t", #result.unretried, "\n")
   for _, entry in ipairs(result.reasons) do
     io.write("reason\t", entry.count, "\t", entry.reason, "\n")
   end

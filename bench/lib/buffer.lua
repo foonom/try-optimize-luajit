@@ -25,6 +25,17 @@
 --             uint8_t * write pointer) and recff_buffer_method_commit
 --             (IR_ULE against the remaining capacity plus the sbuf.w store),
 --             with the reserved bytes written through the raw pointer
+--   codec_sum recff_buffer_encode / recff_buffer_decode, the module-level
+--             serializer (CALLL lj_serialize_encode / lj_serialize_decode on
+--             a temporary value plus the IR_USE that keeps the throwing call)
+--   encbuf_sum recff_buffer_method_encode / _decode, the same serializer
+--             behind the buffer object (CALLL lj_serialize_put / lj_serialize_get
+--             plus the sbuf.r store and an IR_VLOAD of the decoded value)
+--   ref_sum   recff_buffer_method_ref (a uint8_t * plus the readable length),
+--             recff_buffer_method_set's cdata branch (CALLL lj_bufx_set with
+--             copy-on-write) and recff_buffer_method_putcdata
+--             (CALLL lj_buf_putmem), with the payload read back through the
+--             pointer ref returned
 --
 -- Every loop returns a value the regression test can model with plain integer
 -- arithmetic (no buffer and no string-library calls), so the models do not
@@ -35,6 +46,7 @@
 -- timed) and both calls must produce the same checksum.
 
 local buffer = require("string.buffer")
+local ffi = require("ffi")
 
 local M = {}
 
@@ -160,6 +172,76 @@ function M.reserve_sum(rounds, n)
       p[3] = 10
       buf:commit(4)
       s = s + #buf
+    end
+  end
+  return s
+end
+
+-- Serializes the three-number table {i, i+1, i+2} with the module-level
+-- buffer.encode, decodes it again with buffer.decode and adds the serialized
+-- length plus two of the decoded fields. The encoding is fixed by
+-- src/lj_serialize.c: a table header (one tag byte plus a one-byte array
+-- count) followed by three number records of one tag byte plus an 8-byte
+-- little-endian double, so #enc is always 29 and one step adds
+-- 29 + i + 3*(i+2) = 4*i + 35.
+function M.codec_sum(rounds, n)
+  local encode, decode = buffer.encode, buffer.decode
+  local v = {}
+  local s = 0
+  for _ = 1, rounds do
+    for i = 1, n do
+      v[1], v[2], v[3] = i, i + 1, i + 2
+      local enc = encode(v)
+      local out = decode(enc)
+      s = s + #enc + out[1] + 3 * out[3]
+    end
+  end
+  return s
+end
+
+-- The same payload through the buffer methods: buf:encode appends a record and
+-- buf:decode consumes it, so the read pointer follows the write pointer and the
+-- buffer is reset only once per round. One step adds i + 3*(i+2) = 4*i + 6.
+function M.encbuf_sum(rounds, n)
+  local buf = buffer.new(256)
+  local v = {}
+  local s = 0
+  for _ = 1, rounds do
+    buf:reset()
+    for i = 1, n do
+      v[1], v[2], v[3] = i, i + 1, i + 2
+      buf:encode(v)
+      local out = buf:decode()
+      s = s + out[1] + 3 * out[3]
+    end
+  end
+  return s
+end
+
+-- The 32-byte source cycle for ref_sum: byte i (0-based) holds i + 1, so one
+-- copy sums to 1 + ... + 32 = 528.
+local ref_byte = 32
+M.ref_byte = ref_byte
+
+-- Copies the cycle into the buffer once with buf:set's cdata branch (which
+-- borrows the cdata and copies on write), appends it n more times with
+-- buf:putcdata, then reads the whole readable region back through the
+-- uint8_t * returned by buf:ref and sums it. The payload is (n + 1) * ref_byte
+-- bytes, so one round adds (n + 1) * (ref_byte * (ref_byte + 1) / 2).
+function M.ref_sum(rounds, n)
+  local buf = buffer.new(256)
+  local src = ffi.new("uint8_t[?]", ref_byte)
+  for i = 0, ref_byte - 1 do src[i] = i + 1 end
+  local s = 0
+  for _ = 1, rounds do
+    buf:reset()
+    buf:set(src, ref_byte)
+    for _ = 1, n do
+      buf:putcdata(src, ref_byte)
+    end
+    local p, len = buf:ref()
+    for i = 0, len - 1 do
+      s = s + p[i]
     end
   end
   return s

@@ -13,12 +13,21 @@
 --     command or jit.* modules not installed". The exit-status check catches
 --     that, and this assertion is defense in depth for a run that loads but
 --     records nothing (which would make the abort checks below vacuous),
---   * no trace recording is aborted. The quicksort and binary-search families
---     documented in "benchmark-suite health gate" in BENCH_LOG.md are
---     single-loop for this reason; comparator_sort nests its inner build and
---     weighted-sum loops inside a rounds loop that stays below the hot-loop
---     threshold, so the inner loops record independently and the outer loop
---     never starts a trace that could reach a second loop,
+--   * no trace recording is aborted without being retried. The quicksort and
+--     binary-search families documented in "benchmark-suite health gate" in
+--     BENCH_LOG.md are single-loop for this reason; comparator_sort nests its
+--     inner build and weighted-sum loops inside a rounds loop that stays below
+--     the hot-loop threshold, so the inner loops record independently and the
+--     outer loop never starts a trace that could reach a second loop. The one
+--     accepted abort shape is an asynchronous one: when the GC runs a
+--     finalizer during recording, gc_call_finalizer in src/lj_gc.c aborts the
+--     in-progress trace, and LuaJIT immediately retries and records it at the
+--     same origin. That happens in the string-buffer family, whose buffer
+--     userdata carries a __gc finalizer, so the gate uses the parser's
+--     `unretried` list (an abort with no later successful recording of the
+--     same origin) instead of the raw abort count. A structural abort (NYI
+--     bytecode, a loop-unroll limit, a repeating error) never retries, so it
+--     still fails the gate.
 --   * quicksort records exactly one root loop trace (see below), which pins
 --     the single-loop sort shape rather than just its result,
 --   * the iteration family records two build-loop traces plus one root loop
@@ -69,10 +78,12 @@
 --     getmetatable/setmetatable lowering that needed a side trace, changes
 --     the total,
 --   * the string-buffer family records one root loop trace per driver (put,
---     chunked get, formatted putf, skip, set/tostring, reserve/commit) plus
---     one side trace per driver for the reset/fill call, and pins the exact
---     total of twelve, so a buffer method that fell back to an interpreted C
---     call cannot hide behind the file total,
+--     chunked get, formatted putf, skip, set/tostring, reserve/commit, the
+--     module-level encode/decode codec, the buffer encode/decode methods and
+--     ref/putcdata raw access) plus one side trace per driver for the
+--     reset/fill call, and pins the exact total of twenty-one, so a buffer
+--     method that fell back to an interpreted C call cannot hide behind the
+--     file total,
 --   * the format-conversion family records one root loop trace per driver
 --     (zero-padded/hex integers, field-width/left-aligned/quoted strings, and
 --     the character conversions) plus one side trace per driver for the outer
@@ -116,9 +127,12 @@ local EXPECTED = {
   ["bit/hex"] = "54308910816",
   ["bit/mix"] = "343364547264",
   ["bit/shift"] = "126242226395",
+  ["buffer/codec"] = "2565920000",
+  ["buffer/encbuf"] = "5002000000",
   ["buffer/get"] = "412000000",
   ["buffer/put"] = "26178776000",
   ["buffer/putf"] = "3608759000",
+  ["buffer/ref"] = "337941120",
   ["buffer/reserve"] = "7200012000000",
   ["buffer/set"] = "285525000",
   ["buffer/skip"] = "31992000000",
@@ -190,7 +204,7 @@ local EXPECTED = {
 local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["bit.lua"] = { benchmarks = 3, trace_limit = 8 },
-  ["buffer.lua"] = { benchmarks = 6, trace_limit = 16 },
+  ["buffer.lua"] = { benchmarks = 9, trace_limit = 32 },
   ["call.lua"] = { benchmarks = 5, trace_limit = 14 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
@@ -242,7 +256,7 @@ local function parse(out)
       benches[#benches + 1] = { name = name, checksum = checksum }
     end
   end
-  return diag.traces, diag.aborts, benches
+  return diag.traces, diag.unretried, benches
 end
 
 local function list_bench_files()
@@ -281,7 +295,8 @@ for _, path in ipairs(files) do
         base .. ": checksum for " .. bench.name)
     end
 
-    h.eq(#aborts, 0, base .. ": no aborted trace recordings")
+    h.eq(#aborts, 0,
+      base .. ": no aborted trace recording that was not retried successfully")
     if base == "oop.lua" then
       -- One root loop trace per workload. A workload that stopped being
       -- traced would come in under 3; a shape that needed a second root
@@ -403,18 +418,23 @@ for _, path in ipairs(files) do
     end
     if base == "buffer.lua" then
       -- One root loop trace per driver (put, chunked get, formatted putf,
-      -- byte-at-a-time skip, set/tostring, reserve/commit) plus one side trace
-      -- each: the reset/fill call that runs once per round exits the round
-      -- loop, so it records as a side trace. The exact total of twelve is
-      -- pinned: a buffer method that stopped being recorded (an interpreted C
-      -- call, e.g. a putf that fell back to string.format, a skip that became
-      -- a plain length subtraction, or a commit that became an unconditional
-      -- add) or a get that stopped lowering to IR_XSNEW changes the count even
-      -- when the checksum still passes.
-      h.eq(jv.loop_roots(out, "buffer.lua:"), 6,
-        base .. ": each string-buffer driver records one root loop trace")
-      h.eq(traces, 12,
-        base .. ": the string-buffer drivers record six root loops and six side traces")
+      -- byte-at-a-time skip, set/tostring, reserve/commit, the module-level
+      -- encode/decode codec, the buffer encode/decode methods and ref/putcdata
+      -- raw access) plus one side trace each: the reset/fill call that runs
+      -- once per round exits the round loop, so it records as a side trace.
+      -- The ref driver is three loops of its own (the 32-byte source fill, the
+      -- putcdata append loop and the pointer read-back loop), so the file has
+      -- eleven root loops and ten side traces. The exact total of twenty-one
+      -- is pinned: a buffer method that stopped being recorded (an interpreted
+      -- C call, e.g. a putf that fell back to string.format, a skip that became
+      -- a plain length subtraction, a commit that became an unconditional add,
+      -- or a serializer call that was not lowered) or a get that stopped
+      -- lowering to IR_XSNEW changes the count even when the checksum still
+      -- passes.
+      h.eq(jv.loop_roots(out, "buffer.lua:"), 11,
+        base .. ": every string-buffer loop records a root loop trace")
+      h.eq(traces, 21,
+        base .. ": the string-buffer drivers record eleven root loops and ten side traces")
     end
     if base == "fmt.lua" then
       -- One root loop trace per driver (integer, string and character
