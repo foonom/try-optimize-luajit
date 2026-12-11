@@ -227,11 +227,20 @@ SBuf *lj_buf_putstr_rep(SBuf *sb, GCstr *s, int32_t rep)
       uint32_t c = strdata(s)[0];
       do { *w++ = c; } while (--rep > 0);
     } else {
-      const char *e = strdata(s) + len;
-      do {
-	const char *q = strdata(s);
-	do { *w++ = *q++; } while (q < e);
-      } while (--rep > 0);
+      /* Copy the pattern with exponentially growing chunks instead of
+      ** re-copying the source for every repetition. This turns the inner
+      ** copy loop into O(log(rep)) memcpy() calls, which is much cheaper
+      ** than rep calls to the (short) byte-copy loop for small patterns.
+      */
+      MSize cur = len;
+      memcpy(w, strdata(s), len);
+      while (cur < (MSize)tlen) {
+	MSize n = (MSize)tlen - cur;
+	if (n > cur) n = cur;
+	memcpy(w+cur, w, n);
+	cur += n;
+      }
+      w += (MSize)tlen;
     }
     sb->w = w;
   }

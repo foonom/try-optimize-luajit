@@ -6796,3 +6796,46 @@ by `bench/run_bench.sh` in this tree.
 | table/reuse | 27.152 | 27.094 | +0.2% | 0.1% | 0.1% | 14403600000 |
 | unpack/spread | 25.313 | 25.318 | -0.0% | 0.1% | 0.1% | 1500057000000 |
 | unpack/window | 26.581 | 26.573 | +0.0% | 0.1% | 0.1% | 2941096200000 |
+
+## Phase 36: Chunked string.rep Buffer Fill (2026-12-11)
+
+`src/lj_buf.c:lj_buf_putstr_rep` copied the source pattern once per repetition
+with a byte-at-a-time loop. `string.rep("abcde", 200000)`, which the
+`strfast.lua` byte/bytes/byte_neg/sub drivers run to build their 1 MB input
+string, therefore executed a million five-byte copies. The fast path now
+writes the first pattern with `memcpy` and then doubles the already-written
+data (`len`, `2*len`, `4*len`, ...) until the requested length is reached,
+i.e. O(log rep) copies instead of O(rep). The `len == 1` fill and the
+empty/zero/negative-repetition behavior are unchanged.
+
+### Verification
+
+`test/regression/tests/test_strfast.lua` grows from 73 to 74 assertions: a
+focused grid compares plain and `'-'`-separated `string.rep` against a
+`table.concat` model for empty, one-byte, every prefix length through 26
+bytes and a 257-byte pattern, with reps 0..40 plus 64, 127, 128, 129 and 500
+(the power-of-two boundaries of the doubling copy), 1,131 cases total.
+
+`./check.sh` passes: **38 regression files / 2323 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+Same-runner A/B, baseline HEAD vs this build, both installed at equal-length
+paths and run interleaved (3 full-suite reports each, `RUNS=5`; medians of
+the three report medians):
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| strfast/byte | 24.210 | 22.508 | -7.0% |
+| strfast/bytes | 17.959 | 16.245 | -9.5% |
+| strfast/byte_neg | 28.259 | 25.220 | -10.8% |
+| strfast/sub | 31.606 | 29.607 | -6.3% |
+| strfast/rep | 47.165 | 43.003 | -8.8% |
+| strfast/rep_sep | 25.892 | 15.994 | -38.2% |
+
+The byte/bytes/byte_neg/sub drivers benefit because their timed call builds
+the input with `string.rep`; `rep`/`rep_sep` time the helper directly. All
+103 checksums are identical, the suite geometric mean is 0.993 (-0.7%), and
+`-jv` still reports exactly 13 traces / 0 aborts for `strfast.lua`, and
+`-jdump=i` emits the same 699 IR instruction lines before and after (only
+hash-slot annotations and the timing lines differ). The change is inside a C
+helper, so the IR and trace shape are unchanged.

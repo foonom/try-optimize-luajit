@@ -5,6 +5,7 @@ Keep this file under 150 lines. Only add/split tasks that modify `src/`. Add tas
 - [ ] Profile `bench/*.lua` with `luajit -jv` and `luajit -jdump`; pick the highest-impact trace abort (`NYI` / fallback) in `src/lj_record.c` or `src/lj_ffrecord.c`, implement trace recording for it, verify A/B speedup + regression test.
 - [ ] Audit `src/lj_opt_fold.c` for missed algebraic, bitop, or comparison-guard folds triggered by `bench/*.lua`; implement a fold rule, verify reduced IR/mcode + A/B speedup + regression test.
 - [ ] Audit `src/lj_opt_mem.c` / `src/lj_opt_sink.c` on allocation-heavy and table-heavy benchmarks; eliminate redundant loads/guards or enable sinking for a hot pattern + regression test.
+- [x] Audit C string/buffer hot paths: optimize `lj_buf_putstr_rep` repeated-pattern copy (`string.rep`) with chunked `memcpy` + regression test.
 - [ ] Audit `src/lj_tab.c` and `src/lj_str.c` / `src/lj_strfmt.c` hot C/interpreter paths (e.g., string formatting, short-string/table hashing, array resize/rehash); optimize a verified bottleneck + regression test.
 - [ ] Audit `src/lj_gc.c` and `src/lj_meta.c` overhead on GC-heavy and metamethod-heavy benchmarks; optimize fast-path checks or sweep/mark overhead + regression test.
 - [ ] Audit FFI / numeric hotspots (`src/lj_cconv.c`, `src/lj_carith.c`, `src/lj_opt_narrow.c`) for unnecessary conversions or narrowing aborts; optimize a verified bottleneck + regression test.
