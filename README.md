@@ -7,7 +7,7 @@ microbenchmark suite with pinned checksums and `-jv` trace diagnostics, a
 JIT/interpreter parity regression suite, a small TAP unit suite, and a vendored
 external test corpus.
 
-**This repository does not contain a faster LuaJIT.** The compiler source
+**This repository does not contain a faster LuaJIT yet, but that is the goal.** The compiler source
 (`src/`) is byte-for-byte upstream, and a path-controlled comparison over 103
 benchmarks measures this tree at 1.0015x upstream (+0.15% geometric mean,
 median |delta| 0.08%), i.e. no difference. `SHOWCASE.md` explains the
