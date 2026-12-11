@@ -5250,3 +5250,137 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 26: String Fast-Function Branch Coverage (2026-12-11)
+
+### Why these three branches
+
+The Phase 10 string fast-function family exercised `string.byte` only in its
+one-character form, `string.sub` only with a positive start and explicit end,
+and `string.rep` only without a separator. That left three recorder branches in
+`src/lj_ffrecord.c` untimed and untrace-checked:
+
+* `recff_string_range`'s multi-result path (`start < end`): one
+  `IR_STRREF`/`IR_XLOAD` per byte, an `IR_SUBOV` result-count guard and
+  `rd->nres` results. The single-byte driver only takes the one-character fast
+  path.
+* `recff_string_start`'s negative-index path: `start < 0` emits an
+  `IR_LT` guard, folds the index to `len + start` and guards the lower bound.
+  `string.byte(s, -i)` also goes through the multi-result code with a one-byte
+  length, so a broken bounds guard would only show up as a wrong interpreted
+  answer.
+* `recff_string_rep`'s separator argument: it builds a two-copy seed
+  ("ab-ab") through a second buffer (`IR_BUFPUT` of the separator and the
+  string, then `IR_BUFSTR`), replaces the string and repeats the seed
+  `rep - 1` more times. The plain `rep_sum` driver never enters that branch.
+
+### Workloads
+
+Three new drivers in `bench/lib/strfast.lua`, each a flat rounds loop around a
+nested step loop like the existing ones:
+
+* `bytes_sum(6, 200000)` — a four-byte `string.byte(s, i, i + 3)` window per
+  start, summing all four results, stopping at `len - 3` so no window truncates
+  (the `sub` driver already covers the tail clamp). Checksum 2375992872.
+* `byte_neg_sum(24, 200000)` — every byte read once through `-i`, so the total
+  is the same closed form as `byte_sum`: `495 * n * rounds` = 2376000000.
+* `rep_sep_sum(5, 100000)` — the same 16-step rep cycle as `rep_sum` but with a
+  `"-"` separator. A k-repeat of `"ab"` with `"-"` is `3k - 1` bytes, so a
+  cycle is `3 * 136 - 16 = 392` bytes and the checksum is 12250000. The cycle
+  includes `k = 1`, so both sides of the recorder branch are compiled in one
+  run: one trace repeats `"ab"` directly (the no-seed path) and another builds
+  the `"-ab"` seed and repeats it `k - 1` times. Which one becomes the root
+  trace depends on the iteration the hot-loop counter starts on; the gate pins
+  the per-file totals, not that assignment.
+
+Medians in the appended 5-run report: bytes 23.498 ms, byte_neg 27.338 ms,
+rep_sep 19.554 ms; the four pre-existing drivers re-measured at 29.100 /
+29.609 / 38.342 / 37.913 ms on this host (same binary and checksums, the
+Phase 13-25 hardware mismatch, so the report is filtered to `strfast.lua` to
+leave the other 72 rows alone).
+
+### IR evidence
+
+`-jdump=i` confirms all three lowerings run in a trace:
+
+```
+TRACE 1 (bytes)     ULE / ADDOV -1 / GE / SUBOV  then four STRREF + u8 XLOAD
+TRACE 2 (byte_neg)  LT ... +0  (negative index) / GE / SUBOV / STRREF / XLOAD,
+                    plus a side trace when the one-byte window guard fails
+TRACE 4 (rep_sep)   CALLL lj_buf_putstr_rep ("ab", k)      (k = 1, no seed)
+TRACE 5 (rep_sep)   BUFPUT "ab" then CALLL lj_buf_putstr_rep ("-ab", k-1)
+                    then BUFSTR                          (k > 1, seed path)
+```
+
+### Trace and gate changes
+
+`-jv` records **exactly 13 traces / 7 root loop traces / 6 side traces and 0
+aborts in 15/15** fresh processes. Each new driver is the same shape as its
+older sibling: the root loop is the rounds loop, and the step loop inside it
+records as one side trace. The `strfast.lua` trace ceiling rises 10 -> 18, its
+benchmark count 4 -> 7, and the exact shape assertion becomes "7 root loops /
+13 traces" (mutation-checkable: a driver that stopped being compiled, or a new
+side trace, changes the count).
+
+### Test coverage
+
+`test/regression/tests/test_strfast.lua` grows 36 -> 72 assertions:
+
+* pinned values and edges for all three drivers (`bytes_sum(1,1) = 792`,
+  `byte_neg_sum(1,1) = 495`, `rep_sep_sum(1,1) = 5`, one rep cycle = 392 and
+  not the separator-free 272);
+* a `rounds x n` 0..3 x 0..20 (or 0..32 for the rep cycles) grid against
+  models built from the exposed pattern bytes and `3k - 1` lengths — no
+  `string.*` call in a model;
+* JIT/interpreter parity and `assert_traced` for all seven drivers;
+* wrapper dispatch assertions: `string.byte` must be called once per full
+  window with a three-argument window and return four results; `byte_neg_sum`
+  must pass a negative index on every call (this is the assertion that catches
+  the rewrite below); `string.rep` must receive `"ab"`, the cycle count and the
+  `"-"` separator, and each result must be `3k - 1` bytes.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `bytes_sum` window `i + 3` -> `i + 2` | nil arithmetic / window-argument assertion |
+| `byte_neg_sum` index `-i` -> `i` (same checksum!) | "always passes a negative index" |
+| `rep_sep_sum` drops the `"-"` separator | `rep_sep_sum(1,1) = 5` vs 4, cycle 392 vs 272 |
+
+The `byte_neg_sum` mutation is the important one: a positive index reads the
+same bytes and returns the same 495 * n * rounds checksum, so only the
+dispatch assertion distinguishes the two paths.
+
+### Gate and suite totals
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **seven** `strfast.lua` benchmarks, raises the trace ceiling to 18 and
+pins the exact "7 root loops / 13 traces" shape (239 -> 242 assertions).
+`./check.sh` passes: 34 regression files / 1864 assertions, unit suite 101,
+external corpus 505/508.
+
+## Benchmark results (2026-12-11T01:06:17Z)
+
+LuaJIT: `LuaJIT 2.1.1796950741 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| strfast/byte | 29.100 | 2970000000 |
+| strfast/byte_neg | 27.338 | 2376000000 |
+| strfast/bytes | 23.498 | 2375992872 |
+| strfast/char | 29.609 | 253499944 |
+| strfast/rep | 38.342 | 20400000 |
+| strfast/rep_sep | 19.554 | 12250000 |
+| strfast/sub | 37.913 | 311999980 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| strfast.lua | 13 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

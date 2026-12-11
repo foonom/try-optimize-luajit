@@ -91,4 +91,69 @@ function M.rep_sum(rounds, n)
   return b
 end
 
+-- 5. string.byte multi-result: read a four-byte window per start and add all
+-- four results. byte_sum above only ever asks for one byte, i.e. the
+-- one-character fast path of recff_string_range; a window with end > start
+-- takes the multi-result path instead (rd->nres = 4, one IR_STRREF +
+-- IR_XLOAD per byte, plus the IR_SUBOV result-count guard).
+--
+-- The loop stops at len - 3, so every call returns exactly four values and no
+-- truncation branch is mixed in (the sub driver already covers the tail
+-- clamp). Each pattern byte is covered by four windows except within three
+-- bytes of either end; the test recomputes the exact sum from the pattern.
+function M.bytes_sum(rounds, n)
+  local s = string.rep("abcde", n)
+  local len = #s
+  local b = 0
+  for _ = 1, rounds do
+    for i = 1, len - 3 do
+      local b1, b2, b3, b4 = string.byte(s, i, i + 3)
+      b = b + b1 + b2 + b3 + b4
+    end
+  end
+  return b
+end
+
+-- 6. Negative-index string.byte: read every byte once, counting back from the
+-- end (-1 is the last byte, -len the first). recff_string_start turns a
+-- negative index into len + index and guards that it lands inside the string,
+-- then the single result comes out of the multi-result path with a one-byte
+-- length. No other driver passes a negative index, so without this one a
+-- broken bounds guard would only show up as a wrong interpreter answer.
+--
+-- Every byte is read exactly once per round, so the total is the same closed
+-- form as byte_sum: 495 * n * rounds.
+function M.byte_neg_sum(rounds, n)
+  local s = string.rep("abcde", n)
+  local len = #s
+  local b = 0
+  for _ = 1, rounds do
+    for i = 1, len do
+      b = b + string.byte(s, -i)
+    end
+  end
+  return b
+end
+
+-- 7. string.rep with a separator: the third argument takes the second
+-- recff_string_rep path, which builds a two-copy seed ("ab-ab") through a
+-- second buffer, replaces the separator-carrying string and then repeats the
+-- seed rep - 1 more times. A k-repeat of "ab" with "-" is 3k - 1 bytes, so one
+-- 16-step cycle is 3 * (1 + ... + 16) - 16 = 392 bytes and the result is
+-- 392 * (n * rounds / 16) for multiples of 16.
+--
+-- The 16-step cycle includes rep = 1, so both sides of the recorder branch are
+-- compiled in the same run: one trace repeats "ab" directly (the rep = 1,
+-- no-seed path) and the other builds the "-ab" seed and repeats it rep - 1
+-- times. Which one becomes the root trace depends on the iteration the
+-- hot-loop counter starts on, so the gate pins the per-file totals rather than
+-- that assignment.
+function M.rep_sep_sum(rounds, n)
+  local b = 0
+  for i = 1, n * rounds do
+    b = b + #string.rep("ab", i % 16 + 1, "-")
+  end
+  return b
+end
+
 return M

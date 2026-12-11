@@ -46,7 +46,8 @@
 --     seeded PRNG) and no side traces, so the fast-function lowering cannot
 --     silently fall back to an interpreted call,
 --   * the string fast-function family records one root loop trace per driver
---     (byte, char, sub, rep) for the same reason,
+--     (single byte, four-byte window, negative index, char, sub, rep and
+--     rep with a separator) for the same reason,
 --   * the conversion family records one root loop trace per driver (tostring
 --     and tonumber) and no side traces, so a conversion that silently fell
 --     back to an interpreted C call is caught,
@@ -179,8 +180,11 @@ local EXPECTED = {
   ["refl/setmetatable"] = "72000042000000",
   ["refl/type"] = "12000000",
   ["strfast/byte"] = "2970000000",
+  ["strfast/byte_neg"] = "2376000000",
+  ["strfast/bytes"] = "2375992872",
   ["strfast/char"] = "253499944",
   ["strfast/rep"] = "20400000",
+  ["strfast/rep_sep"] = "12250000",
   ["strfast/sub"] = "311999980",
   ["strops/lower"] = "275400000",
   ["strops/reverse"] = "232800000",
@@ -218,7 +222,7 @@ local FILES = {
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["raw.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["refl.lua"] = { benchmarks = 3, trace_limit = 16 },
-  ["strfast.lua"] = { benchmarks = 4, trace_limit = 10 },
+  ["strfast.lua"] = { benchmarks = 7, trace_limit = 18 },
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["table.lua"] = { benchmarks = 7, trace_limit = 30 },
@@ -326,17 +330,19 @@ for _, path in ipairs(files) do
         base .. ": the fast-function drivers record exactly six traces")
     end
     if base == "strfast.lua" then
-      -- One root loop trace per string fast-function driver (byte, char, sub,
-      -- rep). The byte driver records one side trace for its nested outer
-      -- loop; the sub driver records two side traces (the tail-window path),
-      -- because its slice is used as a table key, which keeps the fast
-      -- function's IR_SNEW alive instead of letting the optimizer fold the
-      -- slice away. That makes the total 7, so pinning it also catches a
-      -- "simplification" of the sub driver that silently stops allocating.
-      h.eq(jv.loop_roots(out, "strfast.lua:"), 4,
+      -- One root loop trace per string fast-function driver (byte, bytes,
+      -- byte_neg, char, sub, rep, rep_sep). The byte, bytes, byte_neg and
+      -- rep_sep drivers each record one side trace for their nested outer
+      -- rounds loop; the sub driver records two side trace loops (the
+      -- tail-window path), because its slice is used as a table key, which
+      -- keeps the fast function's IR_SNEW alive instead of letting the
+      -- optimizer fold the slice away. That makes the total 13, so pinning it
+      -- also catches a "simplification" of the sub driver that silently stops
+      -- allocating, or a new driver that stopped being compiled.
+      h.eq(jv.loop_roots(out, "strfast.lua:"), 7,
         base .. ": each string fast-function driver records one root loop trace")
-      h.eq(traces, 7,
-        base .. ": string fast-function drivers record four root loops and three side traces")
+      h.eq(traces, 13,
+        base .. ": string fast-function drivers record seven root loops and six side traces")
     end
     if base == "strops.lua" then
       -- One root loop trace per driver (lower, upper, reverse) and nothing
