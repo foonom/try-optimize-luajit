@@ -6948,3 +6948,69 @@ arithmetic plus the overflow guard), shrinking trace 11 from 40 to 38 IR
 lines and trace 12 from 44 to 42; the `char` trace shrinks from 121 to 109
 lines because the now-constant length also constant-folds four `string.byte`
 bounds guards.
+
+## Phase 39: Sinkable Variable-Size `table.new()` (2026-12-11)
+
+### Problem
+
+`recff_table_new` only emitted a sinkable `IR_TNEW` when both sizes were
+compile-time constants. A computed size such as `table.new(step % 8 + 1, 0)`
+fell back to `CALLA lj_tab_new_ah`, an opaque C call that the sink pass cannot
+eliminate, even though every iteration allocates a small short-lived table.
+`bench/table.lua`'s `new_var` driver exists specifically to time that fallback:
+one allocation plus one store per step, with no closed form to hide behind.
+
+### Change
+
+`src/lj_ffrecord.c` adds `recff_tnew_bound`, a small range analysis for the
+`x & mask` / `(x & mask) + ofs` idiom (a power-of-two modulo narrows to
+`IR_BAND`; the adds are range-checked in 64 bits). When the second argument is
+the constant 0 and the first is an integer IR with a non-negative upper bound
+<= 8, `recff_table_new` emits `ULE size, bound` followed by
+`IR_TNEW(bound + 1, 0)` instead of the call. `IR_TNEW` needs a constant size,
+so it allocates the bound rather than the exact size; `table.new()` is
+documented as a pre-sizing hint ("just like the C API equivalent
+`lua_createtable()`"), so over-allocation is allowed. The guard exits to the
+interpreter for anything larger or negative, which keeps the fallback exact.
+Anything else (unbounded, non-integer, string, or `nhash ~= 0`) still uses
+`lj_tab_new_ah` exactly as before.
+
+### Verification
+
+New `test/regression/tests/test_table_new_bound.lua` (22 assertions):
+
+* pinned slot/length/field digests for 16 escaped tables, plus parity with a
+  plain-table reference over 200 escaped tables (the tables escape, so the
+  over-allocated `TNEW` template is actually materialized);
+* JIT/interpreter parity at trace-worthy sizes, including a zero size;
+* JIT/interpreter parity of results *and errors* for size shapes the analysis
+  must reject (bound > 8, unbounded loop counter, fractional, string and
+  negative sizes);
+* `jit.util.traceir` pins an `IR_TNEW` with the bound size + 1 in the compiled
+  bounded loop and pins that a too-large bound still goes through
+  `lj_tab_new_ah`. Against the baseline binary the structural assertion fails
+  (no `TNEW`), while every correctness assertion passes.
+
+Same-runner A/B, baseline HEAD vs this build, `bench/run_bench.sh table.lua`
+with `RUNS=7`, baseline report then modified report in the same session:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| table/new_var | 17.675 | 0.509 | -97.1% |
+| table/new | 16.362 | 16.368 | +0.0% |
+| table/hash_sum | 32.608 | 32.381 | -0.7% |
+
+`table/new_var`'s checksum is unchanged (`180000300000`). A full-suite
+`RUNS=5` run with `--baseline` passes: 103 benchmarks, all checksums
+identical, all deltas inside the tolerance (largest positive +2.4% on
+`algorithms/sieve`, noise), `table/new_var` -97.1%, `table/new` -0.1%.
+`-jv` reports 32 traces / 0 aborts for `table.lua` before and after
+(`buffer.lua`'s intermittent "error thrown ... during recording" abort
+reproduces on the baseline as well). `-jdump=i` shows the `new_var` loop trace
+shrinking from 44 to 38 IR instructions: `CALLA lj_tab_new_ah` plus its
+`asize` bounds check and metatable guard become one sinkable `TNEW #9`
+allocation and one `ULE` range guard, so the whole table disappears when it
+does not escape.
+
+`./check.sh` passes: **42 regression files / 5,102 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).

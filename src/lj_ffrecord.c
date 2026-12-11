@@ -1528,6 +1528,56 @@ static void LJ_FASTCALL recff_table_concat(jit_State *J, RecordFFData *rd)
   UNUSED(rd);
 }
 
+/* Maximum array size for the guarded TNEW path of a variable-size table.new().
+** The bound is small enough to keep the over-allocation of the colocated array
+** part negligible, while still covering the usual small tables.
+*/
+#define RECFF_TNEW_MAXARR	8
+
+/* Try to derive a non-negative upper bound <= RECFF_TNEW_MAXARR for an integer
+** IR reference. This recognizes the range of the common `x & mask` and
+** `(x & mask) + ofs` idioms (a power-of-two modulo narrows to IR_BAND), so a
+** variable table.new() size can be turned into a sinkable IR_TNEW behind a
+** guard instead of an unsinkable call to lj_tab_new_ah.
+**
+** The bound is sound: a bitwise AND with a non-negative constant is in
+** [0, mask], and the adds are range-checked in 64 bits, so the emitted guard
+** only protects against a future IR shape this analysis does not understand.
+*/
+static int recff_tnew_bound(jit_State *J, IRRef ref, int32_t *bound)
+{
+  IRIns *ir = IR(ref);
+  if (ir->o == IR_KINT) {
+    if (ir->i < 0 || ir->i > RECFF_TNEW_MAXARR)
+      return 0;
+    *bound = ir->i;
+    return 1;
+  } else if (ir->o == IR_BAND) {
+    IRRef maskref = irref_isk(ir->op2) ? ir->op2 : ir->op1;
+    if (irref_isk(maskref)) {
+      int32_t mask = IR(maskref)->i;
+      if (mask >= 0 && mask <= RECFF_TNEW_MAXARR) {
+	*bound = mask;
+	return 1;
+      }
+    }
+  } else if (ir->o == IR_ADD || ir->o == IR_ADDOV) {
+    IRRef ofsref = irref_isk(ir->op2) ? ir->op2 : ir->op1;
+    if (irref_isk(ofsref)) {
+      int32_t ofs = IR(ofsref)->i, base;
+      IRRef baseref = (ofsref == ir->op2) ? ir->op1 : ir->op2;
+      if (ofs >= 0 && recff_tnew_bound(J, baseref, &base)) {
+	int64_t b = (int64_t)base + ofs;
+	if (b <= RECFF_TNEW_MAXARR) {
+	  *bound = (int32_t)b;
+	  return 1;
+	}
+      }
+    }
+  }
+  return 0;
+}
+
 static void LJ_FASTCALL recff_table_new(jit_State *J, RecordFFData *rd)
 {
   TRef tra = lj_opt_narrow_toint(J, J->base[0]);
@@ -1538,6 +1588,21 @@ static void LJ_FASTCALL recff_table_new(jit_State *J, RecordFFData *rd)
       uint32_t hbits = hsize2hbits(IR(tref_ref(trh))->i);
       a = a > 0 ? a+1 : 0;
       J->base[0] = emitir(IRTG(IR_TNEW, IRT_TAB), (uint32_t)a, hbits);
+      return;
+    }
+  } else if (tref_isk(trh) && IR(tref_ref(trh))->o == IR_KINT &&
+	     IR(tref_ref(trh))->i == 0) {
+    int32_t bound;
+    if (recff_tnew_bound(J, tref_ref(tra), &bound)) {
+      /* IR_TNEW needs a constant size. Allocating the upper bound is allowed:
+      ** table.new() only promises to pre-allocate at least the requested
+      ** number of slots, so the over-allocation is a pure hint. The guard
+      ** makes the trace exit to the interpreter for anything larger (or
+      ** negative), which keeps the fallback allocation exact.
+      */
+      emitir(IRTGI(IR_ULE), tra, lj_ir_kint(J, bound));
+      J->base[0] = emitir(IRTG(IR_TNEW, IRT_TAB),
+			  (uint32_t)bound + (bound != 0), 0);
       return;
     }
   }
