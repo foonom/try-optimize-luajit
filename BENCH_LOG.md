@@ -6893,3 +6893,58 @@ unmodified binary (largest: `table/new_var` +1.9%). `-jv` still reports
 `strops.lua`, and `-jdump=i` emits the same 278 IR lines for `string.lua`
 before and after: the change is a C-helper fast path, so trace shape is
 unchanged.
+
+## Phase 38: Fold `#` of Buffer Constructors (2026-12-11)
+
+`src/lj_opt_fold.c` had folds for `FLOAD str.len` of `KGC`, `SNEW` and
+`TOSTR CHAR`, but none for `IR_BUFSTR`. So `#string.rep(...)`,
+`#string.char(...)` and `#"a"..x` still built the complete string (buffer
+header, `lj_buf_putstr_rep`/`memcpy`, intern) in the interpreter/helper and in
+the trace, even when the only observation was its length. The new
+`FLOAD BUFSTR IRFL_STR_LEN` rule walks the construction chain backwards and,
+when every part has a known length, replaces the load with arithmetic:
+constant strings and single-`char` puts contribute a constant, `SNEW`
+contributes its length operand, nested `BUFSTR` recurses, and
+`lj_buf_putstr_rep` with a constant pattern contributes
+`max(rep, 0) * #pat`. A `rep <= LJ_MAX_STR / #pat` guard preserves the
+out-of-memory error for oversized repetitions. Anything with a
+runtime-dependent length (numeric formatting, `tostring`, non-constant
+patterns, user buffers) bails out via `NEXTFOLD`. Because the buffer ops are
+weak-mode IR, DCE then removes the whole allocation chain when the string is
+not otherwise used.
+
+### Verification
+
+New `test/regression/tests/test_buflen.lua` (40 assertions) checks content and
+length of `string.rep`/`string.char`/concat results against independent
+`table.concat` models over an exhaustive pattern/separator/repeat grid
+(including embedded NUL/0xff, empty patterns, zero/negative counts), pinned
+edge lengths, buffer reuse through the APPEND header, a content-observed loop
+that must keep the buffer, `tostring` chains that must not fold, JIT/
+interpreter parity, and that oversized repeats still raise from a compiled
+trace.
+
+`./check.sh` passes: **40 regression files / 5,010 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+Same-runner A/B, baseline HEAD vs this build, interleaved three rounds of
+`bench/run_bench.sh strfast.lua` with `RUNS=5` (medians of the three report
+medians):
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| strfast/rep | 41.17 | 1.12 | -97.3% |
+| strfast/rep_sep | 16.79 | 0.77 | -95.4% |
+| strfast/char | 29.45 | 28.56 | -3.0% |
+| strfast/sub | 32.80 | 32.23 | -1.7% (noise) |
+
+A full-suite `RUNS=9` run with `--baseline` reports `strfast/char` -4.6%,
+`strfast/rep` -97.3%, `strfast/rep_sep` -95.3% and `strfast/sub` +1.2%
+(inside the ±2% run-to-run spread); every other benchmark is within ±2.4% and
+all 103 checksums are identical. `-jv` still reports 13 traces / 0 aborts for
+`strfast.lua`. `-jdump=i` drops the `BUFHDR`/`CALLL`/`BUFSTR`/`FLOAD` chain
+from the `rep` and `rep_sep` loop traces (replaced by `MAX`/`MUL`/`ADD`
+arithmetic plus the overflow guard), shrinking trace 11 from 40 to 38 IR
+lines and trace 12 from 44 to 42; the `char` trace shrinks from 121 to 109
+lines because the now-constant length also constant-folds four `string.byte`
+bounds guards.

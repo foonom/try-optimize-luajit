@@ -2310,6 +2310,140 @@ LJFOLDF(fload_str_len_tostr)
   return NEXTFOLD;
 }
 
+/* Check whether the length of a string buffer construction chain is known.
+** Only chains rooted at an empty (RESET) buffer and built from puts of known
+** length qualify: constant strings, TOSTR of a char, SNEW with its length
+** operand, nested BUFSTR and lj_buf_putstr_rep() with a constant pattern.
+** APPEND headers continue the chain of the buffer they reuse. Anything else
+** (numeric formatting, append from a non-buffer, ...) has a length that is
+** only known at runtime and bails out.
+*/
+static int bufstr_len_known(jit_State *J, IRRef ref)
+{
+  for (;;) {
+    IRIns *ir = IR(ref);
+    if (irt_isphi(ir->t))
+      return 0;
+    if (ir->o == IR_BUFHDR) {
+      if (ir->op2 == IRBUFHDR_RESET)  /* Reached the empty base buffer. */
+	return 1;
+      if (ir->op2 == IRBUFHDR_APPEND) {  /* Continue the reused buffer. */
+	ref = ir->op1;
+	continue;
+      }
+      return 0;
+    }
+    if (ir->o == IR_BUFPUT) {
+      IRRef sref = ir->op2;
+      IRIns *s = IR(sref);
+      if (irt_isphi(s->t))
+	return 0;
+      if (irref_isk(sref)) {
+	if (!irt_isstr(s->t))
+	  return 0;
+      } else if (s->o == IR_TOSTR) {
+	if (s->op2 != IRTOSTR_CHAR)
+	  return 0;
+      } else if (s->o == IR_SNEW) {
+	if (!irt_isint(IR(s->op2)->t))
+	  return 0;
+      } else if (s->o == IR_BUFSTR) {
+	if (!bufstr_len_known(J, s->op1))
+	  return 0;
+      } else {
+	return 0;
+      }
+      ref = ir->op1;
+    } else if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_buf_putstr_rep) {
+      /* CARG(CARG(buf, pat), rep) for lj_buf_putstr_rep(sb, str, rep). */
+      IRIns *c2 = IR(ir->op1);
+      IRIns *c1 = IR(c2->op1);
+      if (c2->o != IR_CARG || c1->o != IR_CARG)
+	return 0;
+      if (!irref_isk(c1->op2) || !irt_isstr(IR(c1->op2)->t))
+	return 0;
+      if (!irt_isint(IR(c2->op2)->t))
+	return 0;
+      ref = c1->op1;
+    } else {
+      return 0;
+    }
+  }
+}
+
+/* Emit the (known) length of a validated buffer construction chain.
+** Constant parts accumulate in *klen, dynamic parts are summed in *acc.
+*/
+static void bufstr_len_emit(jit_State *J, IRRef ref,
+			    TRef *acc, int32_t *klen)
+{
+  for (;;) {
+    IRIns *ir = IR(ref);
+    if (ir->o == IR_BUFHDR) {
+      if (ir->op2 == IRBUFHDR_RESET)  /* Empty base buffer. */
+	break;
+      ref = ir->op1;  /* IRBUFHDR_APPEND: continue the reused buffer. */
+    } else if (ir->o == IR_BUFPUT) {
+      IRRef sref = ir->op2, prev = ir->op1;
+      IRIns *s = IR(sref);
+      if (irref_isk(sref)) {
+	*klen += (int32_t)ir_kstr(s)->len;
+      } else if (s->o == IR_TOSTR) {
+	*klen += 1;  /* IRTOSTR_CHAR */
+      } else if (s->o == IR_SNEW) {
+	TRef term = s->op2;
+	*acc = *acc ? emitir(IRTI(IR_ADD), *acc, term) : term;
+      } else {  /* Nested BUFSTR: its own chain has a known length. */
+	bufstr_len_emit(J, s->op1, acc, klen);
+      }
+      ref = prev;
+    } else {  /* lj_buf_putstr_rep() with a constant pattern. */
+      IRIns *c2 = IR(ir->op1);
+      IRIns *c1 = IR(c2->op1);
+      IRRef prev = c1->op1;
+      int32_t plen = (int32_t)ir_kstr(IR(c1->op2))->len;
+      if (plen > 0) {
+	IRRef cnt = c2->op2;
+	uint32_t maxrep = LJ_MAX_STR / (uint32_t)plen;
+	TRef term;
+	/* lj_buf_putstr_rep() errors out above LJ_MAX_STR: keep that behavior
+	** by guarding, so the interpreter handles the (rare) oversized case.
+	*/
+	emitir(IRTGI(IR_LE), cnt, lj_ir_kint(J, (int32_t)maxrep));
+	/* A non-positive repeat count appends nothing. */
+	term = emitir(IRTI(IR_MAX), cnt, lj_ir_kint(J, 0));
+	if (plen > 1)
+	  term = emitir(IRTI(IR_MUL), term, lj_ir_kint(J, plen));
+	*acc = *acc ? emitir(IRTI(IR_ADD), *acc, term) : term;
+      }
+      ref = prev;
+    }
+  }
+}
+
+LJFOLD(FLOAD BUFSTR IRFL_STR_LEN)
+LJFOLDF(fload_str_len_bufstr)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD)) {
+    IRRef ref;
+    PHIBARRIER(fleft);
+    ref = fleft->op1;
+    if (bufstr_len_known(J, ref)) {
+      TRef acc = 0;
+      int32_t klen = 0;
+      bufstr_len_emit(J, ref, &acc, &klen);
+      if (klen != 0) {
+	TRef kr = lj_ir_kint(J, klen);
+	acc = acc ? emitir(IRTI(IR_ADD), acc, kr) : kr;
+      }
+      if (!acc)
+	return INTFOLD(0);
+      return acc;
+    }
+  }
+  return NEXTFOLD;
+}
+
 LJFOLD(FLOAD any IRFL_SBUF_W)
 LJFOLD(FLOAD any IRFL_SBUF_E)
 LJFOLD(FLOAD any IRFL_SBUF_B)
