@@ -1412,6 +1412,29 @@ static TRef crec_arith_int64(jit_State *J, TRef *sp, CType **s, MMS mm)
       lj_ir_set(J, IRTG(op, dt), sp[0], sp[1]);
       J->postproc = LJ_POST_FIXGUARD;
       return TREF_TRUE;
+    } else if (mm == MM_mod) {
+      /* A % B == A - (A/B)*B, so reuse an earlier division by exactly the
+      ** same operands (common in code that splits a value into quotient and
+      ** remainder) instead of calling the modulo helper: one 64 bit division
+      ** less per iteration. The identity needs B != 0, so guard it and let
+      ** the interpreter compute the zero-divisor result on a side exit.
+      */
+      IRRef ref = J->cur.nins-1;
+      IRRef lim = J->cur.nins > REF_BASE+16 ? J->cur.nins-16 : REF_BASE;
+      while (ref >= lim) {
+	IRIns *ir = IR(ref);
+	if (ir->o == IR_DIV && irt_type(ir->t) == dt &&
+	    ir->op1 == tref_ref(sp[0]) && ir->op2 == tref_ref(sp[1]))
+	  break;
+	ref--;
+      }
+      if (ref >= lim) {
+	emitir(IRTG(IR_NE, dt), sp[1], lj_ir_kint64(J, 0));
+	tr = emitir(IRT(IR_SUB, dt), sp[0],
+		    emitir(IRT(IR_MUL, dt), TREF(ref, dt), sp[1]));
+      } else {
+	tr = emitir(IRT(IR_MOD, dt), sp[0], sp[1]);
+      }
     } else {
       tr = emitir(IRT(mm+(int)IR_ADD-(int)MM_add, dt), sp[0], sp[1]);
     }
