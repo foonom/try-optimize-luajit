@@ -66,6 +66,134 @@ h.eq(tab.reuse(1, 10), 55, "reuse of 1..10 is 55")
 h.eq(tab.reuse(2, 10), 110, "reuse of two rounds is 110")
 h.eq(tab.reuse(1, 10), 55, "reuse really clears each round (55, not 55 + 999)")
 
+-- table.concat coverage. The three drivers exercise the recorder's branches:
+-- concat_bounds narrows an explicit start/end (no IR_ALEN), concat_num formats
+-- double elements (digits(i) + 2 bytes each) with the default bounds, and
+-- concat_sepnum passes a numeric separator that the recorder converts with
+-- IR_TOSTR. The models below use plain integer arithmetic, never table.concat.
+local function digits(x)
+  local d = 1
+  while x >= 10 do x = math.floor(x / 10); d = d + 1 end
+  return d
+end
+
+-- sum(digits(i), i = 2 .. n - 1) + (n - 3) for n >= 3; empty otherwise.
+local function concat_bounds_model(rounds, n)
+  if n < 3 then return 0 end
+  local len = 0
+  for i = 2, n - 1 do len = len + digits(i) end
+  return rounds * (len + (n - 3))
+end
+
+-- sum(digits(i) + 2, i = 1 .. n) + (n - 1): every element is "i.5".
+local function concat_num_model(rounds, n)
+  if n < 1 then return 0 end
+  local len = 0
+  for i = 1, n do len = len + digits(i) + 2 end
+  return rounds * (len + (n - 1))
+end
+
+-- A one-byte numeric separator: sum(digits(i), i = 1 .. n) + (n - 1).
+local function concat_sepnum_model(rounds, n)
+  if n < 1 then return 0 end
+  local len = 0
+  for i = 1, n do len = len + digits(i) end
+  return rounds * (len + (n - 1))
+end
+
+h.eq(tab.concat_bounds(0, 10), 0, "concat_bounds with no rounds is 0")
+h.eq(tab.concat_bounds(1, 0), 0, "concat_bounds with no elements is 0")
+h.eq(tab.concat_bounds(1, 1), 0, "concat_bounds of a one-element table (empty window) is 0")
+h.eq(tab.concat_bounds(1, 2), 0, "concat_bounds of a two-element table (empty window) is 0")
+h.eq(tab.concat_bounds(1, 3), 1, "concat_bounds of three elements joins only #2")
+h.eq(tab.concat_bounds(1, 10), 15, "concat_bounds of 1..10 joins 2..9 (15 bytes)")
+h.eq(tab.concat_bounds(2, 10), 30, "concat_bounds of two rounds of 1..10 is 30")
+-- Joining the whole table would be sum(digits(1..10)) + 9 = 20 bytes, so this
+-- pins that both ends really are excluded.
+h.eq(tab.concat_bounds(1, 10), 15,
+  "concat_bounds excludes both ends (15), not the full table (20)")
+
+h.eq(tab.concat_num(0, 10), 0, "concat_num with no rounds is 0")
+h.eq(tab.concat_num(1, 0), 0, "concat_num with no elements is 0")
+h.eq(tab.concat_num(1, 1), 3, "concat_num of one element is \"1.5\" (3 bytes)")
+h.eq(tab.concat_num(1, 10), 40, "concat_num of 1..10 is 40 bytes")
+h.eq(tab.concat_num(2, 10), 80, "concat_num of two rounds of 1..10 is 80")
+-- The bare integer model would be 20 bytes, so the +2 per element pins the
+-- double (putfnum) element path rather than an integer-formatting rewrite.
+h.eq(tab.concat_num(1, 10), 40,
+  "concat_num formats doubles (40), not bare integers (20)")
+
+h.eq(tab.concat_sepnum(0, 10), 0, "concat_sepnum with no rounds is 0")
+h.eq(tab.concat_sepnum(1, 0), 0, "concat_sepnum with no elements is 0")
+h.eq(tab.concat_sepnum(1, 1), 1, "concat_sepnum of one element has no separator")
+h.eq(tab.concat_sepnum(1, 10), 20, "concat_sepnum of 1..10 is 20 bytes")
+h.eq(tab.concat_sepnum(2, 10), 40, "concat_sepnum of two rounds of 1..10 is 40")
+
+-- Cross-check a whole (rounds, n) grid against the three models.
+local concat_bounds_bad, concat_num_bad, concat_sepnum_bad = 0, 0, 0
+for rounds = 0, 5 do
+  for n = 0, 40 do
+    if tab.concat_bounds(rounds, n) ~= concat_bounds_model(rounds, n) then
+      concat_bounds_bad = concat_bounds_bad + 1
+    end
+    if tab.concat_num(rounds, n) ~= concat_num_model(rounds, n) then
+      concat_num_bad = concat_num_bad + 1
+    end
+    if tab.concat_sepnum(rounds, n) ~= concat_sepnum_model(rounds, n) then
+      concat_sepnum_bad = concat_sepnum_bad + 1
+    end
+  end
+end
+h.eq(concat_bounds_bad, 0, "concat_bounds matches its digit model on a 0..5 x 0..40 grid")
+h.eq(concat_num_bad, 0, "concat_num matches its digit model on a 0..5 x 0..40 grid")
+h.eq(concat_sepnum_bad, 0, "concat_sepnum matches its digit model on a 0..5 x 0..40 grid")
+
+-- 60 rounds is above the hot-loop threshold, so these really compare the
+-- compiled concat lowering against the interpreter (a 3-round call would leave
+-- the concat loop interpreted and still pass).
+h.eq(h.jit_consistent(tab.concat_bounds, "concat_bounds", 60, 200), 41100,
+  "concat_bounds of 60 rounds x 200: JIT result matches the interpreter")
+h.eq(h.jit_consistent(tab.concat_num, "concat_num", 60, 200), 65460,
+  "concat_num of 60 rounds x 200: JIT result matches the interpreter")
+h.eq(h.jit_consistent(tab.concat_sepnum, "concat_sepnum", 60, 200), 41460,
+  "concat_sepnum of 60 rounds x 200: JIT result matches the interpreter")
+
+-- The three drivers must really call table.concat with the recorded arguments.
+-- A manual join (or a cached local copy of the library function) returns the
+-- same lengths, so only the call observations can catch those rewrites.
+local real_concat = table.concat
+local concat_calls, concat_args = 0, {}
+table.concat = function(t, sep, i, e)
+  concat_calls = concat_calls + 1
+  concat_args[concat_calls] = {sep = sep, i = i, e = e}
+  return real_concat(t, sep, i, e)
+end
+h.eq(tab.concat_bounds(2, 10), 30,
+  "concat_bounds's result is unchanged when table.concat is wrapped")
+h.eq(concat_calls, 2, "concat_bounds calls table.concat once per round")
+h.eq(concat_args[1].sep, ",", "concat_bounds passes a comma separator")
+h.eq(concat_args[1].i, 2, "concat_bounds passes the explicit start 2")
+h.eq(concat_args[1].e, 9, "concat_bounds passes the explicit end n - 1")
+concat_calls, concat_args = 0, {}
+h.eq(tab.concat_num(2, 10), 80,
+  "concat_num's result is unchanged when table.concat is wrapped")
+h.eq(concat_calls, 2, "concat_num calls table.concat once per round")
+h.eq(concat_args[1].sep, ",", "concat_num passes a comma separator")
+h.eq(concat_args[1].i, nil, "concat_num uses the default start")
+h.eq(concat_args[1].e, nil, "concat_num uses the default end")
+concat_calls, concat_args = 0, {}
+h.eq(tab.concat_sepnum(3, 10), 60,
+  "concat_sepnum's result is unchanged when table.concat is wrapped")
+h.eq(concat_calls, 3, "concat_sepnum calls table.concat once per round")
+h.eq(type(concat_args[1].sep), "number",
+  "concat_sepnum passes a numeric separator (the IR_TOSTR branch)")
+h.eq(concat_args[1].sep, 1, "concat_sepnum's first separator is 1")
+h.eq(concat_args[2].sep, 0, "concat_sepnum's second separator is 0")
+h.eq(concat_args[3].sep, 1, "concat_sepnum rotates the separator")
+table.concat = real_concat
+h.eq(tab.concat_sepnum(1, 10), 20,
+  "concat_sepnum still joins correctly after table.concat is restored")
+
 -- Cross-check a whole (rounds, n) grid against closed forms instead of another
 -- copy of the same loops:
 --   array_sum / hash_sum: rounds * n * (n + 1) / 2
@@ -196,5 +324,8 @@ h.assert_traced(function() return tab.insert_remove(5, 300) end, "insert_remove"
 h.assert_traced(function() return tab.new(5, 2000) end, "new")
 h.assert_traced(function() return tab.new_var(5, 2000) end, "new_var")
 h.assert_traced(function() return tab.reuse(20, 2000) end, "reuse")
+h.assert_traced(function() return tab.concat_bounds(60, 200) end, "concat_bounds")
+h.assert_traced(function() return tab.concat_num(60, 200) end, "concat_num")
+h.assert_traced(function() return tab.concat_sepnum(60, 200) end, "concat_sepnum")
 
 h.done()

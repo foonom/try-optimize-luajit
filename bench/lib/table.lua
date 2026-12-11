@@ -100,6 +100,55 @@ function M.new_var(rounds, n)
   return s
 end
 
+-- Joins a window of an integer array with a string separator. The explicit
+-- start (2) and end (n - 1) exercise recff_table_concat's narrowed bounds: the
+-- recorder converts both to int IR instead of reading the array length, so the
+-- trace contains no IR_ALEN. The elements are integers, which lj_buf_puttab
+-- formats with lj_strfmt_wint (a table of strings would use the copy path
+-- instead). For n < 3 the window is empty and the result is "". Each round's
+-- length is sum(digits(i), i = 2 .. n - 1) + (n - 3).
+function M.concat_bounds(rounds, n)
+  local t = {}
+  for i = 1, n do t[i] = i end
+  local s = 0
+  for _ = 1, rounds do
+    s = s + #table.concat(t, ",", 2, n - 1)
+  end
+  return s
+end
+
+-- Joins a dense array of half-integers with a string separator and the default
+-- bounds (no explicit start/end, so the recorder emits IR_ALEN for the end).
+-- The elements are doubles, so lj_buf_puttab takes its lj_strfmt_putfnum
+-- branch rather than the int branch. A value i + 0.5 always prints as
+-- digits(i) + 2 bytes ("1.5" ... "19999.5"), so each round is
+-- sum(digits(i) + 2, i = 1 .. n) + (n - 1).
+function M.concat_num(rounds, n)
+  local t = {}
+  for i = 1, n do t[i] = i + 0.5 end
+  local s = 0
+  for _ = 1, rounds do
+    s = s + #table.concat(t, ",")
+  end
+  return s
+end
+
+-- Passes a *number* as the separator and rotates it (1, 0, 1, ...). The
+-- interpreter converts it with lj_lib_checkstr; the recorder lowers that to
+-- IR_TOSTR on the argument before the lj_buf_puttab call, which the constant
+-- path in this recorder (`sep` pulled from IR) cannot exercise. Both separators
+-- are one byte, so each round is sum(digits(i), i = 1 .. n) + (n - 1), the
+-- same as a one-byte string separator.
+function M.concat_sepnum(rounds, n)
+  local t = {}
+  for i = 1, n do t[i] = i end
+  local s = 0
+  for r = 1, rounds do
+    s = s + #table.concat(t, r % 2)
+  end
+  return s
+end
+
 -- Reuses one pre-sized table and clears it at every round boundary, which is
 -- the idiom table.new/table.clear exist for. The sentinel `t[n + 1] = 999` is
 -- stored once, outside the loop: if table.clear runs, the read after it is nil

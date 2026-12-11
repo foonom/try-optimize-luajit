@@ -5384,3 +5384,157 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 27: table.concat Recorder Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+`table.concat` is recorded by `recff_table_concat` in `src/lj_ffrecord.c`: it
+narrows the optional start/end, gets the end from `IR_ALEN` when it is omitted,
+formats a numeric separator with `lj_ir_tostr`, and lowers the join to
+`IRCALL lj_buf_puttab` plus `IR_BUFSTR`. The only existing workload
+(`string/concat`) passed a table of **strings** with **default** bounds and a
+string separator, so three recorder branches were never timed or
+trace-checked:
+
+| Branch | Existing coverage | New coverage |
+| --- | --- | --- |
+| explicit `i`/`e` narrowed to int IR (no `IR_ALEN`) | none | `concat_bounds` |
+| integer elements (`lj_strfmt_wint`) / double elements (`lj_strfmt_putfnum`) | strings only (copy path) | `concat_bounds` / `concat_num` |
+| numeric separator lowered with `IR_TOSTR` | string separator only | `concat_sepnum` |
+| empty window (`i > e`) | none | `concat_bounds` for `n <= 2` |
+
+`lj_buf_puttab`'s element conversion is inside the C call, so none of this is
+visible in a checksum that only uses strings; a regression to the string copy
+path, a missing bounds guard or a dropped separator conversion would have
+passed the suite silently.
+
+### New workloads in `bench/lib/table.lua` and `bench/table.lua`
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `table/concat_bounds` | 80 x 20000: integers joined with `","`, explicit window `2 .. n-1` | 8710800 | `rounds * (sum(digits(i), 2..n-1) + n-3)` |
+| `table/concat_num` | 60 x 20000: `i + 0.5` doubles joined with `","`, default bounds | 8933580 | `rounds * (sum(digits(i) + 2, 1..n) + n-1)` |
+| `table/concat_sepnum` | 80 x 20000: integers joined with numeric separator `r % 2` | 8711440 | `rounds * (sum(digits(i), 1..n) + n-1)` |
+
+The three checksums are distinct even though two of them share a byte model:
+`bounds` leaves out the first and last element (one digit less and two fewer
+separators than `sepnum`), which is exactly the 240-byte difference
+(`80 * 3`) between 8710800 and 8711440. The `concat_num` total is larger
+because every element prints as `digits(i) + 2` bytes (`"1.5"`,
+`"19999.5"`), which is pinned at `concat_num(1, 10) = 40` versus the
+bare-integer 20. The rounds counts are 80/60/80 because the rounds loop itself
+must cross the hot-loop threshold (56): an earlier 45-round `concat_num` was
+never compiled and recorded no trace at all.
+
+### `-jdump=i` evidence
+
+The three record-time shapes are visible in the compiled loops:
+
+```
+concat_bounds   CONV 0017 int.num          ; n converted to int
+                ADD  0020 -1               ; explicit end = n - 1
+                CALLL lj_buf_puttab (hdr, tab, ",", +2, 0021)
+concat_num      ALEN 0016 nil              ; default end
+                CALLL lj_buf_puttab (hdr, tab, ",", +1, <ALEN>)
+concat_sepnum   BAND 0003 +1               ; numeric separator r % 2
+                TOSTR 0017 INT             ; IR_TOSTR on the separator
+                ALEN 0016 nil
+                CALLL lj_buf_puttab (hdr, tab, <TOSTR>, +1, <ALEN>)
+```
+
+`concat_bounds` contains no `ALEN` at all (both bounds are argument-derived),
+while the other two read the array length. All three are followed by
+`IR_BUFSTR`, so the allocation is inside the trace.
+
+### Trace shape: 32 traces / 16 root loops / 0 aborts in 15/15 processes
+
+Each driver records its array builder loop and its rounds loop as root loops,
+plus one side trace, so the file moves from 23 traces / 10 root loops to
+**32 traces / 16 root loops / 0 aborts**. The count was 32 (and 16 root loops)
+in 15/15 fresh `-jv` processes, so the gate pins both exactly; a concat driver
+that stopped being recorded would come in under, and a driver that started
+needing an interpreted fallback would change the total.
+
+### New coverage in `test/regression/tests/test_table.lua` (81 -> 129 assertions)
+
+* Pinned values and edges: `concat_bounds(1, 10) = 15` (the full table would be
+  20, which pins that both ends are excluded), an empty window for `n <= 2`,
+  `concat_num(1, 1) = 3` for `"1.5"`, `concat_num(1, 10) = 40` rather than the
+  bare-integer 20, and `concat_sepnum(1, 10) = 20`.
+* A `rounds = 0..5` x `n = 0..40` grid for all three drivers against models
+  built from a local `digits()` helper — the models never call `table.concat`.
+* JIT/interpreter parity at **60 x 200** (not a small round count): 60 rounds
+  is above the hot-loop threshold, so this really compares the compiled
+  lowering against the interpreter instead of two interpreted calls. Expected
+  41100 / 65460 / 41460.
+* `assert_traced` for all three drivers.
+* Dispatch assertions with a wrapper around `table.concat`: one call per round;
+  `sep = ","` with `i = 2`, `e = n - 1` for `concat_bounds`; `sep = ","` with
+  `i = nil`, `e = nil` for `concat_num`; and a **numeric** separator that
+  alternates 1, 0, 1 for `concat_sepnum`. The last two catch rewrites whose
+  checksum is identical.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `concat_bounds` end `n - 1` -> `n` | `concat_bounds(1, 2) = 0` (returns 1) and the grid |
+| `concat_num` elements `i + 0.5` -> `i` | `concat_num(1, 10) = 40` (returns 20) |
+| `concat_sepnum` separator `r % 2` -> `","` (same checksum) | "passes a numeric separator" (`number` -> `string`) |
+| `concat_bounds` separator `","` -> `";"` (same checksum) | "passes a comma separator" |
+| `concat_num` explicit `1, n` bounds (same checksum) | "uses the default start/end" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **ten** `table.lua` benchmarks, raises the trace ceiling from 30 to 36,
+and moves the exact shape from "10 root loops / 23 traces" to "16 root loops /
+32 traces" (242 -> 245 assertions). The trace growth is entirely the three new
+build+concat root pairs plus one side trace each.
+
+### Host note
+
+This host's absolute numbers differ from the Phase 17 recording for the
+pre-existing rows (`table/alloc_sum` 37.3 -> 20.8 ms, `table/hash_sum`
+44.6 -> 36.8 ms, `table/new` 18.7 -> 10.4 ms, `table/new_var`
+27.1 -> 19.7 ms), so the appended report is filtered to `table.lua` to avoid
+rewriting the other 82 rows. Checksums and trace counts are host-independent
+and are what the gate enforces. Medians over three filtered 5-sample reports:
+`concat_bounds` 23.355/23.218/23.322 ms, `concat_num`
+28.528/28.500/28.670 ms, `concat_sepnum` 23.342/23.275/23.341 ms.
+
+### Verification
+
+`./check.sh` passes: **34 regression files / 1915 assertions** (was 34 / 1864;
+`test_table.lua` 81 -> 129, `test_bench_suite.lua` 242 -> 245), unit suite
+101, external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:16:51Z)
+
+LuaJIT: `LuaJIT 2.1.1796951298 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| table/alloc_sum | 20.802 | 2000040000000 |
+| table/array_sum | 16.989 | 200010000000 |
+| table/concat_bounds | 23.341 | 8710800 |
+| table/concat_num | 28.455 | 8933580 |
+| table/concat_sepnum | 23.356 | 8711440 |
+| table/hash_sum | 36.778 | 800400000 |
+| table/insert_remove | 26.777 | 360018000200000 |
+| table/new | 10.430 | 200000010000000 |
+| table/new_var | 19.697 | 180000300000 |
+| table/reuse | 22.798 | 14403600000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| table.lua | 32 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

@@ -63,10 +63,12 @@
 --     loop and the ffi.string copy loop, so none of the three FFI paths can
 --     silently become an interpreted C call,
 --   * the table family records a root loop trace for every workload loop,
---     including the table.insert push and table.remove drain loops, so the
---     table-library fast function and the traced library function cannot
---     silently become interpreted, and pins the exact trace total so the side
---     trace carrying table.clear and its stale-sentinel read cannot disappear,
+--     including the table.insert push and table.remove drain loops and the
+--     three table.concat drivers (explicit integer window, double elements,
+--     numeric separator), so the table-library fast functions and the traced
+--     library function cannot silently become interpreted, and pins the exact
+--     trace total so the side trace carrying table.clear and its
+--     stale-sentinel read cannot disappear,
 --   * the raw table-access family records both of its flat loops as root
 --     traces (the array builder and the rawget/rawset round trip, the array
 --     builder and the rawequal walk) and nothing else at root level, so a
@@ -194,6 +196,9 @@ local EXPECTED = {
   ["string/format"] = "3866680",
   ["table/alloc_sum"] = "2000040000000",
   ["table/array_sum"] = "200010000000",
+  ["table/concat_bounds"] = "8710800",
+  ["table/concat_num"] = "8933580",
+  ["table/concat_sepnum"] = "8711440",
   ["table/hash_sum"] = "800400000",
   ["table/insert_remove"] = "360018000200000",
   ["table/new"] = "200000010000000",
@@ -225,7 +230,7 @@ local FILES = {
   ["strfast.lua"] = { benchmarks = 7, trace_limit = 18 },
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
-  ["table.lua"] = { benchmarks = 7, trace_limit = 30 },
+  ["table.lua"] = { benchmarks = 10, trace_limit = 36 },
   ["unpack.lua"] = { benchmarks = 2, trace_limit = 8 },
 }
 
@@ -484,17 +489,21 @@ for _, path in ipairs(files) do
       -- and their load loop), alloc_sum one, insert_remove two (the
       -- table.insert push loop and the table.remove drain loop), and the three
       -- table.new/table.clear workloads one each (table/new, table/new_var,
-      -- table/reuse), so a rewrite that stops tracing one of them comes in
-      -- under 10. The insert/remove pair is the point for the library paths:
-      -- without it the fast-function push and the traced Lua library function
-      -- would be untimed. The reuse driver's table.clear call and its stale
-      -- sentinel read record as a side trace, which is why the exact total (23)
-      -- is pinned as well: a clear that stopped being recorded would take the
-      -- side trace with it even if the checksum still passed.
-      h.eq(jv.loop_roots(out, "table.lua:"), 10,
+      -- table/reuse). The three table.concat drivers (explicit integer window,
+      -- double elements with default bounds, numeric separator) each add two
+      -- root loops (their array builder and the concat loop) plus one side
+      -- trace, so the file has sixteen root loops. The insert/remove pair is
+      -- the point for the library paths: without it the fast-function push and
+      -- the traced Lua library function would be untimed. The reuse driver's
+      -- table.clear call and its stale sentinel read record as a side trace,
+      -- which is why the exact total (32) is pinned as well: a clear that
+      -- stopped being recorded would take the side trace with it even if the
+      -- checksum still passed, and a concat driver that fell back to an
+      -- interpreted call or lost its builder trace changes the count too.
+      h.eq(jv.loop_roots(out, "table.lua:"), 16,
         base .. ": each table workload loop records a root loop trace")
-      h.eq(traces, 23,
-        base .. ": the table workloads record ten root loops and thirteen side traces")
+      h.eq(traces, 32,
+        base .. ": the table workloads record sixteen root loops and sixteen other traces")
     end
     if base == "closure.lua" then
       -- The flat upvalue loop, the array builder and the iterator for-in each
