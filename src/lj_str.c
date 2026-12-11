@@ -310,6 +310,31 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   return s;  /* Return newly interned string. */
 }
 
+/* Compare two short strings of equal length (<= 12 bytes) without a libc
+** call. Overlapping loads cover the whole string, and no load reads past
+** either end, so this is also safe for non-interned input buffers.
+*/
+static LJ_AINLINE int str_streq_short(const char *a, const char *b, MSize len)
+{
+  if (LJ_LIKELY(len >= 4)) {
+    MSize n = len - 4;
+    if (lj_getu32(a) != lj_getu32(b) ||
+	lj_getu32(a+n) != lj_getu32(b+n))
+      return 0;
+    if (len > 8) {
+      MSize m = (len >> 1) - 2;
+      if (lj_getu32(a+m) != lj_getu32(b+m))
+	return 0;
+    }
+    return 1;
+  } else if (len >= 2) {
+    return lj_getu16(a) == lj_getu16(b) &&
+	   lj_getu16(a+len-2) == lj_getu16(b+len-2);
+  } else {
+    return len == 0 || *a == *b;
+  }
+}
+
 /* Intern a string and return string object. */
 GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 {
@@ -331,7 +356,8 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
     while (o != NULL) {
       GCstr *sx = gco2str(o);
       if (sx->hash == hash && sx->len == len) {
-	if (memcmp(str, strdata(sx), len) == 0) {
+	if ((len <= 12 ? str_streq_short(str, strdata(sx), len) :
+			 memcmp(str, strdata(sx), len) == 0)) {
 	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
 	  return sx;  /* Return existing string. */
 	}

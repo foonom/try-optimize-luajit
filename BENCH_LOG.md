@@ -6839,3 +6839,57 @@ the input with `string.rep`; `rep`/`rep_sep` time the helper directly. All
 `-jdump=i` emits the same 699 IR instruction lines before and after (only
 hash-slot annotations and the timing lines differ). The change is inside a C
 helper, so the IR and trace shape are unchanged.
+
+## Phase 37: Inline Short-String Interning Compare (2026-12-11)
+
+`src/lj_str.c:lj_str_new` probes the intern table, and on a hash+length match
+it called `memcmp()` to confirm the bytes. That is the dominant path for the
+`table/hash_sum` keys (`"k"..i`), `string/concat` items (`"item"..i`),
+`string.lower/upper/reverse` results, `tostring()` numbers and
+`string.char`/`fmt.char` strings: all are 1-12 bytes, so nearly every intern
+lookup was a libc call for at most three words. For `len <= 12` the compare
+is now fully inline: two (or, for 9..12 bytes, three) overlapping 32-bit
+loads, a 16-bit pair for 2-3 bytes and a byte compare for 0-1 bytes. The loads
+stay inside `[0, len)`, so this is also safe for non-interned input buffers;
+longer strings keep `memcmp`.
+
+### Verification
+
+New `test/regression/tests/test_strintern.lua` (2,647 assertions) builds
+fresh strings for every length 0..40, checks equal content built through a
+different buffer interns to one table key, flips every single byte of every
+length and asserts it stays a distinct key, covers embedded/trailing NUL
+bytes, and stops the GC to prove 20,000 repeated internships of an equal
+1/2/3/4/8/9/12/13-byte string allocate nothing (a compare that returned false
+would grow the heap). It also checks a hot interning loop against a model and
+JIT/interpreter parity. An offline ASan/UBSan harness compared the inline
+compare against `memcmp` on 3.25M random and single-byte-difference cases plus
+exhaustive 1- and 2-byte values; no mismatch and no out-of-bounds read.
+Mutation check: making the `len >= 4` path always return 0 breaks keyword
+interning immediately (the parser can no longer recognize `local`).
+
+`./check.sh` passes: **39 regression files / 4970 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+Same-runner A/B, baseline HEAD vs this build, both installed at equal-length
+paths and run interleaved (5 rounds of `run_bench.sh` with `RUNS=9`; medians
+of the five report medians):
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| string/concat | 25.255 | 23.030 | -8.8% |
+| table/hash_sum | 47.901 | 45.435 | -5.2% |
+| strops/reverse | 26.884 | 25.115 | -6.6% |
+| strops/lower | 27.882 | 26.846 | -3.7% |
+| strops/upper | 27.931 | 26.896 | -3.7% |
+| fmt/char | 27.769 | 26.850 | -3.3% |
+
+A 3-round full-suite run (`RUNS=5`) also measured `strfast/char` -3.3%,
+`strfast/rep` -2.1%, `strfast/rep_sep` -1.5%, `pattern/gsub` -4.5% and
+`buffer/set` -5.2%; all 103 checksums are identical, and no benchmark was
+slower than the ±2% run-to-run spread measured between two copies of the
+unmodified binary (largest: `table/new_var` +1.9%). `-jv` still reports
+32/0 traces/aborts for `table.lua`, 8/0 for `string.lua` and 3/0 for
+`strops.lua`, and `-jdump=i` emits the same 278 IR lines for `string.lua`
+before and after: the change is a C-helper fast path, so trace shape is
+unchanged.
