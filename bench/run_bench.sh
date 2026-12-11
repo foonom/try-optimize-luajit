@@ -68,11 +68,21 @@ if ! awk -v s="$slack" 'BEGIN { exit !(s + 0 >= 0) }'; then
 fi
 
 # The jit.* diagnostic modules live in src/jit, which is not on the default
-# package.path of a freshly built tree.
+# package.path of a freshly built tree. Their vmdef.lua is generated per build
+# and asserts the version of the interpreter that generated it, so the modules
+# must come from the directory of the binary being run: an overridden LUAJIT is
+# then diagnosed with its own modules instead of failing (or, worse, mixing)
+# against this tree's. A bare command or a binary with no sibling jit/
+# directory falls back to this tree's src/.
+bin_dir="$(dirname "$luajit")"
+jit_dir="$root/src"
+if [ -f "$bin_dir/jit/vmdef.lua" ]; then
+  jit_dir="$(cd "$bin_dir" && pwd)"
+fi
 if [ -n "${LUA_PATH:-}" ]; then
-  export LUA_PATH="$root/src/?.lua;$LUA_PATH;;"
+  export LUA_PATH="$jit_dir/?.lua;$LUA_PATH;;"
 else
-  export LUA_PATH="$root/src/?.lua;;"
+  export LUA_PATH="$jit_dir/?.lua;;"
 fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/luajit-bench.XXXXXX")"

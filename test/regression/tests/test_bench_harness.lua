@@ -242,6 +242,64 @@ h.ok(tol_status ~= 0, "zero tolerance is rejected")
 h.ok(tol_out:find("BASELINE_TOLERANCE must be a positive number", 1, true) ~= nil,
   "invalid tolerance is explained")
 
+-- The jit.* diagnostic modules are generated per build and vmdef.lua asserts
+-- the version of the interpreter that generated it. An overridden LUAJIT must
+-- therefore be diagnosed with the jit/ directory next to it; before this was
+-- pinned, the script always loaded this tree's modules and an external build
+-- failed with "LuaJIT core/library version mismatch" (or, if the versions
+-- happened to match, silently dumped this tree's bytecode names).
+local cwd
+do
+  local pipe = assert(io.popen("pwd"), "cannot determine working directory")
+  cwd = pipe:read("*l")
+  pipe:close()
+end
+
+local function absolute(path)
+  if path:sub(1, 1) == "/" then return path end
+  return cwd .. "/" .. (path:gsub("^%./", ""))
+end
+
+local override_base = os.tmpname()
+os.remove(override_base)
+assert(os.execute("mkdir -p " .. sh_quote(override_base)) == 0,
+  "cannot create temp dir")
+
+-- A binary in a directory without jit/ keeps working: the script falls back to
+-- this tree's modules (the historical behaviour).
+local plain_dir = override_base .. "/plain"
+assert(os.execute("mkdir -p " .. sh_quote(plain_dir)) == 0,
+  "cannot create fixture dir")
+assert(os.execute("ln -s " .. sh_quote(absolute(exe)) .. " " ..
+  sh_quote(plain_dir .. "/luajit")) == 0, "cannot link the interpreter")
+local plain_status, plain_out = run("1", { "algorithms.lua" },
+  { "LUAJIT=" .. plain_dir .. "/luajit" })
+h.eq(plain_status, 0, "a sibling-less binary falls back to this tree's jit modules")
+h.ok(plain_out:find("| algorithms/fib |", 1, true) ~= nil,
+  "fallback run still reports benchmark rows")
+
+-- A sibling jit/ directory is authoritative: with a vmdef.lua that raises,
+-- `-jv` cannot run. If the script ignored the override's directory and reached
+-- for this tree's modules, the run would succeed instead.
+local broken_dir = override_base .. "/broken"
+assert(os.execute("mkdir -p " .. sh_quote(broken_dir .. "/jit")) == 0,
+  "cannot create fixture jit dir")
+assert(os.execute("cp -r " .. sh_quote(root .. "/src/jit/.") .. " " ..
+  sh_quote(broken_dir .. "/jit")) == 0, "cannot populate the fixture jit dir")
+write_file(broken_dir .. "/jit/vmdef.lua",
+  'error("bench harness fixture jit used")\n')
+assert(os.execute("ln -s " .. sh_quote(absolute(exe)) .. " " ..
+  sh_quote(broken_dir .. "/luajit")) == 0, "cannot link the interpreter")
+local broken_status, broken_out = run("1", { "algorithms.lua" },
+  { "LUAJIT=" .. broken_dir .. "/luajit" })
+h.ok(broken_status ~= 0,
+  "the overridden binary's own jit modules are used, not this tree's")
+h.ok(broken_out:find("not executable", 1, true) == nil,
+  "the override fixture itself is executable")
+h.ok(broken_out:find("## Benchmark results", 1, true) == nil,
+  "a failed -jv run reports no benchmark table")
+os.execute("rm -rf " .. sh_quote(override_base))
+
 -- Negative runs: a misspelled filter must fail loudly and list the choices,
 -- and an invalid RUNS must not reach the timing loop.
 local bad_status, bad_out = run("1", { "does_not_exist.lua" })

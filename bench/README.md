@@ -13,7 +13,9 @@ RUNS=10 ./bench/run_bench.sh          # more samples
 ```
 
 The script runs every `bench/*.lua` file with the freshly built `src/luajit`
-(override with `LUAJIT=/path/to/luajit`). Positional arguments select a subset
+(override with `LUAJIT=/path/to/luajit`; `-jv` then loads the version-matched
+`jit/` modules that sit next to that binary, e.g. `LUAJIT=/other/build/src/luajit`
+uses `/other/build/src/jit/`). Positional arguments select a subset
 by file name (`algorithms.lua`, `bench/algorithms.lua`); an unknown name is an
 error instead of a silent full run, which keeps single-file iteration honest.
 The script also performs one `-jv` run per selected file to count successful
