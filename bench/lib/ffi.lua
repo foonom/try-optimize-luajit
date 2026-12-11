@@ -27,7 +27,12 @@
 --   * fill_unroll fills 128 bytes (again the unroll limit) with i % 253 + 1 and
 --     reads a byte back,
 --   * fill_big fills 4096 bytes (one memset call, past the unroll limit) and
---     reads a byte back.
+--     reads a byte back,
+--   * xof_sum calls ffi.sizeof, ffi.alignof, ffi.offsetof and ffi.sizeof again,
+--     which the recorder folds to record-time constants,
+--   * kind_sum calls ffi.istype/ffi.abi (folded to constants) and
+--     ffi.sizeof(ffi.typeof(...)), where ffi.typeof emits the ctype cdata in
+--     the trace and the sizeof folds back to a constant.
 --
 -- The cdef lives here as well, so the test gets the same struct layout and the
 -- same C symbol declaration as the benchmark.
@@ -185,6 +190,45 @@ function M.fill_big(n)
   for i = 1, n do
     ffi.fill(dst, 4096, i % 253 + 1)
     s = s + dst[i % 4096]
+  end
+  return s
+end
+
+-- ffi.sizeof / ffi.alignof / ffi.offsetof: recff_ffi_xof resolves all three at
+-- record time and emits no IR for the arguments, so every call is a constant
+-- fold (LJ_POST_FIXCONST). bench_pair is { int32_t x, y } (size 8, alignment 4,
+-- offsetof("y") = 4) and bench_point is { double x, y } (size 16), so one step
+-- adds 8 + 4 + 4 + 16 = 32.
+function M.xof_sum(rounds, n)
+  local s = 0
+  for _ = 1, rounds do
+    for _ = 1, n do
+      s = s + ffi.sizeof("bench_pair") + ffi.alignof("bench_pair") +
+          ffi.offsetof("bench_pair", "y") + ffi.sizeof("bench_point")
+    end
+  end
+  return s
+end
+
+-- ffi.istype / ffi.abi / ffi.typeof: a matching cdata is folded to true and a
+-- non-cdata to false (LJ_POST_FIXBOOL), ffi.abi("bogus") is folded to false
+-- behind an EQ guard on the ABI string, and ffi.typeof emits the ctype cdata
+-- (IR_CNEWI) whose ffi.sizeof folds back to 8. One step therefore adds
+-- 1 + 0 + 0 + 8 = 9. The two probe values stay reachable as M.kind_pair and
+-- M.kind_tab so a test can change which branch fires.
+M.kind_pair = ffi.new("bench_pair")
+M.kind_tab = {}
+
+function M.kind_sum(rounds, n)
+  local s = 0
+  for _ = 1, rounds do
+    for _ = 1, n do
+      local ok = ffi.istype("bench_pair", M.kind_pair)
+      local no = ffi.istype("bench_pair", M.kind_tab)
+      local ab = ffi.abi("bogus")
+      local sz = ffi.sizeof(ffi.typeof(M.kind_pair))
+      s = s + (ok and 1 or 0) + (no and 1 or 0) + (ab and 1 or 0) + sz
+    end
   end
   return s
 end

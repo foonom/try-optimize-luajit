@@ -6113,3 +6113,110 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 32: FFI Reflection & Constant-Fold Recorders (2026-12-11)
+
+The FFI family timed struct access, `ffi.C` calls, `ffi.cast`/`ffi.new`/
+`ffi.string` and the `ffi.copy`/`ffi.fill` memory moves, so the remaining
+`src/lj_crecord.c` library recorders — `ffi.sizeof`/`ffi.alignof`/
+`ffi.offsetof` (`recff_ffi_xof`, `LJ_POST_FIXCONST`), `ffi.istype`/`ffi.abi`
+(`LJ_POST_FIXBOOL`) and `ffi.typeof` (`IR_CNEWI` ctype cdata) — were untimed
+and trace-unchecked. Those are the calls reflection/serialization code makes
+in a loop, and each has a distinct shape: a complete record-time constant fold
+with no IR for the arguments, a boolean fold behind an `EQ` guard on the
+string argument, and a runtime ctype cdata that another recorder consumes.
+
+**Added** (in `bench/lib/ffi.lua`, used by `bench/ffi.lua`):
+
+* `M.xof_sum(rounds, n)` — `ffi.sizeof("bench_pair") + ffi.alignof("bench_pair")
+  + ffi.offsetof("bench_pair", "y") + ffi.sizeof("bench_point")` per step. The
+  struct layout is pinned in the test (size 8, alignment 4, offset 4, point 16),
+  so one step adds 32; `ffi/xof` is 300 x 20000 and checksums **192000000**.
+* `M.kind_sum(rounds, n)` — `ffi.istype("bench_pair", pair)` (true),
+  `ffi.istype("bench_pair", {})` (false), `ffi.abi("bogus")` (false) and
+  `ffi.sizeof(ffi.typeof(pair))` (8) per step, i.e. 9 per step; `ffi/typeof`
+  is 300 x 20000 and checksums **54000000**. The two probes are exposed as
+  `M.kind_pair`/`M.kind_tab`, so the test can prove the drivers read them.
+
+`-jdump=i` confirms the recorders rather than an interpreted call:
+`HREFK "sizeof"`/`fun EQ ffi.sizeof`, `HREFK "alignof"`/`fun EQ
+ffi.alignof` and `HREFK "offsetof"`/`fun EQ ffi.offsetof` for `xof_sum`;
+`HREFK "istype"`/`fun EQ ffi.istype` (twice), `HREFK "abi"`/`fun EQ
+ffi.abi`, and `HREFK "typeof"`/`fun EQ ffi.typeof` + `fun EQ ffi.sizeof` for
+`kind_sum`. The `ffi.typeof` `IR_CNEWI` is consumed by the `ffi.sizeof` fold,
+so it is dead-code-eliminated from the final IR — the recorder still ran and
+the two function guards prove it.
+
+`-jv` records **exactly 25 traces / 18 root loops / 7 side traces and 0
+unretried aborts in 25/25** fresh processes (the two new drivers are one root
+inner loop plus one side trace each for their outer rounds loop). The gate now
+pins 18 root loops and the exact 25-trace total for `ffi.lua` (was 16 / 21),
+so a recorder that fell back to an interpreted C call changes a count even when
+the constant checksum still passes.
+
+**Regression coverage** (`test/regression/tests/test_ffi.lua`, 132 -> 174
+assertions): pinned struct-layout values and small/zero-edge results
+(`xof_sum(1,1) = 32`, `(3,7) = 672`; `kind_sum(1,1) = 9`, `(3,7) = 189`), a
+`rounds = 0..3` x `n = 0..40` grid against plain-arithmetic models that never
+call the functions, direct semantics (`istype` true/false for matching cdata,
+plain table and another cdata type; `ffi.abi("bogus")` false; typeof size 8),
+probe-mutation assertions (a point cdata gives 16, a matching cdata in the
+second slot gives 10), JIT/interpreter parity at 100 x 400 and `assert_traced`
+for both drivers, and counting `ffi.sizeof`/`ffi.alignof`/`ffi.offsetof`/
+`ffi.istype`/`ffi.abi`/`ffi.typeof` wrappers that keep the result and observe
+the per-step call counts (2/1/1 and 2/1/1), catching the checksum-identical
+"replace the call with a literal" rewrite. Mutation-checked: swapping
+`offsetof(..., "y")` for `"x"` fails the pinned 32/672 values, and replacing
+`ffi.abi("bogus")` with `false` (same checksum) fails the wrapper count 3 -> 0.
+
+**Documented gaps**: `ffi.errno` is not benchmarked — its value is
+process-wide state (a deterministic checksum cannot assume 0 after unrelated
+libc calls), and the argument form (`ffi.errno(0)`) is an intentional
+`NYICALL` abort (`recff_ffi_errno`). `ffi.gc` is not benchmarked either: its
+recorder attaches a finalizer through `lj_cdata_setfin` with a snapshot, and
+the finalizers themselves run during GC, which aborts an in-progress recording
+(by design); a deterministic loop would need a fresh allocation per step for no
+additional recorder coverage. `ffi.metatype` (defines a ctype metatable) and
+`ffi.typeinfo` (returns a type-info table) are likewise left out because the
+former is setup code, not a loop primitive.
+
+Medians over three filtered 5-sample reports (this host): `ffi/xof`
+22.394-22.404 ms, `ffi/typeof` 22.377-22.386 ms; the ten pre-existing rows are
+unchanged within noise.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 2132 assertions** (was 35 / 2088;
+`test_ffi.lua` 132 -> 174, `test_bench_suite.lua` 262 -> 264), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T02:14:59Z)
+
+LuaJIT: `LuaJIT 2.1.1796954237 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| ffi/alloc | 22.406 | 2400024000000 |
+| ffi/cast | 19.158 | 2000980000000 |
+| ffi/copy | 18.675 | 386562440 |
+| ffi/copy_big | 16.677 | 49330201 |
+| ffi/copy_str | 18.704 | 461363675 |
+| ffi/fill | 20.158 | 571492261 |
+| ffi/fill_big | 16.257 | 50799146 |
+| ffi/memcpy | 20.566 | 120 |
+| ffi/string | 19.564 | 335750000 |
+| ffi/struct_sum | 16.985 | 1200000000000 |
+| ffi/typeof | 22.383 | 54000000 |
+| ffi/xof | 22.391 | 192000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| ffi.lua | 25 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

@@ -65,8 +65,9 @@
 --   * the FFI family records a root loop trace for every workload loop,
 --     including the ffi.cast pointer loop, the per-step ffi.new allocation
 --     loop, the ffi.string copy loop, the unrolled and fallback ffi.copy
---     loops and the unrolled and fallback ffi.fill loops, so none of those
---     FFI paths can silently become an interpreted C call,
+--     loops, the unrolled and fallback ffi.fill loops, and the
+--     ffi.sizeof/alignof/offsetof and ffi.istype/abi/typeof loops, so none of
+--     those FFI paths can silently become an interpreted C call,
 --   * the table family records a root loop trace for every workload loop,
 --     including the table.insert push and table.remove drain loops and the
 --     three table.concat drivers (explicit integer window, double elements,
@@ -171,6 +172,8 @@ local EXPECTED = {
   ["ffi/memcpy"] = "120",
   ["ffi/string"] = "335750000",
   ["ffi/struct_sum"] = "1200000000000",
+  ["ffi/typeof"] = "54000000",
+  ["ffi/xof"] = "192000000",
   ["fmt/char"] = "133997300",
   ["fmt/int"] = "4215240",
   ["fmt/str"] = "18125000",
@@ -237,7 +240,7 @@ local FILES = {
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["conv.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
-  ["ffi.lua"] = { benchmarks = 10, trace_limit = 28 },
+  ["ffi.lua"] = { benchmarks = 12, trace_limit = 32 },
   ["fmt.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["io.lua"] = { benchmarks = 2, trace_limit = 8 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -530,14 +533,17 @@ for _, path in ipairs(files) do
       -- loop (sixteen inlined u64 moves), copy_str one loop (the implicit
       -- string length copy), copy_big its source-fill builder plus the memcpy
       -- fallback loop, fill_unroll one loop (sixteen inlined u64 stores) and
-      -- fill_big one loop (the memset fallback). The exact total of 16 root
-      -- loops and 21 traces is pinned, so a workload whose FFI path fell back
-      -- to an interpreted C call (ffi.new/ffi.string/ffi.copy/ffi.fill in
-      -- particular) comes in under both counts.
-      h.eq(jv.loop_roots(out, "ffi.lua:"), 16,
+      -- fill_big one loop (the memset fallback). xof_sum records its constant
+      -- sizeof/alignof/offsetof fold loop and kind_sum its istype/abi/typeof
+      -- loop, each with one side trace for the outer rounds loop. The exact
+      -- total of 18 root loops and 25 traces is pinned, so a workload whose
+      -- FFI path fell back to an interpreted C call (ffi.new/ffi.string/
+      -- ffi.copy/ffi.fill/sizeof/istype/typeof in particular) comes in under
+      -- both counts.
+      h.eq(jv.loop_roots(out, "ffi.lua:"), 18,
         base .. ": every FFI workload loop records a root loop trace")
-      h.eq(traces, 21,
-        base .. ": the FFI workloads record sixteen root loops and five side traces")
+      h.eq(traces, 25,
+        base .. ": the FFI workloads record eighteen root loops and seven side traces")
     end
     if base == "table.lua" then
       -- array_sum and hash_sum each record two root loop traces (their store

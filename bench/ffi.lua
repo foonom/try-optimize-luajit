@@ -1,6 +1,7 @@
 -- FFI microbenchmarks: struct field access, C library calls, pointer casts,
--- per-step cdata allocation, C-buffer -> Lua-string copies and the optimized
--- ffi.copy/ffi.fill memory moves.
+-- per-step cdata allocation, C-buffer -> Lua-string copies, the optimized
+-- ffi.copy/ffi.fill memory moves and the ffi.sizeof/alignof/offsetof,
+-- ffi.istype/abi and ffi.typeof recorders.
 -- The loops and the ffi.cdef live in bench/lib/ffi.lua so test/regression can
 -- exercise the benchmark's exact code (see test/regression/tests/test_ffi.lua).
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
@@ -17,3 +18,5 @@ b.run("ffi/copy_str", 461363675, function() return ffi_bench.copy_str(5000000) e
 b.run("ffi/copy_big", 49330201, function() return ffi_bench.copy_big(400000) end)
 b.run("ffi/fill", 571492261, function() return ffi_bench.fill_unroll(4500000) end)
 b.run("ffi/fill_big", 50799146, function() return ffi_bench.fill_big(400000) end)
+b.run("ffi/xof", 192000000, function() return ffi_bench.xof_sum(300, 20000) end)
+b.run("ffi/typeof", 54000000, function() return ffi_bench.kind_sum(300, 20000) end)

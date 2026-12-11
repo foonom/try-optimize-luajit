@@ -402,4 +402,111 @@ done_fill = counted("fill")
 h.eq(ffi_bench.fill_big(10), 65, "fill_big with a counting ffi.fill keeps its result")
 h.eq(done_fill(), 10, "fill_big calls ffi.fill once per step")
 
+-- ffi.sizeof / ffi.alignof / ffi.offsetof / ffi.istype / ffi.abi / ffi.typeof:
+-- the recorder folds the first five to record-time constants (LJ_POST_FIXCONST
+-- / LJ_POST_FIXBOOL) and emits the ctype cdata for ffi.typeof. The models are
+-- plain arithmetic over the documented struct layout and never call those
+-- functions.
+local function xof_ref(rounds, n)
+  return rounds * n * 32  -- sizeof + alignof + offsetof + sizeof(point)
+end
+
+local function kind_ref(rounds, n)
+  return rounds * n * 9   -- istype(true) + istype(false) + abi(false) + sizeof
+end
+
+-- Pin the struct layout the two models depend on.
+h.eq(ffi.sizeof("bench_pair"), 8, "bench_pair is 8 bytes")
+h.eq(ffi.alignof("bench_pair"), 4, "bench_pair alignment is 4")
+h.eq(ffi.offsetof("bench_pair", "y"), 4, "bench_pair.y is at offset 4")
+h.eq(ffi.sizeof("bench_point"), 16, "bench_point is 16 bytes")
+
+h.eq(ffi_bench.xof_sum(0, 10), 0, "xof_sum with no rounds is 0")
+h.eq(ffi_bench.xof_sum(1, 0), 0, "xof_sum with no steps is 0")
+h.eq(ffi_bench.xof_sum(1, 1), 32, "xof_sum of one step is 32")
+h.eq(ffi_bench.xof_sum(1, 10), 320, "xof_sum of ten steps is 320")
+h.eq(ffi_bench.xof_sum(3, 7), 672, "xof_sum of seven steps, three rounds, is 672")
+
+h.eq(ffi_bench.kind_sum(0, 10), 0, "kind_sum with no rounds is 0")
+h.eq(ffi_bench.kind_sum(1, 0), 0, "kind_sum with no steps is 0")
+h.eq(ffi_bench.kind_sum(1, 1), 9, "kind_sum of one step is 9")
+h.eq(ffi_bench.kind_sum(1, 10), 90, "kind_sum of ten steps is 90")
+h.eq(ffi_bench.kind_sum(3, 7), 189, "kind_sum of seven steps, three rounds, is 189")
+
+-- Direct semantics the recorders must preserve: a matching cdata is true, a
+-- plain table and a differently typed cdata are false, ffi.abi rejects an
+-- unknown feature string, and the typeof ctype object still reports its size.
+h.ok(ffi.istype("bench_pair", ffi_bench.kind_pair) == true,
+  "ffi.istype accepts a cdata of the queried type")
+h.ok(ffi.istype("bench_pair", ffi_bench.kind_tab) == false,
+  "ffi.istype rejects a plain table")
+h.ok(ffi.istype("bench_pair", ffi.new("bench_point")) == false,
+  "ffi.istype rejects a cdata of another type")
+h.ok(ffi.abi("bogus") == false, "ffi.abi of an unknown feature is false")
+h.eq(ffi.sizeof(ffi.typeof(ffi_bench.kind_pair)), 8,
+  "ffi.sizeof of the ffi.typeof ctype is 8")
+
+local xof_mismatches, kind_mismatches = 0, 0
+for rounds = 0, 3 do
+  for n = 0, 40 do
+    if ffi_bench.xof_sum(rounds, n) ~= xof_ref(rounds, n) then
+      xof_mismatches = xof_mismatches + 1
+    end
+    if ffi_bench.kind_sum(rounds, n) ~= kind_ref(rounds, n) then
+      kind_mismatches = kind_mismatches + 1
+    end
+  end
+end
+h.eq(xof_mismatches, 0, "xof_sum matches 32 * rounds * n for every rounds = 0..3, n = 0..40")
+h.eq(kind_mismatches, 0, "kind_sum matches 9 * rounds * n for every rounds = 0..3, n = 0..40")
+
+-- The drivers read their probe values from the module, so changing one must
+-- change the result: a point cdata is not a bench_pair (first istype becomes
+-- false, typeof size 16 instead of 8), and a bench_pair table entry makes the
+-- second istype true.
+local saved_pair, saved_tab = ffi_bench.kind_pair, ffi_bench.kind_tab
+ffi_bench.kind_pair = ffi.new("bench_point")
+h.eq(ffi_bench.kind_sum(1, 1), 16,
+  "kind_sum with a point probe: 0 + 0 + 0 + sizeof(point)")
+ffi_bench.kind_pair = saved_pair
+ffi_bench.kind_tab = ffi.new("bench_pair")
+h.eq(ffi_bench.kind_sum(1, 1), 10,
+  "kind_sum with a matching cdata in the second slot: 1 + 1 + 0 + 8")
+ffi_bench.kind_tab = saved_tab
+h.eq(ffi_bench.kind_sum(1, 1), 9, "kind_sum with the original probes is restored")
+
+h.eq(h.jit_consistent(ffi_bench.xof_sum, "xof_sum", 100, 400), 1280000,
+  "xof_sum of 40000 steps: JIT result matches the interpreter")
+h.eq(h.jit_consistent(ffi_bench.kind_sum, "kind_sum", 100, 400), 360000,
+  "kind_sum of 40000 steps: JIT result matches the interpreter")
+
+h.assert_traced(function() return ffi_bench.xof_sum(200, 2000) end, "xof_sum")
+h.assert_traced(function() return ffi_bench.kind_sum(200, 2000) end, "kind_sum")
+
+-- The two drivers only pin the recorders if they really call the functions:
+-- the constant sums are reproducible with literal arithmetic as well.
+local done_sizeof = counted("sizeof")
+h.eq(ffi_bench.xof_sum(1, 4), 128, "xof_sum with a counting ffi.sizeof keeps its result")
+h.eq(done_sizeof(), 8, "xof_sum calls ffi.sizeof twice per step")
+
+local done_alignof = counted("alignof")
+h.eq(ffi_bench.xof_sum(1, 4), 128, "xof_sum with a counting ffi.alignof keeps its result")
+h.eq(done_alignof(), 4, "xof_sum calls ffi.alignof once per step")
+
+local done_offsetof = counted("offsetof")
+h.eq(ffi_bench.xof_sum(1, 4), 128, "xof_sum with a counting ffi.offsetof keeps its result")
+h.eq(done_offsetof(), 4, "xof_sum calls ffi.offsetof once per step")
+
+local done_istype = counted("istype")
+h.eq(ffi_bench.kind_sum(1, 3), 27, "kind_sum with a counting ffi.istype keeps its result")
+h.eq(done_istype(), 6, "kind_sum calls ffi.istype twice per step")
+
+local done_abi = counted("abi")
+h.eq(ffi_bench.kind_sum(1, 3), 27, "kind_sum with a counting ffi.abi keeps its result")
+h.eq(done_abi(), 3, "kind_sum calls ffi.abi once per step")
+
+local done_typeof = counted("typeof")
+h.eq(ffi_bench.kind_sum(1, 3), 27, "kind_sum with a counting ffi.typeof keeps its result")
+h.eq(done_typeof(), 3, "kind_sum calls ffi.typeof once per step")
+
 h.done()
