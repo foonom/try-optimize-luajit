@@ -134,7 +134,7 @@ jobs:
           git push origin "HEAD:${STATE_BRANCH}"
 
       - name: Trigger Next Runner
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOOP_REASON: ${{ steps.loop.outputs.reason }}
