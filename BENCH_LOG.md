@@ -1,0 +1,6369 @@
+# LuaJIT Benchmark & Diagnostics Log
+
+All measurements are recorded with the environment and upstream revision below.
+Re-run the same commands when comparing against a new baseline.
+
+## Environment baseline
+
+| Item | Value |
+| --- | --- |
+| Date | 2026-12-10 |
+| Upstream | LuaJIT/LuaJIT `b82d612` (shallow clone) |
+| Version | LuaJIT 2.1 (rolling; generated version string varies per build) |
+| Compiler | gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 |
+| OS / arch | Linux, x86_64 |
+| Build | `make -j$(nproc)` (default flags) |
+
+## Smoke build check
+
+`./check.sh` builds the tree, runs a trivial Lua sanity assertion, runs every
+`test/unit/*.lua` script, then the regression suite via
+`test/regression/run.lua`, and finally the vendored external corpus via
+`test/luajit-test/run.lua`. Result at bootstrap: **OK**.
+
+## Unit tests
+
+`test/unit/` is a deterministic, self-contained suite (no network required) that
+is run by `./check.sh`. It uses the shared helper `test/unit/lib/tap.lua`.
+
+| File | Covers | Assertions |
+| --- | --- | --- |
+| `test_core.lua` | control flow, goto, strings, tables, closures, varargs, metatables, coroutines, errors, math | 46 |
+| `test_bit.lua` | `bit.*` operations | 13 |
+| `test_ffi.lua` | `ffi.cdef`, structs, arrays, casts, `ffi.string`, cdata | 14 |
+| `test_jit.lua` | `jit.status`/`flush`/`off`/`on`, hot-loop results, trace creation via `jit.util` | 28 |
+
+Baseline total: **101 assertions, all passing**. The external
+`LuaJIT/LuaJIT-test` corpus is not vendored: that repository does not exist
+(HTTP 404), and the nearest candidate, `LuaJIT/LuaJIT-test-cleanup`, currently
+reports 505/508 tests passing on this build. This is tracked as a follow-up in
+`TASKS.md`.
+
+## Regression suite
+
+`test/regression/` guards semantics rather than individual library calls. The
+runner `test/regression/run.lua` (invoked by `./check.sh`) discovers
+`test/regression/tests/test_*.lua`, prints `==> running <file>` for each, runs
+every file in its own interpreter process so a crash or global-state leak cannot
+hide later failures, and exits non-zero if any file fails. A new case only needs
+to be dropped into `test/regression/tests/`; no registration list or change to
+`check.sh` is required.
+
+Shared helpers live in `test/regression/lib/harness.lua`, which reuses
+`test/unit/lib/tap.lua` and adds:
+
+| Helper | Purpose |
+| --- | --- |
+| `h.jit_consistent(fn, label, ...)` | runs `fn` with the JIT off, then hot with the JIT on, and asserts identical results (this is the primary optimizer-safety check) |
+| `h.trace_count([limit])` | counts live traces via `jit.util.traceinfo` |
+| `h.assert_traced(fn, label)` | asserts `fn` produces at least one compiled trace |
+
+| File | Covers | Assertions |
+| --- | --- | --- |
+| `test_jit_core.lua` | JIT/interpreter parity for integer and float loops, `bit.*`, string building, table insert/lookup/delete, loop edge cases; verifies the integer loop is actually traced | 7 |
+| `test_quicksort.lua` | the benchmark's exact sort (`bench/lib/quicksort.lua`) on random, sorted, reverse-sorted, all-equal, duplicate-heavy and organ-pipe arrays; empty/single/two-element and sub-range edges; JIT/interpreter parity; verifies a trace is created | 32 |
+| `test_binary_search.lua` | the benchmark's exact search (`bench/lib/binary_search.lua`): hits at both ends and the middle, misses below/above the range and in a hole, empty array, default `#t` bound; `count` against a linear scan and the interpreter; benchmark checksum; verifies traces are created | 14 |
+| `test_sieve.lua` | the benchmark's exact sieve (`bench/lib/sieve.lua`): known `pi(n)` for `n` in 0-10000, every `n <= 400` cross-checked against trial division, JIT/interpreter parity at `n = 50000`, benchmark checksum, verifies a trace is created | 14 |
+| `test_bench_suite.lua` | runs every `bench/*.lua` under `-jv` in a child process: all 18 benchmark checksums/inventory pinned, `traces >= 1`, per-file trace ceilings, documented abort budget for `algorithms.lua` (see the health-gate section) | 61 |
+
+Baseline total: **5 files, 128 assertions, all passing** (~0.7 s for the gate).
+
+## Benchmarks
+
+`bench/run_bench.sh` builds a markdown report from every `bench/*.lua` file:
+
+```sh
+./bench/run_bench.sh                 # print report
+RUNS=5 ./bench/run_bench.sh          # 5 timed runs, report median (default)
+./bench/run_bench.sh --append BENCH_LOG.md
+```
+
+Each benchmark warms up once, then times a single deterministic workload and
+asserts a known-good checksum. The runner repeats each file `RUNS` times and
+reports the median; it also performs one `luajit -jv` run per file and counts
+successful trace starts plus aborted trace recordings (`[TRACE --- ...]` /
+`[ABORT ...]`), and aggregates the abort *reasons* (e.g. `inner loop in root
+trace at algorithms.lua:23`) because the totals alone are too noisy to act on.
+Trace counts are informational (they can vary with JIT state); abort reasons are
+the main diagnostics target for Phase 2.
+
+Coverage:
+
+| File | Benchmarks |
+| --- | --- |
+| `bench/numeric.lua` | integer/float loops, `bit` operations |
+| `bench/table.lua` | array/hash access, object allocation |
+| `bench/string.lua` | concatenation, substring search, formatting |
+| `bench/coroutine.lua` | `coroutine.resume`/`yield`, `coroutine.wrap` |
+| `bench/algorithms.lua` | sieve, quicksort, Fibonacci, matrix multiply, binary search, `table.sort` with a Lua comparator |
+| `bench/pattern.lua` | `string.gsub`, `string.gmatch`, pattern `string.match` |
+| `bench/oop.lua` | method calls through `__index`, prototype-chain reads, `__add` arithmetic |
+| `bench/ffi.lua` | struct field access, `memcpy` C calls |
+
+### Baseline (2026-12-10, `RUNS=5`)
+
+Measured with the default build above; runtimes are CPU milliseconds.
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/fib | 24.969 | 25000000 |
+| algorithms/matmul | 13.667 | 5212 |
+| algorithms/quicksort | 15.595 | 106426113807872 |
+| algorithms/search | 21.311 | 59994 |
+| algorithms/sieve | 27.069 | 216816 |
+| coroutine/resume | 18.142 | 80000200000 |
+| coroutine/wrap | 18.270 | 320000400000 |
+| ffi/memcpy | 18.193 | 120 |
+| ffi/struct_sum | 15.787 | 1200000000000 |
+| numeric/bit_mix | 20.443 | 377065184 |
+| numeric/float_mix | 19.081 | 125000011250000 |
+| numeric/int_sum | 16.923 | 400000020000000 |
+| string/concat | 19.372 | 4735200 |
+| string/find | 15.343 | 12000000 |
+| string/format | 20.554 | 3866680 |
+| table/alloc_sum | 32.730 | 2000040000000 |
+| table/array_sum | 24.729 | 200010000000 |
+| table/hash_sum | 33.389 | 800400000 |
+
+### Baseline JIT diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 844 | 14 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| numeric.lua | 3 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 12 | 0 |
+
+`algorithms.lua` is the first Phase 2 lead: its loops produce hundreds of side
+traces and a double-digit number of aborted recordings (see the audit below).
+Both the trace count and abort count vary between runs, so treat them as
+qualitative diagnostics until Phase 2 makes them reproducible. All other
+benchmark files record no aborts at baseline.
+
+## Phase 2 trace-abort audit (`bench/algorithms.lua`, 2026-12-10)
+
+Method: `LUA_PATH=src/?.lua ./src/luajit -jv bench/algorithms.lua 2>&1 >/dev/null`
+five times, aggregating each recording abort by reason. To attribute aborts to
+individual algorithms, each function (`sieve`, `sort_sum`/`quicksort`,
+`search_count`) was also run alone in a scratch script. Line numbers below refer
+to `bench/algorithms.lua` as of this audit.
+
+### Attribution
+
+| Algorithm | Lines | Abort reasons observed | Frequency |
+| --- | --- | --- | --- |
+| quicksort partition | 21-24, 29 | `inner loop in root trace at :22/:23`, `leaving loop in root trace at :23/:24/:29`, `loop unroll limit reached at :22` | every run, most aborts |
+| quicksort recursion | 17-18 | `call unroll limit reached at :17` | 0-11 per run |
+| binary search | 76-84 | `inner loop in root trace at :80` | 0-1 per run |
+| sieve | 5-15 | none | 0 |
+| fib, matmul | 46-70 | none | 0 |
+
+Correction to the first baseline note: the aborts are **not** dominated by the
+sieve. Sieve's inner `for j = i*i, n, i` loop is recorded cleanly (its loop
+condition has no side exit worth aborting over). Quicksort's partition carries
+nearly all abort traffic; the binary search contributes exactly one "inner loop
+in root trace" per run when it manages to start a root trace at all.
+
+Per-run totals for the whole file (same program, five processes):
+
+| Run | Traces | Aborts | Dominant reasons |
+| --- | ---: | ---: | --- |
+| 1 | 271 | 4 | `inner loop in root trace` at partition :23 and search :80 |
+| 2 | 484 | 7 | partition :22/:23, `call unroll limit` at :17 |
+| 3 | 294 | 13 | partition :22/:23/:24, search :80 |
+| 4 | 836 | 31 | `call unroll limit` at :17, partition :22/:23/:24/:29 |
+| 5 | 503 | 21 | partition :22/:23/:24, search :80 |
+
+The trace count (271-1009) and abort count (4-31) are not reproducible between
+processes even though the benchmark checksums are: trace recording depends on
+when hot loops cross their hotcount thresholds relative to GC/allocation
+activity, and recursive quicksort re-enters the partition loop at different
+depths. The **reason classes** are stable; only their multiplicities move. Any
+optimization must therefore be judged on the reason classes (and on benchmark
+medians), not on a single `Traces`/`Aborts` cell.
+
+### Why these loops abort
+
+- **Quicksort partition** (`while i <= j do while t[i] < pivot ... while t[j] >
+  pivot ... end`): the recorder starts a root trace at the outer partition loop
+  and then runs into the two inner scan loops. "Inner loop in root trace" means
+  the recorder refuses to close the partition trace across a nested loop;
+  "leaving loop in root trace" is the mirror-image abort when the scan exits the
+  partition loop's range. The recursive calls (`quicksort(t, lo, j)` /
+  `quicksort(t, i, hi)`) additionally hit the unroll limit (`call unroll limit
+  reached at :17`) and occasionally the loop unroll limit on the scan.
+- **Binary search** (`while lo <= hi do ... end` inside `for i = 1, searches`):
+  the outer counted loop becomes the root trace and the search loop is an inner
+  loop, so every search iteration aborts the outer recording at `:80`; the loop
+  still executes interpreted/side-traced, which is why the benchmark is not
+  pathologically slow.
+- **Sieve**: the inner loop bound `i*i` is loop-invariant and the body has no
+  data-dependent branch, so the recorder can emit a single inner-loop trace
+  without abort.
+
+### Derived Phase 2 subtasks
+
+Ranked by estimated payoff; added to `TASKS.md`.
+
+1. **Quicksort partition trace shape** (highest volume, all aborts): make the
+   partition loop record as a root trace with side exits instead of aborting on
+   the nested scans. Guard with regression tests over sorted, reverse-sorted,
+   all-equal and duplicate-heavy inputs (the degenerate pivot cases are also
+   where interpreter/JIT divergence would show up first).
+2. **Recursive quicksort unroll limit**: measure whether a small-range insertion
+   sort / recursion cutoff removes the `call unroll limit reached` aborts and
+   the trace explosion (271-1009 traces is evidence of side-trace churn), then
+   check the effect on the `algorithms/quicksort` median.
+3. **Binary search inner loop**: restructure the search loop so it is the root
+   trace (or a proper inner loop) rather than aborting the enclosing `for`.
+   Regression-test `search_count` against the interpreter, including misses and
+   the below-range/above-range edges.
+
+## Phase 2 optimization 1: quicksort partition trace shape (2026-12-10)
+
+Change: the Hoare partition in `bench/algorithms.lua` (two scan loops nested
+inside `while i <= j do`) was replaced by a **single flat three-way partition
+loop**, moved to `bench/lib/quicksort.lua` so the regression suite tests the
+benchmark's exact sort. Values below the pivot move to the front, values above
+move to the back, and values equal to the pivot stay in place:
+
+```lua
+while i <= gt do
+  local v = t[i]
+  if v < pivot then ... lt, i advance ...
+  elseif v > pivot then ... gt retreats ...
+  else i = i + 1 end
+end
+```
+
+There are no nested loops, so the recorder can compile the partition as a root
+trace with side exits at the three data-dependent branches. Equal elements never
+enter the recursive calls, which keeps duplicate-heavy inputs linear.
+
+### Result: abort reasons and trace volume
+
+| Metric (`luajit -jv bench/algorithms.lua`) | Before | After (5 consecutive runs) |
+| --- | ---: | ---: |
+| `algorithms.lua` traces | 271-1009 | 165, 165, 165, 165, 165 |
+| `algorithms.lua` aborts | 4-31 | 1, 1, 1, 1, 1 |
+| quicksort abort reasons | partition `:22/:23/:24/:29`, recursion `:17`, loop unroll `:22` | **none** |
+| remaining abort | binary search `:80` | binary search `:69` (pre-existing, see subtask 3) |
+
+Quicksort now contributes zero aborted recordings; the only remaining abort is
+the already-documented binary-search inner loop. The `call unroll limit
+reached` aborts that came from tracing through the recursive calls also
+disappeared with the new trace shape (re-check before implementing the recursion
+cutoff subtask).
+
+### Result: runtime
+
+Checksum is unchanged (`106426113807872`), so the sorted multiset is identical.
+
+`RUNS=5 ./bench/run_bench.sh`: `algorithms/quicksort` median **15.772 ms**
+(baseline 15.595 ms; the difference is within run-to-run noise).
+
+An interleaved 10-process comparison (same machine, same day) shows the new
+partition is also more *stable*: the old bench ranged 14.903-26.194 ms with
+median ~16.1 ms (JIT trace churn produced multi-ms outliers), while the new one
+ranged 15.603-15.974 ms with median ~15.71 ms.
+
+Degenerate-input check (scratch script, `n = 100000`, one warm-up call, CPU ms;
+random is the mean of 10 timed calls, the rest a single call):
+
+| Input shape | Hoare partition (before) | Three-way partition (after) |
+| --- | ---: | ---: |
+| random | 15.490 | 15.536 |
+| sorted | 2.995 | 6.963 |
+| reverse-sorted | 3.072 | 6.896 |
+| all-equal | 3.016 | 0.781 |
+| duplicate-heavy | 4.427 | 1.388 |
+
+The new partition matches Hoare on the benchmark's random input, is much faster
+when duplicates are common, and is slower but still `O(n log n)` on already
+sorted/reverse-sorted input (median pivot avoids the quadratic case). The
+benchmark itself only feeds random input.
+
+Regression coverage: `test/regression/tests/test_quicksort.lua` (18 assertions)
+checks random, sorted, reverse-sorted, all-equal and duplicate-heavy arrays
+against `table.sort`, covers empty/single/two-element arrays and a sub-range,
+asserts JIT/interpreter parity for every shape, and verifies the sort actually
+creates a trace.
+
+## Phase 2 optimization 2: binary search root trace (2026-12-10)
+
+Change: `search_count` in `bench/algorithms.lua` ran the search in a `while`
+loop **inside** a `for i = 1, searches` driver. The recorder made the counted
+`for` the root trace and then aborted it once per run with
+`inner loop in root trace` when it reached the nested search loop.
+
+The workload now lives in `bench/lib/binary_search.lua` (shared with the
+regression suite). Queries are driven by a tail-recursive helper that has **no
+enclosing loop**, and the search `while` loop is inline in that helper, so it
+records as the root trace itself:
+
+```lua
+local function search_queries(t, i, searches, modulus, n, hits)
+  if i > searches then return hits end
+  ...
+  while lo <= hi do ... end          -- root trace, side exits at the branches
+  return search_queries(t, i + 1, searches, modulus, n, hits)
+end
+```
+
+The tail call keeps the driver stack-constant for 120,000 queries. `M.search`
+remains the plain reusable lookup; the test checks the duplicated inlined logic
+against it.
+
+### Result: trace shape and aborts
+
+`luajit -jv bench/algorithms.lua`, five consecutive runs:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| `algorithms.lua` traces | 165 | 165, 165, 168, 165, 165 |
+| `algorithms.lua` aborts | 1 (`inner loop in root trace` at search loop) | **0, 0, 0, 0, 0** |
+| search trace shape | aborted inside the driver `for` | root `loop` at `binary_search.lua:33` plus side exits `:37/:39/:44` |
+
+With this change every `bench/*.lua` file records **zero aborted trace
+recordings** in the five-run samples used at the time (`./bench/run_bench.sh`
+prints "No aborted trace recordings"), so from here on a new abort *class* is a
+regression signal. Correction (2026-12-10): zero aborts is not deterministic
+over many runs — `bench/algorithms.lua` records exactly one abort in ~9% of
+fresh processes, seen in the benchmark-suite health gate section at the end of
+this log.
+
+### Result: runtime
+
+This is a diagnostics fix, not a speedup. The full `RUNS=5` report this day put
+`algorithms/search` at **15.654 ms**, but the same report also shows large
+machine-level drift on untouched benchmarks (sieve 27.1 -> 35.3 ms, matmul
+13.7 -> 9.9 ms), so the earlier 21.311 ms baseline is not comparable.
+
+A direct interleaved comparison in one process (old `for`-driven `search_count`
+vs new tail-recursive `count`, `n = 10000`, `searches = 120000`, 10 timed calls
+each, three separate processes) shows parity:
+
+| Process | Old median (ms) | New median (ms) |
+| --- | ---: | ---: |
+| 1 | 15.521 | 15.693 |
+| 2 | 15.532 | 15.590 |
+| 3 | 15.431 | 15.707 |
+
+So the value is the clean, abort-free trace baseline, not wall-clock gains.
+
+Regression coverage: `test/regression/tests/test_binary_search.lua`
+(14 assertions) checks `search` hits at the first/last/middle element, misses
+below the range, above the range and in a hole, the empty array and the default
+`#t` bound; compares `count` with a naive linear scan and with the interpreter
+(`h.jit_consistent`); pins the benchmark checksum (`59994`); and requires that
+both `count` and `search` actually compile.
+
+## Regression hardening: sieve coverage (2026-12-10)
+
+Change: the sieve in `bench/algorithms.lua` moved verbatim to
+`bench/lib/sieve.lua`, so the regression suite can exercise the benchmark's
+exact implementation (same pattern as `quicksort.lua` and
+`binary_search.lua`). The loop shape is unchanged: the inner
+`for j = i * i, n, i do composite[j] = true end` marking loop has a
+loop-invariant bound and no data-dependent branch, which is why the Phase 2
+audit found no aborts there.
+
+This is test-only hardening, not an optimization. Verification:
+
+- `./src/luajit -jv bench/algorithms.lua` still records **0 aborts**.
+- `RUNS=5 ./bench/run_bench.sh` keeps the `algorithms/sieve` checksum at
+  `216816` and reports "No aborted trace recordings". The median this run was
+  35.669 ms, but the machine showed the same drift on untouched benchmarks as
+  in the previous entry (baseline 27.069 ms was measured on a faster pass), so
+  no runtime claim is made.
+- `./check.sh` passes: 4 regression files, 53 assertions.
+
+Regression coverage: `test/regression/tests/test_sieve.lua` (14 assertions)
+pins the known prime counts for `n = 0, 1, 2, 3, 4, 10, 100, 1000, 10000`,
+cross-checks the sieve against an independent trial-division reference for
+every `n <= 400` (so a wrongly pinned constant would be caught), asserts
+JIT/interpreter parity at `n = 50000` (reference count 5133), pins the
+benchmark checksum `sieve(3000000) == 216816` and requires that the marking
+loop actually compiles. This closes the "sieve still needs a case" item in
+`TASKS.md`.
+
+## Phase 2 evaluation: quicksort recursion cutoff (2026-12-10)
+
+This closes the "recursive quicksort unroll limit" subtask. The question was
+whether a small-range recursion cutoff (insertion sort) is still worth adding
+after the single-loop partition, and what it does to the
+`algorithms/quicksort` median and trace count.
+
+### Current state: the unroll aborts are already gone
+
+`luajit -jv bench/algorithms.lua`, eight consecutive processes after the
+partition change: **165 traces / 0 aborts** in every run. The former
+`call unroll limit reached` class no longer appears, confirming the note left
+in `TASKS.md`.
+
+### Method
+
+Isolated workload mirroring `sort_sum(100000)` in `bench/algorithms.lua`
+(LCG-filled array, one warm-up sort, then a second pass) to keep
+`algorithms.lua`'s other benchmarks out of the trace count. The cutoff variant
+is the same three-way partition with `if hi - lo < CUTOFF then insert_sort(...)`
+at the top of each recursive call; `insert_sort` is a standard insertion sort
+over the small range. Runtimes are the median of 10 interleaved timed sorts per
+process (baseline and variant alternate to spread machine drift), three
+processes per cutoff (CPU ms).
+
+### Runtime: no measurable win
+
+| Cutoff | Process medians, baseline vs variant (ms) |
+| ---: | --- |
+| 4 | 11.108/11.243, 11.071/11.262, 11.091/11.303 |
+| 8 | 11.063/11.322, 11.091/11.394, 11.082/11.261 |
+| 12 | 11.082/11.031, 11.096/11.055, 11.105/11.046 |
+| 16 | 11.077/11.245, 11.096/11.230, 11.067/11.212 |
+| 24 | 11.047/10.992, 11.105/11.025, 11.088/11.022 |
+
+Every pair is within ~2%, and the sign flips with the cutoff (small cutoffs are
+slower, 12/24 marginally faster), so this is noise rather than an effect.
+
+### Trace diagnostics: the cutoff makes them worse
+
+`luajit -jv` on the isolated workload, traces / aborts per process:
+
+| Cutoff | Run 1 | Run 2 | Run 3 |
+| ---: | ---: | ---: | ---: |
+| none (current) | 120 / 0 | 120 / 0 | 120 / 0 |
+| 4 | 164 / 15 | 161 / 16 | 178 / 11 |
+| 8 | 179 / 9 | 188 / 6 | 183 / 8 |
+| 12 | 229 / 1 | 116 / 1 | 199 / 0 |
+| 16 | 199 / 0 | 203 / 1 | 202 / 1 |
+| 24 | 93 / 0 | 133 / 3 | 119 / 3 |
+| 32 | 112 / 2 | 116 / 3 | 98 / 2 |
+
+The baseline is the only shape with *both* a stable count and zero aborts. The
+cutoff's nested insertion loops re-introduce the previously eliminated abort
+classes: aggregated over four runs each, cutoff 4 produced `leaving loop in
+root trace` at the insertion loop and `inner loop in root trace` at the
+partition loop, and cutoff 24 produced the same `inner loop in root trace` at
+the partition loop. A few cutoff sizes sometimes show fewer traces, but they
+buy that with aborted recordings, i.e. partially interpreted code.
+
+### Decision
+
+**Do not add a quicksort cutoff.** It does not speed up the benchmark, does not
+reliably reduce traces, and regresses the abort-free trace baseline that the
+earlier Phase 2 work established. `bench/lib/quicksort.lua` is unchanged.
+
+### Regression coverage
+
+`test/regression/tests/test_quicksort.lua` grew from 18 to **27 assertions**:
+
+- deep-recursion parity on 20,000-element already-sorted and reverse-sorted
+  arrays (the worst-case recursion depth this subtask was concerned about),
+  checked against `table.sort` and the interpreter;
+- a small-range sweep that sorts every size `0..32` for all five shapes, so an
+  insertion-sort cutoff (or any other size-dependent special case) cannot be
+  added later without keeping these boundary sizes identical to the reference.
+
+`./check.sh` passes with the new suite (4 files / 62 assertions).
+
+## Phase 2 optimization 3: explicit-stack quicksort (2026-12-10)
+
+This closes the "quicksort recursion side-trace volume" subtask. Even after the
+partition and unroll fixes, a standalone 100k-element sort recorded ~120 traces
+because recursive calls are traced at many different points. Three candidate
+shapes were measured with the two required metrics: `luajit -jv
+bench/algorithms.lua` trace count and the `algorithms/quicksort` median.
+
+Variants (each linked into a private copy of `bench/` so the numbers describe
+the real benchmark file):
+
+| Variant | Shape |
+| --- | --- |
+| baseline | current two-way recursion over the flat three-way partition |
+| pure | recurse into the smaller half and tail-call the larger half (no enclosing loop, so the partition stays the only loop) |
+| stack | explicit range stack, no recursion at all (**adopted**) |
+| stacksmall | explicit stack that pushes the larger range first to bound stack growth (extra size branch) |
+
+A small-range insertion-sort cutoff was not retried; the earlier evaluation
+already showed it adds aborts and does not reduce traces (see above).
+
+### Trace volume
+
+`luajit -jv bench/algorithms.lua`, two or more processes per variant. Traces are
+the `[TRACE <n> ...]` lines, aborts are `[TRACE --- ...]` / `[ABORT ...]`:
+
+| Variant | Traces per process | Aborts | Abort reasons |
+| --- | --- | ---: | --- |
+| baseline | 163, 165 | 0-5 | `inner loop in root trace` at the partition loop |
+| pure | 79, 79 | 2 | `inner loop in root trace` at the partition loop |
+| stack | 52, 52, 52, 52, 52 | **0** | none |
+| stacksmall | 72, 72, 72 | 3 | `inner loop in root trace` |
+
+The recursive shapes are *not* deterministic: the recorder sometimes starts a
+root trace from inside a recursive call (at the function line) and aborts when
+it reaches the partition loop. That is exactly the side-trace churn this
+subtask targeted. The explicit stack keeps the partition loop as the only
+*hot* loop, so the count is stable at 52 in the five-run samples and every
+recording completed. Correction (2026-12-10): the stack drain is still a
+second loop, so in ~4% of fresh processes it becomes the root trace first and
+the partition loop aborts the recording; see the benchmark-suite health gate
+section at the end of this log.
+
+All other benchmark files are unaffected: `coroutine.lua` 9, `ffi.lua` 6,
+`numeric.lua` 3, `string.lua` 8, `table.lua` 12 traces, each 0 aborted
+recordings across 15 fresh processes per file, so the other files keep a
+deterministic abort-free baseline.
+
+### Runtime: `algorithms/quicksort` median
+
+Nine interleaved runs of the real benchmark file per variant (same process
+layout, four variants alternated; CPU ms):
+
+| Variant | Range | Median |
+| --- | ---: | ---: |
+| baseline | 12.265-12.365 | 12.324 |
+| pure | 12.038-12.119 | 12.065 |
+| stack | 12.078-12.480 | 12.095 |
+
+The explicit stack is ~1.8% faster than the recursive baseline on the benchmark
+workload; it is within 0.3% of the smaller-first recursion variant (the one
+12.480 ms sample is an outlier, the other eight are 12.06-12.19 ms). An
+in-process comparison (one warm-up sort, then the median of 10 timed sorts in
+three separate processes) agrees: baseline 12.10 ms, pure 11.95 ms, stack
+12.01 ms.
+
+The `RUNS=7 ./bench/run_bench.sh` report after the change gives
+`algorithms/quicksort` **12.101 ms** with the unchanged checksum
+`106426113807872`, and "No aborted trace recordings".
+
+### Degenerate inputs
+
+Second sort of an already-sorted 100k array (so the partition runs the full
+O(n log n) path), median of three interleaved processes (ms):
+
+| Shape | baseline | pure | stack |
+| --- | ---: | ---: | ---: |
+| random (re-sorted) | 4.47 | 4.30 | 4.35 |
+| sorted | 5.97 | 5.75 | 6.12 |
+| reverse-sorted | 5.93 | 5.74 | 6.10 |
+| all-equal | 0.28 | 0.27 | 0.27 |
+| duplicate-heavy | 0.85 | 0.85 | 0.87 |
+
+The explicit stack is ~2.5% slower than the recursion on already-sorted input
+(the range-table stores cost a little), still faster than the original baseline
+on unsorted input, and equal on the duplicate cases.
+
+### Range-stack occupancy
+
+Peak number of pending `(lo, hi)` pairs for `n = 100000` (instrumented copy,
+sorted afterwards):
+
+| random | sorted | reverse | all-equal | organ pipe | sawtooth |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 19 | 17 | 17 | 2 | 329 | 14 |
+
+The median-of-middle pivot keeps sorted/reverse balanced. The organ-pipe
+pattern (`t[i] = |i - n/2|`, the case the new regression shape models) gives
+maximally unbalanced partitions and is the worst practical occupancy, still
+only 329 pairs. The table is allocated once per `quicksort` call and holds
+`O(log n)` ranges on the benchmark input; empty ranges are pushed and skipped
+by the `lo < hi` guard. Being non-recursive, the sort also cannot overflow the
+C stack on adversarial inputs that would drive a recursion-based pivot deep.
+
+### Decision
+
+**Adopt the plain explicit-stack sort.** It is the only variant with both a
+deterministic, much lower trace count (52 vs 163-165) and zero aborted
+recordings, and it is slightly faster than the recursive baseline on the
+benchmark. The smaller-first recursion variant was rejected because it
+re-introduces two aborts per run; the size-balanced push order was rejected
+because its extra branch produced more traces and three aborts; the insertion
+cutoff was already rejected. `bench/lib/quicksort.lua` now contains the
+explicit-stack implementation.
+
+### Regression coverage
+
+`test/regression/tests/test_quicksort.lua` grew from 27 to **32 assertions**:
+a new `organ_pipe` shape is checked against `table.sort`, for JIT/interpreter
+parity, for every size `0..32`, and at 20,000 elements (where it is added to
+the deep-shape guard because it maximizes pending ranges). The existing deep
+sorted/reverse and degenerate-shape cases now exercise the non-recursive
+implementation unchanged.
+
+`./check.sh` passes: 4 regression files / 67 assertions, 101 unit assertions.
+
+## External test corpus gate: LuaJIT-test-cleanup (2026-12-10)
+
+This closes the last unchecked Phase 0 item, which was blocked on the missing
+`LuaJIT/LuaJIT-test` repository (still HTTP 404) and on the three failures the
+nearest corpus reports on this build.
+
+### What was vendored
+
+`test/luajit-test/` is the `test/` subtree of `LuaJIT/LuaJIT-test-cleanup` at
+commit `014708b` (2016-10-19), unmodified; `test/luajit-test/VENDORED.md`
+records the source, commit, license note and excludes the upstream `bench/`
+tree. The corpus index selects **508 tests**: `lang/`, `lib/` (including
+`lib/ffi` and the bytecode-dump cases under `bc/`), `computations.lua`,
+`trace/` (trace-start/abort expectations) and `opt/` (the optimizer corpus:
+sink, DSE, fold, fwd, loop). It needs no network, no writable cwd and no
+`$HOME`; a full run takes ~0.3 s.
+
+### Why there is a skip list, and how it is expressed
+
+The three failures are 2016-era expectations that LuaJIT 2.1 has since changed,
+not defects in this tree:
+
+| Test (`lib/contents.lua`) | Failure | Cause |
+| --- | --- | --- |
+| `pre-5.2 math` (line 58) | `assert(math.mod)` | `math.mod` alias removed in LuaJIT 2.1 |
+| `pre-5.2 string` (line 72) | `assert(string.gfind)` | `string.gfind` alias removed in LuaJIT 2.1 |
+| `pre-5.2 table` (line 80) | exact table contents | `table.move` added in LuaJIT 2.1 |
+
+Expected failures are keyed by **test name** in
+`test/luajit-test/known_failures.lua`, not by the corpus driver's positional
+test numbers (363/365/366 today, but they shift as soon as the corpus changes).
+`test/luajit-test/run.lua` runs the driver once with `--quiet` (which makes it
+print only failures), then:
+
+- fails if a failure is **not** in the allowlist (new regression),
+- fails if an allowlisted test **starts passing** (stale allowlist, so the list
+  cannot silently rot),
+- fails if the reported test count differs from the pinned `EXPECTED_TESTS`
+  (508), so a corpus update is always noticed.
+
+Both failure directions were checked by temporarily editing the allowlist: a
+removed entry produced `1 unexpected failure(s): lib/contents.lua --- pre-5.2
+math`, and an extra entry produced `allowlist is stale, these now pass:
+lib/contents.lua --- base`.
+
+### Result
+
+`./src/luajit test/luajit-test/run.lua` prints
+
+```
+luajit-test: 505/508 passed, 3 known failure(s)
+```
+
+and exits 0; `./check.sh` now runs unit tests (101 assertions), the regression
+suite (4 files / 67 assertions) and this corpus, then prints `check.sh: OK`.
+This is test hardening only — no benchmark numbers change, and the `-jv`
+baseline for `bench/*.lua` is untouched (see the health-gate section below for
+the correct reading of that baseline).
+
+## Regression hardening: benchmark-suite health gate (2026-12-10)
+
+This adds `test/regression/tests/test_bench_suite.lua`, which runs every
+`bench/*.lua` once under `luajit -jv` in a child process and gates `./check.sh`
+on the health of the benchmark suite instead of only on the algorithm
+libraries. It also corrects the "zero aborts" claims above: over 85 fresh
+processes, `bench/algorithms.lua` recorded exactly one aborted recording in
+8 runs (~9%), never more than one per run.
+
+### What the gate asserts (61 assertions, ~0.7 s)
+
+For each of the six benchmark files:
+
+| Check | Why |
+| --- | --- |
+| child exits 0 | every benchmark's own checksum assertion passed (`bench/lib/bench.lua` raises on a mismatch) |
+| exactly the expected benchmark names and checksums (18 total) | workload sizes cannot drift silently and the report cannot be emptied |
+| `traces >= 1` | the file really ran under the recorder; a JIT-less run would make the abort checks vacuous |
+| traces <= per-file ceiling | the pre-Phase-2 churn (163-1009 traces for `algorithms.lua`) fails the gate |
+| aborts limited to the documented reasons, at most 2 | a *new* abort class (or a sieve/unroll abort) fails immediately |
+| the other five files: zero aborts | those files are deterministically clean (15 fresh processes each) |
+
+`-jv` needs `src/jit` on `package.path`; without it `luajit` exits 1 with
+`unknown luaJIT command or jit.* modules not installed`. The gate injects
+`LUA_PATH=<repo>/src/?.lua;;` into the child environment itself, and the
+`traces >= 1` check stays as defense in depth for a build where `-jv` loads but
+records nothing.
+
+### The residual, non-deterministic aborts
+
+Method: `LUA_PATH=src/?.lua ./src/luajit -jv bench/algorithms.lua` in 85 fresh
+processes (25 + 60), parsing the `[TRACE --- ...]` lines (one process per run,
+never reusing JIT state).
+
+| Abort (trace start -- reason) | Occurrences |
+| --- | ---: |
+| `quicksort.lua:24 -- inner loop in root trace at quicksort.lua:32` (stack-drain loop becomes root, partition loop is nested) | 3 |
+| `inner loop in root trace at binary_search.lua:34` (a driver-loop root reaches the search loop) | 4 |
+| `binary_search.lua:33 -- leaving loop in root trace at binary_search.lua:29` (search loop root, tail-recursive query transition leaves it) | 1 |
+
+That is 8 aborting runs out of 85 (~9%), and no run recorded two aborts. The
+other five benchmark files recorded **zero** aborted recordings in 15 fresh
+processes each, with stable trace counts: `coroutine.lua` 9, `ffi.lua` 6,
+`numeric.lua` 3, `string.lua` 8, `table.lua` 12.
+
+Why this is non-deterministic: both residual cases have two loops in one traced
+call graph. Whichever loop crosses its hot count first becomes the root trace;
+when the recorder then reaches the other loop it cannot record a nested loop
+and aborts the recording (`inner loop in root trace`), and the tail-recursive
+query transition can instead produce `leaving loop in root trace`. Trace/GC
+timing decides the winner, so the reason *classes* are stable but the rate is
+not. This is the same effect the Phase 2 audit described for the recursive
+sort; the explicit stack reduced it from 0-5 aborts to ~0.04 per run but did
+not remove the second loop.
+
+### Result of the gate
+
+- `./check.sh` passes: 101 unit assertions, **5 regression files / 128
+  assertions**, 505/508 vendored corpus tests, `check.sh: OK` in ~4.7 s.
+- 20 consecutive gate runs passed; the ~9% algorithms abort rate fits inside
+  the per-run budget of 2.
+- Mutation checks: an injected `sieve.lua` abort failed with `algorithms.lua:
+  no undocumented abort reasons: expected 0, got 1`, while an injected real
+  quicksort abort passed; pointing the gate's `LUA_PATH` at a missing directory
+  failed at the exit-status assertion.
+- Observed trace counts used for the ceilings: `algorithms.lua` 50-60 (aborting
+  runs record extra side traces), the other files as listed above. Ceilings are
+  120 / 20 / 16 / 12 / 20 / 30 (algorithms / coroutine / ffi / numeric /
+  string / table). The algorithms ceiling and abort allowlist were tightened
+  later when the flat binary-search driver removed one abort family — see
+  "Flat binary-search query driver" below.
+
+### Rejected fixes for the residual aborts
+
+A single flat state-machine loop (stack drain and partition in one loop) would
+make aborts structurally impossible. It was measured on the isolated
+100k-element LCG sort (the `sort_sum` workload), median of 9 interleaved A/B
+pairs of 5 sorts each, checksum-verified:
+
+| Merged-loop shape | Current | Merged | Delta |
+| --- | ---: | ---: | ---: |
+| flag tested first (`if scan then if i <= gt ...`) | 10.94 ms | 11.31 ms | +3.4% |
+| reordered flag, hot path identical to the partition loop | 13.62 ms | 20.03 ms | +47% |
+| no-flag state machine | 11.59 ms | 19.27 ms | +66% |
+
+The flag-first variant is the cheapest but still costs twice the ~1.8% the
+explicit stack gained, so it was rejected: a diagnostics improvement is not
+worth a benchmark regression. Extracting the partition into its own function
+(the stack loop calls `partition`) still aborted in 1 of 40 fresh processes,
+confirming that the recorder follows Lua calls into the callee's loop either
+way.
+
+That rejection was later overturned by a cheaper shape: if the partition's
+own exit test (`i > gt`) doubles as the range-bookkeeping branch instead of a
+separate flag test, the merged loop is free. See "Single-loop quicksort" at the
+end of this file.
+
+A flattened binary-search driver (query transition and search step in one loop)
+matched the checksum (`59994`) and measured only 15.54 -> 15.58 ms (+0.4%), so
+it is a viable follow-up that would remove one abort family; it is left
+unchecked in `TASKS.md` for a later iteration.
+
+## Flat binary-search query driver (2026-12-10)
+
+Implemented the follow-up: `bench/lib/binary_search.lua`'s `M.count` no longer
+drives queries from a tail-recursive helper. It is now one flat loop whose
+`lo <= hi` arm performs a search step (advancing to the next query and resetting
+the bounds on a hit) and whose other arm advances to the next query on a miss.
+The function therefore contains exactly one loop: neither the old
+`inner loop in root trace` family (search loop nested in the driver) nor the
+`leaving loop in root trace` family (tail-recursive transition leaving the
+search loop) is reachable. `M.search` is unchanged and the duplicate lookup
+logic is still cross-checked against it.
+
+### Abort measurements
+
+Each sample is a fresh `LUA_PATH=src/?.lua ./src/luajit -jv
+bench/algorithms.lua` process.
+
+| Version | Processes | binary_search aborts | quicksort aborts |
+| --- | ---: | ---: | ---: |
+| tail-recursive driver (before) | 100 | 3 | 9 |
+| flat loop (after) | 200 + 60 | **0** | 16 + 5 |
+
+So the binary-search family is gone (0/260) and the only residual family is
+the quicksort stack-drain/partition pair at ~8% of runs. Trace counts with the
+flat driver: 48-50 on clean runs, 57-58 when the quicksort abort fires (the
+aborting run records extra side traces). The `algorithms/search` checksum is
+unchanged at `59994`.
+
+### Runtime cost
+
+The isolated search workload (`n = 10000`, `searches = 120000`, best of 3 calls
+per process) was A/B measured with 15 interleaved process pairs, each loading
+the old and new module:
+
+| Version | Median |
+| --- | ---: |
+| tail-recursive driver | 15.49 ms |
+| flat loop | 15.67 ms |
+
+That is **+1.1%**, higher than the +0.4% estimate made with fewer samples
+before this change, but still far below the +3.4% that made the merged
+quicksort loop unacceptable. The trade was accepted because it removes an
+entire non-deterministic abort family and lets the health gate become
+strictly tighter.
+
+### Health-gate tightening
+
+`test/regression/tests/test_bench_suite.lua` now enforces:
+
+- `algorithms.lua` abort budget **1** (was 2; no run in 285 has ever recorded
+  two aborts),
+- the abort allowlist is only `quicksort.lua:` with reason `inner loop in root
+  trace`; `binary_search.lua:` and the reason `leaving loop in root trace` were
+  removed (the latter was only produced by the deleted tail-recursive driver),
+- the `algorithms.lua` trace ceiling drops from **120 to 72** (twice the
+  worst observed 57-58, still far below the pre-Phase-2 163-1009 churn).
+
+`test/regression/tests/test_binary_search.lua` grew from 13 to 17 assertions:
+besides the existing linear-scan comparison it now cross-checks `M.count`
+against `M.search` on a small array and pins the zero-query and few-query
+boundary workloads (the flat loop's transition arm). `./check.sh` therefore
+runs 5 regression files / **132** assertions.
+
+
+
+## Single-loop quicksort (2026-12-10)
+
+Adopted the last structural fix from the Phase 3 trace work: `bench/lib/quicksort.lua`
+now contains exactly one loop. The explicit range stack is still there, but the
+stack drain is no longer a loop of its own. The partition step is the loop body,
+and its natural end (`i > gt`) is also the range-bookkeeping step: push the
+non-empty children, pop the next pending range and re-arm `pivot`/`lt`/`gt` in
+the same iteration. Before, whichever of the two loops (drain at the old line
+24, partition at the old line 31) reached its hot count first became the root
+trace; when the recorder then reached the other loop it aborted with
+`inner loop in root trace` (~8% of fresh processes in the original sample).
+
+### Why the earlier merged-loop rejections do not apply
+
+The merged shapes measured in the Phase 3 audit put the drain behind a separate
+flag test in the loop head (`if scan then ...`), or reordered the hot path; they
+cost +3.4%, +47% and +66%. The done-test shape here does not add a test to the
+hot path: the loop is `while true`, the three-way partition body is unchanged,
+and the `i > gt` comparison that the old inner loop used as its continuation
+test now doubles as the "partition finished" branch. Only the
+once-per-partition bookkeeping moved into that branch, so `pivot`/`lt`/`i`/`gt`
+stay in locals and the hot path is byte-for-byte the old partition body.
+
+An alternative was tried and rejected: keep the two-loop driver but mark it
+`jit.off` and extract the partition into a function, expecting the partition
+loop to record as a clean root. It does not work: `-jv` then prints `JIT
+compilation disabled for function` for every exit back into the driver, plus
+`fallback to interpreter` traces — a new abort class and several fresh traces
+per sort. Discarded.
+
+### Measurements
+
+Absolute runtimes on this machine are ~19.8 ms for `algorithms/quicksort` (the
+Phase 2 numbers, ~11 ms, came from different measurement runs), so only
+interleaved A/B process pairs are comparable.
+
+| Metric | Two-loop (before) | Single loop (after) |
+| --- | ---: | ---: |
+| isolated 100k LCG sort, mean of 15 process pairs | 19.571 ms | 19.634 ms (+0.3%) |
+| `bench/algorithms.lua` quicksort, median of 15 process pairs | 19.796 ms | 19.807 ms (+0.06%) |
+| same, mean | 19.813 ms | 19.914 ms (+0.5%) |
+| root loop traces per run (`-jv`) | 2 (`quicksort.lua:24`, `:31`) | **1** (`quicksort.lua:29`) |
+| aborted recordings, fresh processes | 0/260 this session (8% in the original sample) | **0/300** |
+| traces per `bench/algorithms.lua` run | 49-50 | 59-61 |
+
+`bench/run_bench.sh` with `RUNS=7` reports 19.792 ms for `algorithms/quicksort`,
+61 traces / 0 aborts for `algorithms.lua` and zero aborts for the other five
+files.
+
+The trace count rises by ~11 side traces because the done-test branch adds
+data-dependent guards (`lt - 1 > lo`, `gt + 1 < hi`, `top == 0`) that the old
+inner loop did not have. That is still far below the Phase 2 churn
+(163-1009 traces) and below the gate ceiling.
+
+Note: the two-loop abort could not be reproduced on this machine (0/260 fresh
+`bench/algorithms.lua` processes), which is exactly why the fix is judged by
+the structural trace shape instead of by abort rates.
+
+### Regression coverage and gate changes
+
+`test/regression/tests/test_bench_suite.lua` now:
+
+- asserts **zero** aborted recordings for every benchmark file. The abort
+  allowlist (and its only `quicksort.lua:` entry) is gone; the binary-search
+  family had already been removed with its flat driver,
+- asserts that `bench/algorithms.lua` records **exactly one** root loop trace
+  mentioning `quicksort.lua` (`[TRACE n quicksort.lua:29 loop]`), pinning the
+  one-loop shape rather than only the result. Mutation-checked by putting the
+  old two-loop implementation back: it fails with
+  `algorithms.lua: quicksort records exactly one root loop trace: expected 1, got 2`,
+- raises the `algorithms.lua` trace ceiling from 72 to 78 (observed 59-61, so
+  ~1.3x headroom; still less than half of the pre-Phase-2 minimum of 163).
+
+The gate passed 25/25 consecutive runs. `test_quicksort.lua` keeps its 32
+assertions: all correctness, degenerate-shape, deep-stack and JIT/interpreter
+parity checks are unchanged; only the comments were updated to match the new
+stack semantics (sorted/reverse input now produces the deepest pending-range
+stack, `organ_pipe` the smallest). The regression suite is 5 files /
+127 assertions.
+
+
+
+## Numeric benchmark parity coverage (2026-12-10)
+
+First slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The benchmark hot loops moved from `bench/numeric.lua`
+into `bench/lib/numeric.lua`, and `bench/numeric.lua` is now a thin caller of
+`numeric.int_sum`, `numeric.float_mix` and `numeric.bit_mix` at the original
+sizes. This follows the sieve/quicksort/binary-search pattern: the regression
+test loads the exact module the benchmark times instead of a re-typed copy.
+
+- All three benchmark checksums are unchanged
+  (`400000020000000`, `125000011250000`, `377065184`).
+- `luajit -jv bench/numeric.lua` records exactly three root loop traces
+  (`numeric.lua:17`, `:26`, `:37` in the module), one per workload, with no
+  aborts. That is the same shape as before the move; the health gate's
+  `numeric.lua` ceiling of 12 traces and zero-abort rule still hold.
+- Runtime is unchanged within run-to-run noise (one `RUNS=5` sample of
+  `bench/numeric.lua`: 21.9 / 24.6 / 26.4 ms for `int_sum` / `float_mix` /
+  `bit_mix`, matching the pre-move sample).
+
+### New `test/regression/tests/test_numeric.lua` (25 assertions)
+
+- `int_sum`: pins `n = 0, 1, 2, 10, 1000` and cross-checks every `n <= 200`
+  against the closed form `n * (n + 1)`.
+- `float_mix`: cross-checks every `n <= 200` against the exact closed form
+  `floor(0.25n + 0.3125n(n+1))` (all terms are dyadic at these sizes, so the
+  comparison is exact) and pins `n = 1000`.
+- `bit_mix`: pins prefixes at `n = 0, 1, 2, 3, 10, 100, 1000, 2000` against
+  values produced by an independent Python 32-bit rotate/xor/mask reference,
+  which catches a wrong rotation direction or a missing final mask.
+- JIT/interpreter parity via `h.jit_consistent` at `n = 20000` for all three
+  loops, and `h.assert_traced` for each loop so the parity comparison cannot
+  silently run only in the interpreter.
+
+`./check.sh` now runs 6 regression files / 152 assertions. The remaining
+families (table, string, coroutine, ffi) are split into per-family subtasks in
+`TASKS.md`.
+
+
+
+## Table benchmark parity coverage (2026-12-10)
+
+Second slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The three table workloads moved verbatim from
+`bench/table.lua` into `bench/lib/table.lua` (`array_sum`, `hash_sum`,
+`alloc_sum`), and `bench/table.lua` is now a thin caller at the original sizes.
+As with numeric/sieve/quicksort/binary-search, the regression test loads the
+exact module the benchmark times.
+
+- All three benchmark checksums are unchanged
+  (`200010000000`, `800400000`, `2000040000000`).
+- `luajit -jv bench/table.lua` still records 12 traces / 0 aborts. The loops are
+  unchanged, only their enclosing function locals moved into the module; the
+  health gate's `table.lua` ceiling of 30 traces and zero-abort rule still hold.
+- A `RUNS=3` sample of the full suite gives `table/array_sum` 31.949 ms,
+  `table/hash_sum` 42.881 ms and `table/alloc_sum` 42.165 ms, consistent with
+  earlier table samples (`~32 / ~44 / ~42 ms`), i.e. no measurable change.
+
+### New `test/regression/tests/test_table.lua` (26 assertions)
+
+- Pins small values for all three loops, including the zero-round and
+  zero-element edges.
+- Cross-checks a `rounds = 0..5` x `n = 0..100` grid against closed forms
+  instead of another copy of the loops:
+  `array_sum`/`hash_sum` = `rounds * n(n + 1) / 2`, `alloc_sum` =
+  `rounds * n(n + 2)`. All products are well below 2^53, so the comparisons are
+  exact. The hash loop is included so a broken string-key path (e.g. a wrong
+  key shape that collides for all `i`) cannot pass unnoticed.
+- JIT/interpreter parity via `h.jit_consistent` at `20x2000`, `10x200` and
+  `20x2000` respectively, with the expected value supplied from the closed form
+  so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for each loop, so the parity checks cannot silently run only
+  in the interpreter.
+
+`./check.sh` now runs 7 regression files / 177 assertions. The remaining
+families (string, coroutine, ffi) stay as per-family subtasks in `TASKS.md`.
+
+
+
+## String benchmark parity coverage (2026-12-10)
+
+Third slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The `concat_rounds`, `find_rounds` and
+`format_rounds` loops plus the shared 10 KB `haystack` moved verbatim from
+`bench/string.lua` into `bench/lib/string.lua`, and `bench/string.lua` is now a
+thin caller at the original sizes. As with the other families, the regression
+test loads the exact module the benchmark times.
+
+- All three benchmark checksums are unchanged (`4735200`, `12000000`,
+  `3866680`).
+- `luajit -jv bench/string.lua` records the same 8 traces / 0 aborts before and
+  after the move, in 10/10 fresh processes each. That is still well under the
+  health gate's `string.lua` ceiling of 20 traces and its zero-abort rule.
+- Process runtime is unchanged: 15 interleaved runs of the whole benchmark
+  against the pre-move file (`git show HEAD:bench/string.lua`) give a 153 ms
+  median for both; a `RUNS=3` suite sample reports 24.880 / 22.168 / 26.381 ms
+  for concat / find / format, matching earlier string samples.
+
+### New `test/regression/tests/test_string.lua` (26 assertions)
+
+- Pins the haystack (`string.rep("abc123xyz,", 1000)`, 10000 bytes), so a
+  changed block count or needle in the library cannot silently move the search
+  total.
+- Pins small values for all three loops, including the zero-round and
+  zero-element edges.
+- Cross-checks whole ranges against independent byte-length models instead of
+  another copy of the loops:
+  - `concat_rounds` on a `rounds = 0..5` x `n = 0..100` grid against
+    `rounds * (4n + decimal digits of 1..n + n - 1)`,
+  - `find_rounds` on `rounds = 0..5` against `rounds * 1000 matches * 6 bytes`
+    (one `123xyz` per block, none crossing a block boundary),
+  - `format_rounds` for `n = 0..300` against
+    `sum(#i + 9 + #floor(i/2))`, because `%.2f` always renders `i * 0.5` as
+    `floor(i/2)` plus `.00`/`.50`.
+- JIT/interpreter parity via `h.jit_consistent` at `5x300` (11455 bytes),
+  `3` scans (18000 bytes) and `2000` records (30676 bytes), with the expected
+  value supplied from the models above so a parity pass cannot hide a wrong
+  result.
+- `h.assert_traced` for each loop, so the parity checks cannot silently run only
+  in the interpreter.
+
+`./check.sh` now runs 8 regression files / 205 assertions. The remaining
+families (coroutine, ffi) stay as per-family subtasks in `TASKS.md`.
+
+## Coroutine benchmark parity coverage (2026-12-10)
+
+Fourth slice of the Phase 3 task "extend JIT/interpreter parity coverage to the
+non-algorithmic workloads". The `resume_sum` and `wrap_sum` loops moved verbatim
+from `bench/coroutine.lua` into `bench/lib/coroutine.lua`, and
+`bench/coroutine.lua` is now a thin caller at the original sizes. As with the
+other families, the regression test loads the exact module the benchmark times.
+
+- Both benchmark checksums are unchanged (`80000200000`,
+  `320000400000`).
+- `luajit -jv bench/coroutine.lua` records the same 9 traces / 0 aborts before
+  and after the move, in 10/10 fresh processes each. That is still well under
+  the health gate's `coroutine.lua` ceiling of 20 traces and its zero-abort
+  rule. Moving the loop bodies also moves the line numbers in the trace
+  diagnostics (`coroutine.lua:19-38` instead of `:7-24`), which the gate does
+  not pin.
+- Runtime is unchanged within noise: 7 interleaved runs of the whole benchmark
+  against the pre-move file (`git show HEAD:bench/coroutine.lua`) give medians
+  of 24.245 -> 23.837 ms for `coroutine/resume` and 23.626 -> 24.059 ms for
+  `coroutine/wrap` (-1.7% / +1.8%, i.e. the run-to-run spread of this
+  coroutine-heavy workload).
+
+### New `test/regression/tests/test_coroutine.lua` (16 assertions)
+
+- Pins small values for both drivers, including `n = 0`, which exercises the
+  "first resume already reports dead" arm of `resume_sum` and the zero-trip
+  driver loop in `wrap_sum`.
+- Cross-checks every `n = 0..200` against `n(n + 1) / 2`, computed independently
+  of the loops. Both drivers yield 1..n exactly once, so any wrong yield count
+  or a skipped/duplicated value shows up as a mismatch.
+- JIT/interpreter parity via `h.jit_consistent` at `n = 5000` (12502500) and
+  `n = 10000` (50005000), with the expected value supplied from the closed form
+  so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for both drivers, so the parity checks cannot silently run
+  only in the interpreter. The resume/yield pairs are stitched, so a trace
+  appears within a couple of calls.
+- Mutation-checked: yielding `i + 1` instead of `i` makes the small-value
+  assertion fail, and yielding `n - 1` values while still resuming `n` times
+  makes `wrap_sum` raise inside the benchmark module.
+
+`./check.sh` now runs 9 regression files / 219 assertions. The remaining family
+is `ffi`, still a subtask in `TASKS.md`.
+
+## FFI benchmark parity coverage (2026-12-10)
+
+Fifth and last slice of the Phase 3 task "extend JIT/interpreter parity coverage
+to the non-algorithmic workloads". The `ffi.cdef` plus the `struct_sum` and
+`memcpy_rounds` loops moved verbatim from `bench/ffi.lua` into
+`bench/lib/ffi.lua`, and `bench/ffi.lua` is now a thin caller at the original
+sizes. As with the other families, the regression test loads the exact module
+the benchmark times, so it gets the same struct layout and the same C symbol
+declaration.
+
+- Both benchmark checksums are unchanged (`1200000000000`, `120`).
+- `luajit -jv bench/ffi.lua` still records 6 traces / 0 aborts in 10/10 fresh
+  processes before and after the move, well under the health gate's `ffi.lua`
+  ceiling of 16 traces and its zero-abort rule.
+- Runtime is unchanged. The first A/B looked like a ~1.5% memcpy regression
+  (17.9 -> 18.16 ms), but that was trace-code placement, not the refactor:
+  running the *same file content* copied to a different filename reproduces
+  either 17.9 or 18.2 ms, and the call form (module field vs. local alias) flips
+  with it. The controlled comparison below puts both versions in copies with
+  equal-length names: 9 interleaved process pairs give `ffi/memcpy`
+  18.147-18.191 ms (new) vs 18.137-18.226 ms (old), and `ffi/struct_sum`
+  15.690-15.961 ms (new) vs 15.703-15.950 ms (old), i.e. identical. The trace
+  count is 6 for both, so the split adds no trace churn.
+
+### New `test/regression/tests/test_ffi.lua` (24 assertions)
+
+- Pins small values for both loops, including the zero-round and zero-element
+  edges: `struct_sum(rounds = 0, n)` is 0 because no pass runs, and
+  `memcpy_rounds(0, size)` is 0 because a fresh `ffi.new` buffer is zero-filled
+  and nothing is copied. That second edge is what proves the workload really
+  goes through `memcpy`: with `rounds >= 1` the copied `i % 251` pattern yields
+  20 (1025 bytes), 120 (4096 bytes) and 900 (10000 bytes).
+- Cross-checks `rounds = 0..5` x `n = 0..100` of `struct_sum` against the closed
+  form `rounds * n^2` (per round `2 * n(n-1)/2 + n`), and a
+  `rounds = 0..5` x `{0, 1, 1024, 1025, 2048, 4096, 8192, 10000}` byte-size grid
+  of `memcpy_rounds` against a stepped source sum computed in the test. All
+  values are far below 2^53, so the comparisons are exact.
+- Asserts the checksum is independent of the copy count for `rounds = 1..5`
+  (the copies preserve the buffer), so a partial-copy or off-by-one `size`
+  bug in `memcpy_rounds` cannot pass.
+- JIT/interpreter parity via `h.jit_consistent` at `2x5000` points
+  (50,000,000) and `300x10000` bytes (900), with expected values supplied from
+  the models above, so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for both loops, so the parity checks cannot silently run
+  only in the interpreter.
+- Mutation-checked: changing `p[i].y = i + 1` to `i + 2` fails the pinned
+  small values, and changing the 1024-byte sampling stride to 512 fails the
+  1025-byte edge.
+
+`./check.sh` now runs 10 regression files / 243 assertions. All five
+non-algorithmic benchmark families (numeric, table, string, coroutine, ffi) now
+have JIT/interpreter parity coverage of their exact benchmark code.
+
+## Algorithms benchmark parity coverage (2026-12-10)
+
+Last slice of the Phase 3 task "extend JIT/interpreter parity coverage"; it
+finishes `bench/algorithms.lua`, whose `sieve`, `quicksort` and `search`
+workloads were already covered. The remaining `sort_sum`, `fib_sum` and
+`matmul` drivers moved verbatim from `bench/algorithms.lua` into
+`bench/lib/algorithms.lua`, which also loads `bench/lib/quicksort.lua` through
+`debug.getinfo(1, "S").source`, so the module does not depend on the caller's
+cwd. `bench/algorithms.lua` is now a thin caller at the original sizes.
+
+- Both checksums are unchanged (`106426113807872` for `sort_sum(100000)`,
+  `25000000` for `fib_sum(1000000)`), and `matmul(200)` still returns `5212`.
+- `luajit -jv bench/algorithms.lua` records the same 61 traces / 0 aborts
+  before and after the move, in 25/25 fresh processes for each version; the
+  health gate's `algorithms.lua` ceiling of 78 and its zero-abort rule are
+  untouched. In particular the "exactly one quicksort root loop trace"
+  assertion still holds, because the sort itself stayed in
+  `bench/lib/quicksort.lua`.
+- Runtime is unchanged: 9 interleaved whole-benchmark process pairs give
+  medians `fib` 31.945 -> 31.890 ms, `quicksort` 15.367 -> 15.357 ms,
+  `matmul` 13.504 -> 13.446 ms, `search` 21.582 -> 21.575 ms and `sieve`
+  28.489 -> 28.787 ms (the sieve code is untouched; a separate 10-pair sample
+  gives 27.494 -> 27.932 ms, i.e. run-to-run noise). Two same-length filename
+  copies were used for the A/B, so JIT code placement does not confound it.
+
+### New `test/regression/tests/test_algorithms.lua` (25 assertions)
+
+- `sort_sum`: pins `n = 0, 1, 2, 3`, then compares every `n = 0..200` and
+  `n = 10000` against an independent LCG sum. This is the strongest cheap
+  oracle for the sort-and-sum driver: sorting cannot change the sum, so a sort
+  that drops, duplicates or truncates elements changes the result.
+- `fib_sum`: replicates the recurrence to pin F(50) = 12586269025 and
+  F(51) = 20365011074, pins `rounds = 0` and `rounds = 1`
+  (586269025 = F(50) mod 1e9), then checks the closed form
+  `(rounds * F(50)) % 1e9` for every `rounds = 0..100`, which catches an
+  off-by-one in the 50-round inner loop or a missing per-round reduction.
+- `matmul`: reference evaluation with `k` as the outer loop (the transpose of
+  the benchmark's loop order) plus the row/column build in the test, compared
+  for every `n = 1..40`; pins `n = 1` (8) and the benchmark `n = 200` (5212).
+- JIT/interpreter parity via `h.jit_consistent` at `sort_sum(20000)`,
+  `fib_sum(20000)` and `matmul(60)`, with expected values supplied from the
+  models above, so a parity pass cannot hide a wrong result.
+- `h.assert_traced` for all three workloads, so the parity checks cannot
+  silently run only in the interpreter.
+- Pins the two full-size benchmark checksums directly and mutation-checked:
+  shifting `a[i][j]` to `(i + j + 1) % 7` fails the `n = 1` pin, using 49
+  Fib rounds fails the `rounds = 1` pin, and summing `1..n-1` in `sort_sum`
+  fails the first LCG-sum pin.
+
+`./check.sh` now runs 11 regression files / 268 assertions. Every benchmark
+family in `bench/` (all 18 benchmarks, including the five algorithms
+workloads) is now parity- and model-checked against the exact code the
+benchmark times.
+
+## Benchmark-harness filter and regression gate (2026-12-10)
+
+First slice of the new Phase 4 task. `test/regression/tests/test_bench_suite.lua`
+gates each `bench/*.lua` file under `-jv`, but `bench/run_bench.sh` -- the script
+that produces every table in this log -- had no test at all, and it silently
+ignored positional arguments (`./bench/run_bench.sh algorithms.lua` ran all six
+files), so single-file iteration could not be tested either.
+
+### `bench/run_bench.sh` change
+
+- Arguments are now parsed in a loop: `--append FILE` keeps its meaning and any
+  other positional argument is a benchmark file filter, accepted either as a
+  bare basename (`algorithms.lua`) or as a path (`bench/algorithms.lua`).
+- An unknown name exits 1 and prints the available files, instead of silently
+  falling back to the whole suite. The check happens before the timing loop, so
+  a typo cannot produce a report that looks complete.
+- Filtered runs are the same code path as full runs: one `-jv` diagnostics run
+  and `RUNS` timed runs per selected file, same markdown sections, same
+  abort-reason aggregation.
+- Measured at `RUNS=1`: `algorithms.lua` alone takes 0.50 s vs 1.70 s for the
+  full suite (3 samples each), which is what makes gating the script in
+  `./check.sh` affordable.
+
+### New `test/regression/tests/test_bench_harness.lua` (21 assertions, ~0.5 s)
+
+The test runs the real script (never a copy) with `RUNS=1` and a fixed
+`LUAJIT=<arg[-1]>`, so a failure points at the shipped harness:
+
+- Report structure: the `## Benchmark results` heading, the
+  `Timed runs per benchmark: 1 (median).` line, and numeric non-negative medians
+  parsed out of the report table.
+- Inventory and checksums: exactly `algorithms/{fib,matmul,quicksort,search,sieve}`
+  are reported, each with the checksum already pinned in `test_bench_suite.lua`.
+  This pins the awk pipeline that computes medians and joins them with the
+  checksum column.
+- Filtering: no `numeric/` or `string/` benchmark row appears, and the
+  `### JIT trace diagnostics` table has exactly one row, `algorithms.lua`, with
+  at least one trace and zero aborts. Abort-reason rows are timing dependent
+  (the health gate documents zero), so the test only asserts that any reason row
+  names the selected file.
+- `--append FILE`: the appendix is compared byte-for-byte with the printed
+  report (leading blank line included), so the log-writing path cannot drift.
+- Failure modes: `does_not_exist.lua` exits non-zero, names the file and lists
+  the available files; `RUNS=0` exits non-zero with
+  `RUNS must be a positive integer`.
+- Mutation-checked: forcing the filter branch off (`if false`) makes the test
+  fail on the benchmark inventory with all 18 benchmarks listed, i.e. the test
+  really distinguishes filtered from unfiltered runs. The suite passes 5/5
+  consecutive runs.
+
+`./check.sh` now runs 12 regression files / 289 assertions. Remaining Phase 4
+subtasks (baseline comparison mode, shared `-jv` parsing between the harness and
+the health gate) are recorded in `TASKS.md`.
+
+## Baseline comparison mode for the benchmark harness (2026-12-10)
+
+Second slice of the Phase 4 harness task. Every table in this log was written
+by `bench/run_bench.sh`, but comparing a new run against an old one was a
+by-eye exercise: medians drift a few percent between processes, and a real
+regression is easy to miss or over-read. `--baseline FILE` now gates that
+comparison.
+
+### Usage and semantics
+
+- `./bench/run_bench.sh --baseline FILE [filters...]` prints the usual report
+  plus a `### Baseline comparison` section, and exits 1 if any measured
+  benchmark is a regression.
+- `FILE` is any markdown report containing benchmark rows
+  `| name | median | checksum |`: this script's own output, an appended report
+  file, or `BENCH_LOG.md`. Rows are recognised by a `name/benchmark` key
+  (e.g. `algorithms/fib`), so the `-jv` diagnostics table (`| algorithms.lua |
+  61 | 0 |`) and abort-reason rows are ignored. When a file holds several
+  reports (this log does), the **last** one wins.
+- A benchmark is a regression when its median exceeds
+  `baseline * (1 + BASELINE_TOLERANCE / 100) + BASELINE_SLACK_MS`. Defaults are
+  **20% and 0.5 ms**; both are environment overrides, and the report prints the
+  values it used. A changed checksum is reported as `CHECKSUM a -> b` and also
+  fails: the workload no longer matches, so the timing is not comparable.
+- Baseline-only benchmarks print as "not measured", so a filtered run
+  (`--baseline BENCH_LOG.md algorithms.lua`) compares just the selected file.
+  Benchmarks absent from the baseline are marked `new` and do not fail.
+- A missing baseline file, a file with no benchmark rows, a non-positive
+  `BASELINE_TOLERANCE` and a negative `BASELINE_SLACK_MS` all exit 1 *before*
+  any timing run, so a typo cannot produce a comparison against nothing.
+- The report is printed (and appended when `--append` is used) before the
+  non-zero exit, so a failing run still leaves the evidence in the log.
+
+Baselines are machine- and source-specific. Comparing the current tree against
+the 2026-12-10 initial table in this log flags `algorithms/fib` as a ~28%
+"regression" (24.969 -> ~31.9 ms) even though nothing regressed: the recorded
+numbers came from a different build/placement. Re-record a baseline on the
+same machine with `--append FILE` before gating a branch on it.
+
+### New coverage in `test/regression/tests/test_bench_harness.lua` (21 -> 40 assertions)
+
+The test reuses the report captured from its existing `RUNS=1` filtered run, so
+the primary use case is tested against real output without another synthetic
+format:
+
+- Passing comparison: the captured report, saved with one extra
+  `numeric/int_sum` row and a 100% tolerance, exits 0, prints the comparison
+  section and "passed" summary, lists the extra row as baseline-only, and the
+  comparison row for `algorithms/fib` matches
+  `| name | baseline | current | delta | 25000000 | ok |`, which pins the
+  five-column table shape.
+- Failing comparison: rewriting the `algorithms/fib` median to `0.001` and the
+  `algorithms/matmul` checksum to `999` makes the run exit non-zero, print
+  `REGRESSION`, `CHECKSUM 999 -> 5212` and `Baseline comparison FAILED`, and
+  still print `## Benchmark results`. Both failure classes are checked in one
+  run because the harness accumulates verdicts.
+- Failure modes: a row-less baseline prints "no benchmark rows in baseline
+  report", a missing file prints "cannot read baseline report", and
+  `BASELINE_TOLERANCE=0` is rejected before timing.
+- Mutation-checked: forcing every measured benchmark to `REGRESSION` fails the
+  passing-case assertion, removing the checksum branch fails the
+  `CHECKSUM 999 -> 5212` assertion, and listing every baseline row as
+  baseline-only fails the "not measured" assertion.
+- `run()` in the test now takes optional `KEY=VALUE` environment overrides, so
+  the tolerance is exercised without changing global test state. The whole
+  file runs in ~1.6 s (the original run plus two timed baseline runs; the
+  argument/parse failure modes exit before timing).
+
+`./check.sh` now runs 12 regression files / 308 assertions. The remaining
+Phase 4 subtask (sharing the `-jv` trace/abort parsing between the harness and
+the health gate) was completed in the next change: `bench/lib/jv.lua` is now
+the single parser (see "Shared `-jv` diagnostics parser" below).
+
+## Shared `-jv` diagnostics parser (2026-12-10)
+
+`bench/run_bench.sh` (which writes the diagnostics tables in this log) and
+`test/regression/tests/test_bench_suite.lua` (which fails the suite on any
+aborted trace recording) counted the same `-jv` events with two separate copies
+of the patterns: bash `grep -Ec '^\[TRACE +[0-9]'` / `grep -Ec '^\[(TRACE ---|ABORT)'`
+plus a `sed` for reasons, and Lua `line:match` equivalents. If the output
+format in `src/jit/v.lua` changed, one copy could stop matching while the other
+still counted: the report would keep printing events (`0` aborts included) and
+the health gate would be silently vacuous. This was the last open Phase 4
+subtask.
+
+### `bench/lib/jv.lua`: one definition, two consumers
+
+The patterns now live in `bench/lib/jv.lua`, a plain-Lua module (it needs no
+`jit.*` module, so both consumers load it the same way):
+
+- `jv.parse(text)` returns `{ traces, aborts, reasons }`. Trace lines are
+  `^[TRACE +%d` (including `-- fallback to interpreter` lines); abort lines are
+  `^[TRACE ---` or `^[ABORT`. Abort reasons are the text after the **last**
+  ` -- ` before the closing `]`, aggregated worst-first with alphabetical ties,
+  preserving the old `sort | uniq -c | sort -rn` ordering.
+- `jv.is_root_loop(line)` / `jv.loop_roots(text, needle)` keep the unchanged
+  definition used to pin the quicksort shape: a ` loop]` trace with no
+  `(parent/exit)` side-trace prefix.
+- **Drift guard:** any other line that starts with `[` and mentions trace or
+  abort raises `jv: unrecognized JIT diagnostic line: ...`. Ordinary output
+  that merely contains the word "trace" is ignored.
+- Script mode (`luajit bench/lib/jv.lua CAPTURED_OUTPUT`) prints
+  `traces<TAB>n`, `aborts<TAB>n`, `reason<TAB>count<TAB>reason` rows and exits
+  non-zero on an unreadable file or on drift.
+
+`bench/run_bench.sh` now runs that script mode on the captured `-jv` stderr and
+reads the three row kinds with one `awk` each (the diagnostics count row and
+the abort-reason rows are unchanged). With `set -e`, a drift error aborts the
+report instead of publishing zero counts. `test_bench_suite.lua` `dofile`s the
+same module instead of its own `parse`/`loop_roots` copies.
+
+### Verification
+
+- Report parity: `RUNS=1 ./bench/run_bench.sh algorithms.lua` still reports
+  `| algorithms.lua | 61 | 0 |` and "No aborted trace recordings.", identical
+  to the pre-change output; the five medians/checksums are unchanged.
+- Reason extraction was checked on a synthetic summary with two abort reasons:
+  rows render as `| x.lua | 2 | inner loop in root trace at x.lua:3 |` and
+  `| x.lua | 1 | NYI: bytecode 42 at x.lua:9 |`, so the reason text keeps its
+  spaces.
+- Mutation check: changing the trace pattern in `bench/lib/jv.lua` to
+  `^[TRACEX` makes `test_jv_parser.lua` fail immediately with
+  `jv: unrecognized JIT diagnostic line: [TRACE   1 sieve.lua:16 loop]`
+  (and non-zero script mode), so the gate cannot go quiet.
+- `./check.sh` passes: 13 regression files / 338 assertions (was 12 / 308).
+
+### New `test/regression/tests/test_jv_parser.lua` (30 assertions)
+
+Pins the parser against the exact line shapes `src/jit/v.lua` emits (root and
+side loop traces, recorded side traces, a root side trace with `-> N`, a
+fallback trace, `[TRACE --- ... -- reason]` with both reason locations, and a
+legacy `[ABORT ...]`):
+
+- counts 6 recorded traces / 3 aborts from the sample and aggregates 3 reasons,
+  with padded 3-column trace numbers accepted,
+- counts 2 root loop traces, excludes side loop traces (`[TRACE 2 (1/0) ... loop]`),
+  excludes aborted quicksort lines and the `-> N` root side trace, and matches
+  plain-text needles (`sieve.lua:`, `algorithms.lua:`),
+- pins the drift guard for a renamed trace-number field and a lowercased tag,
+  and that ties/multiplicities sort worst-first,
+- runs the script mode on the sample and on a **real** `-jv` run of a small
+  loop (at least one trace) and compares its `traces`/`aborts` rows with the
+  library result, so the shell harness and the health gate demonstrably parse
+  identically,
+- pins both script-mode failure modes (`cannot read diagnostics file`,
+  `unrecognized JIT diagnostic line`) because `run_bench.sh` relies on the
+  exit status.
+
+## Regression-runner self-coverage (2026-12-10)
+
+`./check.sh` runs every `test/regression/tests/test_*.lua` through
+`test/regression/run.lua`, but the runner was the last untested piece of the
+harness. Its discovery used `ls <dir>/*.lua`, while its own comment (and this
+log) documented `test_*.lua`: a helper module dropped into `tests/` would have
+been executed as a test. More importantly, `--list`, the failure summary and
+the per-file status handling had no coverage, so a regression there could
+silently shrink the suite or report a green run after failures.
+
+### `test/regression/run.lua` changes
+
+- Discovers only `test_*.lua` files, matching the documented contract.
+- New `--dir DIR` selects the test directory (default is still
+  `<script dir>/tests`), so the runner can be driven against fixtures.
+- `--list` and `--dir` are parsed independently, in either order.
+- Unknown options and a `--dir` without a value now exit 1 with a `usage:`
+  message. Previously any extra argument was ignored and the default suite ran,
+  which is exactly the kind of silent misdirection this gate exists to catch.
+- An empty or missing directory still exits 1 with
+  `regression: no test files found in <dir>`, and a failed child still makes
+  the runner exit 1 after every remaining file has run.
+
+### New `test/regression/tests/test_regression_runner.lua` (41 assertions)
+
+The test creates fixtures under a temporary directory and invokes the real
+runner with the same interpreter (`arg[-1]`) that `check.sh` uses:
+
+- all-passing fixture: exit 0, every file announced, sorted execution order,
+  the `regression: ok - 2 files` summary, and each child sees the runner's own
+  interpreter through `arg[-1]`,
+- `--list`: exact path-per-line output, in both argument orders, with zero
+  `==> running` lines (listing executes nothing),
+- failing fixture: the failing file is named in `regression: FAIL ...`, the
+  summary counts `1 of 2 files failed`, the exit status is non-zero, the
+  failing test's stderr is not swallowed, and the later test still runs
+  (`fixture-after-ran`), so one failure cannot hide the rest,
+- discovery contract: a `helper.lua` in `tests/` is neither listed nor
+  executed, while `test_real.lua` runs,
+- empty and missing directories, and `--list` on an empty directory, all exit
+  non-zero with the directory named,
+- a `--dir` path containing a space works (covers the `ls`/`os.execute`
+  quoting),
+- `--bogus` and a bare `--dir` exit non-zero with the option named and
+  `usage:` printed,
+- the real suite lists through the same entry point: this test and the
+  benchmark health gate are discoverable, every listed path exists and matches
+  `test_*.lua`, and listing runs nothing.
+
+The file runs in ~0.1 s (14 child processes, no timing).
+
+### Verification
+
+- Mutation checks: broadening the discovery glob to `*.lua` fails
+  `only test_*.lua files are counted`; replacing `failed = failed + 1` with
+  `failed = failed` fails `a failing test makes the runner exit non-zero`.
+  Both mutations were reverted.
+- `./check.sh` passes: 14 regression files / 379 assertions (was 13 / 338),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## External-corpus gate self-coverage (2026-12-10)
+
+`./check.sh` depends on `test/luajit-test/run.lua` for the whole external
+corpus: it runs the 508-test LuaJIT-test-cleanup corpus and fails the build on
+an unexpected failure, a stale allowlist entry, or a changed test count. That
+was the last untested piece of the harness — its parsing and verdict logic had
+no coverage at all, so a parse regression could either make the gate report
+success while tests fail (silently weakening `check.sh`) or make the allowlist
+stale-fail on every run.
+
+### `test/luajit-test/gate.lua`: pure parsing and verdict
+
+The driver's output parsing and the allowlist decision moved out of `run.lua`
+into `gate.lua`, which has no IO:
+
+- `M.parse(out)` returns `passed`, `failed` (or `passed == nil` when the driver
+  never reported a result), a set of failing test keys and their first-seen
+  order. Under `--quiet` the corpus driver only prints `[n/m] <file> --- <name>`
+  progress lines for failures, and that format is the allowlist key.
+- `M.check(expected, passed, failed, failures, order, known)` returns a list of
+  errors: driver crash, total-count change, unexpected failures, stale
+  allowlist entries. Every problem is reported, not just the first, and the
+  count error comes first as before.
+- The stale-allowlist message now sorts its keys. It used `pairs()` order
+  before, so the same failure could print its two keys in either order.
+
+`run.lua` keeps all IO and gained two options so fixtures can drive the real
+wrapper: `--dir DIR` (corpus directory, default this script's directory) and
+`--expect N` (test count, default the vendored 508). Unknown options, a missing
+option value, and a missing corpus `test.lua`/`known_failures.lua` exit 1 with
+a `luajit-test:` diagnostic; the last case fails before any timing run.
+
+### New `test/regression/tests/test_luajit_test_gate.lua` (51 assertions)
+
+- parse: the real 3-test shape with an interleaved traceback and a glued
+  summary, a summary without a failed count, `0 passed, 1 failed`, a crashing
+  driver (`passed == nil`), and duplicate progress lines deduplicated.
+- verdict: healthy, allowlisted failure, unexpected failure (named), stale
+  allowlist (named and sorted), count change (message explains the fix),
+  count + unexpected reported together in order, crash, and several unexpected
+  failures kept in corpus order.
+- real wrapper on fixture corpora (`test.lua` replays a canned output file):
+  exit 0 and exact summary line for a healthy corpus and for an allowlisted
+  failure, non-zero with the expected message for unexpected / stale / count
+  change / crash, the corpus output echoed on failure, the corpus driver
+  started under the wrapper's own interpreter (`arg[-1]`, proved by a fixture
+  that only reports a result when `jit` is present), unknown option, missing
+  `--dir`/`--expect` values, and a missing corpus directory.
+
+### Verification
+
+- Mutation checks: changing the progress-line pattern from `^[%d+/%d+] ...` to
+  `^[%d+%d+] ...` fails `parse collects only progress-tagged lines as
+  failures`; disabling the stale check (`if false then`) fails `a stale
+  allowlist is one error`. Both mutations were reverted.
+- Real wrapper unchanged: `luajit-test: 505/508 passed, 3 known failure(s)`,
+  exit 0; `--bogus` and `--dir /nope` exit 1 with the documented messages.
+- The new test runs in ~0.05 s (8 fixture child processes, no timing).
+- `./check.sh` passes: 15 regression files / 430 assertions (was 14 / 379),
+  plus the unchanged unit suite (101 assertions) and the external corpus
+  (505/508, 3 known failures).
+
+## Unit-suite gate self-coverage (2026-12-10)
+
+`./check.sh` runs `test/unit/*.lua` with a bare bash glob and nothing checked
+the suite's shape. That was the last untested piece of the harness: a deleted
+unit file, a file that stopped asserting (or forgot `h.done()`, which is the
+only thing that prints the `ok - N assertions` summary), or a counting bug in
+the shared `test/unit/lib/tap.lua` helper would all leave the build green
+while coverage silently shrank.
+
+### New `test/regression/tests/test_unit_suite.lua` (44 assertions, ~0.15 s)
+
+- Inventory: exactly `test_bit.lua`, `test_core.lua`, `test_ffi.lua`,
+  `test_jit.lua` (sorted), so adding or removing a unit file is deliberate.
+- Runs each real unit file in a child process of the same interpreter
+  (`arg[-1]`) and asserts exit 0, the exact `ok - N assertions` summary
+  (13 / 46 / 14 / 28), no `not ok` line and no traceback. A test file that
+  forgets `h.done()` therefore fails (no summary line), and an assertion
+  deleted from a file fails on the count.
+- Pins the total at 101 assertions, the number `BENCH_LOG.md` reports.
+- Unit-tests the TAP helper itself, freshly `dofile`d per case: `ok`/`eq`/
+  `raises` increment the count, passes record no failure, `eq` and `raises`
+  failures raise with `not ok <n>` plus the expected/got values, `done()`
+  raises with the failure tally, and a clean `done()` prints exactly
+  `ok - 2 assertions` (captured by swapping `print`). Without this, a helper
+  that stopped counting would make every count pin vacuous.
+- Asserts `check.sh` still loops over `test/unit/*.lua`, runs each file, and
+  still invokes the regression runner and the external corpus, so a harness
+  edit cannot drop a suite from the build.
+
+No production code or benchmark workload changed; runtimes and checksums are
+untouched by this gate.
+
+### Verification
+
+- Mutation checks (all reverted): deleting `bit.tohex` width from
+  `test_bit.lua` fails the per-file count; removing `h.done()` from
+  `test_ffi.lua` fails `test_ffi.lua: assertion count`; changing `M.count =
+  M.count + 1` to a no-op in `tap.lua` fails the helper assertions.
+- `./check.sh` passes: 16 regression files / 474 assertions (was 15 / 430),
+  plus the unchanged unit suite (101 assertions, pinned by this gate) and the
+  external corpus (505/508, 3 known failures).
+
+## Regression-harness self-coverage (2026-12-10)
+
+`test/regression/lib/harness.lua` is the single source of every
+JIT/interpreter parity verdict and every "this workload really compiled"
+verdict in the regression suite, but it was the one helper nothing tested. A
+bug in its result comparison (never finding a difference, or treating distinct
+tables as equal), a `jit_consistent` that silently ran both passes in the
+interpreter, or a `trace_count` that always returned 0 would make every parity
+and trace assertion in `test/regression/` vacuous while all tests still passed.
+
+### `harness.lua` changes
+
+- Exports `M.results_equal`, so the comparison definition itself can be tested
+  directly instead of only through end-to-end parity cases.
+- `jit_consistent` now reads the caller's global JIT state (`jit.status()`
+  returns the on/off boolean first, followed by the enabled optimization
+  names) and restores it after the 30 compiled calls. Previously it always
+  left the JIT on, which silently changed global state for any caller that had
+  disabled it. With the JIT enabled (every existing caller) behavior is
+  identical, so no workload, checksum, trace count or existing test count
+  changed.
+
+### New `test/regression/tests/test_regression_harness.lua` (52 assertions)
+
+- `results_equal`: equal/different scalars, `NaN == NaN` parity, `nil` vs
+  `false`, array tables, missing/extra elements, hash fields in either order,
+  holes, nested tables, packed-result arity (`n`) and cyclic tables (match,
+  mismatch, and cycle-vs-non-cycle).
+- `jit_consistent`: returns only the first compiled result, performs exactly
+  1 interpreted + 30 compiled calls (`calls == 31`), asserts through the shared
+  TAP helper with `<label>: JIT result matches interpreter`, and leaves the JIT
+  enabled when it was enabled and disabled when it was disabled.
+- `trace_count`: zero after `jit.flush()`, zero with limit 0, non-zero after a
+  hot loop, respects explicit limits, and returns to zero after another flush.
+- `assert_traced`: passes and counts an assertion for a hot function; with the
+  JIT globally off it records exactly one failed assertion with the documented
+  message instead of raising or looping forever.
+
+Each helper is loaded with a fresh `dofile`, so its assertion counter is
+independent of this test's own count.
+
+### Verification
+
+- Mutation checks (all reverted): making `results_equal` always return true
+  fails `different numbers differ`; dropping the JIT-state restore fails
+  `jit_consistent restores a disabled JIT`; making `trace_count` always return
+  0 fails the trace assertions; running 1 instead of 30 compiled calls fails
+  `jit_consistent runs once interpreted and 30 times compiled`.
+- New test runs in ~0.05 s (no child processes, no timing).
+- `./check.sh` passes: 17 regression files / 526 assertions (was 16 / 474),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## Benchmark-driver self-coverage (2026-12-10)
+
+`bench/lib/bench.lua` is the shared driver behind all 18 benchmarks, and
+therefore behind every number in this log: it runs one warm-up call, one timed
+call, compares the checksum and prints the `BENCH<TAB>name<TAB>milliseconds<TAB>checksum`
+line that `bench/run_bench.sh` turns into the results and baseline tables. It
+was the last untested piece of `bench/`, so a wrong call order, a dropped
+checksum comparison, a changed unit or a changed line shape could corrupt or
+invalidate every recorded report while the suite (which only checks the final
+numbers) stayed green.
+
+### New `test/regression/tests/test_bench_driver.lua` (38 assertions, ~0.1 s)
+
+- Output contract: exactly one `BENCH` line per run with exactly four
+  tab-separated fields, the benchmark name verbatim, milliseconds matching
+  `%d+%.%d%d%d`, and the reported checksum taken from the *timed* call (proved
+  in discover mode, where the two calls can return different values).
+- Call sequence: one warm-up plus one timed call on success; a warm-up
+  mismatch must skip the timed call, so a failing benchmark never contributes
+  a timing to the median.
+- Checksum rendering: integers and negative integers keep all digits,
+  fractional values are not rounded, strings are reported raw, `2^53-1` keeps
+  all digits and `2^53` falls back to `9.007199254741e+15` (the `%.0f`/
+  `tostring` boundary the report depends on).
+- Checksums are compared as values, not as formatted text: a `"42"` string
+  does not match the number `42`, even though both print as `42`. Both failure
+  messages are pinned exactly, including their level-2 attribution to the
+  benchmark's call site rather than to `bench.lua`, and a failed run prints no
+  report line.
+- Discover mode: `BENCH_DISCOVER=1` disables both checks and still reports a
+  line; `"0"`, `"true"` and an unset variable all keep the checks enabled (the
+  flag is compared with `== "1"` at load time).
+- Units: a workload that burns 25 ms of CPU reports at least 10 ms, and a
+  trivial workload reports under 10 ms, so a `ms`/`s` mix-up cannot pass.
+
+### Verification
+
+- Mutation checks (all reverted): `%.3f` -> `%.6f` fails "milliseconds are
+  reported with exactly three decimals"; integer `%.0f` -> `tostring` fails
+  the 2^53 digit pin; removing the timed call fails "runs once for warm-up and
+  once timed"; disabling the checksum checks fails "a string checksum does not
+  match the number 42"; `BENCH_DISCOVER ~= nil` fails "BENCH_DISCOVER=0 keeps
+  checksum checks enabled"; `dt * 1000` -> `dt` fails the millisecond pin.
+- No production code or benchmark workload changed; runtimes, checksums and
+  trace counts are untouched by this gate.
+- `./check.sh` passes: 18 regression files / 564 assertions (was 17 / 526),
+  plus the unchanged unit suite (101 assertions) and the external corpus
+  (505/508, 3 known failures).
+
+## Top-level entry-point self-coverage (2026-12-10)
+
+Every other gate in this repository tests a piece of the harness. `./check.sh`
+is the piece that produces the verdict: it builds, runs the `test/unit/` bash
+glob, then `test/regression/run.lua`, then `test/luajit-test/run.lua`, and its
+exit status is what CI reports. Nothing exercised it, so a dropped `set -e`
+(a failing stage would no longer fail the build), a lost `shopt -s nullglob`
+(an empty `test/unit/` would pass the literal glob to the interpreter and fail
+or silently skip), a dropped stage, or a reordering that hides a failure could
+all change the verdict while this suite stayed green.
+
+### New `test/regression/tests/test_check_script.lua` (46 assertions, ~0.27 s)
+
+The test copies the **real** `check.sh` into small fixture trees under
+`os.tmpname()` and runs it with `bash ./check.sh` from inside each tree, so it
+exercises the actual file. Each fixture has a trivial `Makefile` with an `all`
+target and a `src/luajit` shim that appends its first argument to
+`calls.log` and then `exec`s this test's interpreter. The interpreter path is
+absolutized, because `check.sh` starts the runner as `./src/luajit` and
+`arg[-1]` is therefore relative to the repository root.
+
+Pinned behaviour:
+
+- Both half-initialized trees (no `Makefile`; `Makefile` without `src/`) print
+  the skip message, exit 0, print no `check.sh: OK` and invoke no interpreter.
+- A healthy tree: the build runs before the unit suite, both `test/unit/*.lua`
+  files are announced and really executed, the regression stub runs before the
+  corpus stage, and `check.sh: OK` is the last line. The interpreter-call log
+  has exactly five entries in order: `-e`, the two unit files (order-insensitive
+  because it is glob order), `test/regression/run.lua`,
+  `test/luajit-test/run.lua`.
+- An empty `test/unit/` announces nothing, makes only the sanity + regression +
+  corpus calls, and still exits 0. This is the `nullglob` contract.
+- Each failing stage (build, unit file, regression run, corpus) exits non-zero,
+  prints no `check.sh: OK`, and stops the later stages: a failing build makes
+  no interpreter call, a failing unit file stops before the regression suite,
+  a failing regression run stops before the corpus, and a failing corpus leaves
+  the corpus as the last call.
+- The real `check.sh` still starts with `#!/usr/bin/env bash` and contains
+  `set -euo pipefail`; the fail-fast expectations above depend on both. The
+  file under test is read from the repository, so a paraphrase cannot pass.
+
+### Verification
+
+- Mutation checks (all reverted): removing `set -e` fails the strict-mode pin,
+  removing `shopt -s nullglob` fails "an empty unit suite still exits 0"
+  (status 256), deleting the corpus stage fails "the external corpus runs", and
+  swapping the regression and corpus stages fails "the regression suite runs
+  before the corpus".
+- No production code, benchmark workload, checksum, trace count or timing
+  changed; this is a pure gate. The new test runs in ~0.27 s (bash + `make` +
+  five interpreter processes per healthy fixture).
+- `./check.sh` passes: 19 regression files / 610 assertions (was 18 / 564),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## String pattern-matching benchmark family (2026-12-10)
+
+The suite had no workload that enters the string library's **pattern
+matcher**: `bench/lib/string.lua` covers `table.concat`, a *plain*
+`string.find` (`pos, true`, which takes the memchr-style fast path) and
+`string.format`. `string.gsub`, `gmatch` and pattern `match` are C code that a
+traced Lua loop calls into, so they measure the C-call/trace boundary around
+the matcher — a family every other benchmark file misses.
+
+### New family (`bench/pattern.lua` + `bench/lib/pattern.lua`)
+
+Three single-loop workloads, each returning a byte count so the result cannot
+be computed and discarded by the JIT:
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `pattern/gsub` | 350 rounds of building a 500-token `x<i>` line and rewriting it with `"x(%d+)"` -> `"<%1>"` (each token grows by the two angle brackets) | 1011850 |
+| `pattern/gmatch` | 1500 scans of a 40-block `alpha=1,beta=22,gamma=333,` line with `("(%a+)=(%d+)")`, summing capture lengths (20 bytes per block) | 1200000 |
+| `pattern/match` | 25 rounds of 2000 anchored `("k<i>=<7i>"):match("^(k%d+)=(%d+)$")` calls, summing key + value lengths | 432700 |
+
+Sizes are chosen for the documented 15-30 ms band on the reference machine;
+five-sample medians:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `pattern/gsub` | 20.276 | 20.226 | 20.153 |
+| `pattern/gmatch` | 19.782 | 19.968 | 19.702 |
+| `pattern/match` | 19.368 | 19.389 | 19.430 |
+
+### Trace diagnostics
+
+`bench/pattern.lua` records 14 traces (3 root loops + their side/stitch traces
+through `string.gsub`, `string.gmatch`, `string.gmatch_aux` and
+`string.match`) and **zero aborts in 25/25 fresh `-jv` processes**, with the
+trace count pinned at exactly 14 in all 25. Unlike the quicksort/binary-search
+families, the callbacks here never change the root trace, so no allowlist
+entry is needed; the gate ceiling is 20 (~1.4x).
+
+### New `test/regression/tests/test_pattern.lua` (28 assertions)
+
+The loops live in `bench/lib/pattern.lua`, so the test exercises the exact
+code the benchmark times, following the numeric/table/string/coroutine/ffi/
+algorithms pattern. It pins:
+
+- the two properties the byte models rely on, assertable directly:
+  `"x1,x2,x3":gsub("x(%d+)", "<%1>")` yields `"<1>,<2>,<3>"` (the leading `x`
+  and all digits are consumed, so each token grows by exactly 2 bytes), a
+  second match starts at the next non-digit, and `gmatch` yields exactly
+  `alpha:1,beta:22,gamma:333` (greedy `%a+`, so `(%d+)` never eats the comma),
+- independent byte counts built from plain concatenation and `tostring`
+  (never from the pattern calls under test), checked on full grids:
+  `rounds = 0..5` x `n = 0..100` for `gsub`/`match` and `rounds = 0..5` x
+  `blocks = 0..10` for `gmatch`,
+- pinned small values for every workload, including the zero-round, empty-line
+  and zero-record edges (`gsub_rounds(1, 3) = 11`, `gmatch_rounds(1, 1) = 20`,
+  `match_rounds(1, 10) = 40`),
+- JIT/interpreter parity at tracing sizes (20 x 200, 20 x 30, 5 x 500) plus
+  `assert_traced` for all three loops, so the parity checks cannot pass on the
+  interpreter alone.
+
+Mutation checks (all reverted): `"<%1>"` -> `"%1"` (one byte short per token),
+`(%d+)` -> `(%d)` in the gmatch pattern (drops digits), and `i * 7` -> `i` in
+the match workload each fail the corresponding pattern-semantics assertion or
+byte-model grid immediately.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **seven** benchmark
+files and 21 benchmarks: the three new checksums are pinned, `pattern.lua` has
+`benchmarks = 3` and `trace_limit = 20`, and the file keeps the universal
+"zero aborted recordings" rule. No other file's checksum, ceiling or count
+changed. (56 -> 65 assertions.)
+
+### Verification
+
+- `bench/algorithms.lua`, `numeric.lua`, `table.lua`, `string.lua`,
+  `coroutine.lua` and `ffi.lua` reports are byte-identical to before the new
+  file was added (same medians within noise, same checksums, same trace
+  counts), since no existing workload changed.
+- `./check.sh` passes: 20 regression files / 647 assertions (was 19 / 610),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## `table.sort` with a Lua comparator (2026-12-10)
+
+`bench/lib/algorithms.lua` sorted only with the **default** comparator, i.e. the
+C `lj_tab_sort` comparison function; `table.sort(t, cmp)` with a Lua comparator
+is a C-to-Lua callback and was the last hot path in the suite with no coverage.
+The pattern family covers C library calls from a traced loop, but not a C
+function that calls *back* into Lua while the trace is live.
+
+### New workload (`bench/lib/algorithms.lua`)
+
+`M.comparator_sort(rounds, n)` builds a fresh LCG array (the same sequence the
+existing `sort_sum` uses), sorts it with `table.sort(t, ascending)` where
+`ascending` is a Lua function, and returns a checksum. The checksum is the
+**position-weighted** sum `sum(i * t[i])` of the sorted array, reduced mod
+1e9+7 per round. `sort_sum`'s plain sum is sort-invariant, so it cannot detect
+an ordering bug; the weight makes the checksum depend on the exact order, and
+one round's weight sum (6.5e15 at n = 3000) stays below 2^53, so the per-round
+accumulation is exact in a double before the reduction bounds the total.
+
+| Benchmark | Workload | Median 1 | Median 2 | Median 3 | Checksum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `algorithms/comparator_sort` | 12 rounds x 3000 elements | 22.042 | 22.136 | 22.832 | 963484782 |
+
+Three `RUNS=5` reports; all inside the documented 15-30 ms band.
+
+### Trace diagnostics: clean, no new abort family
+
+100 fresh `bench/algorithms.lua` processes under `-jv`: **zero aborts**, trace
+count 69-71 (4 x 69, 7 x 70, 89 x 71). The new workload contributes the same 10
+traces every time:
+
+- the build loop and the weight loop each record as their own root loop trace,
+- the Lua comparator records as its own `return` trace plus one side trace,
+- `table.sort`'s C->Lua callback is **stitched** into the surrounding trace:
+  exactly one `stitch table.sort` line in 100/100 runs.
+
+Unlike the quicksort and binary-search families there is no allowlist entry and
+no `jit.off` fallback: the 12-round outer loop never reaches the hot-loop
+threshold, and the inner loops (n = 3000) do, so the outer loop never starts a
+trace that could reach a second loop. This is a sizing property, not luck:
+sweeping `rounds` in {1, 2, 5, 12, 40, 56, 60, 120} x `n` in
+{0, 1, 2, 10, 100, 1000, 3000} gives 23 aborts over 56 configurations, all at
+`n <= 2` with `rounds >= 40`, where the inner loops are too short to get hot:
+the rounds loop becomes the root trace and aborts with
+`leaving loop in root trace at algorithms.lua:47/50`. That is the existing
+nested-loop family, not a new one, and the benchmark configuration is far from
+the boundary. A `table.move`-based variant (copy in C, then sort) hits the same
+boundary, so the shape does not matter once the inner loops are cold.
+
+### No effect on the existing benchmarks
+
+Five interleaved old/new `bench/algorithms.lua` process pairs (the HEAD version
+run from a copy next to the same `lib/`) show every existing benchmark within
+noise, e.g. sieve 34.6/35.1, 36.0/33.9, 34.8/34.6, 33.7/35.0, 34.2/35.1 ms;
+quicksort 19.7/20.2, 19.8/19.6, 19.6/19.8, 19.7/19.7, 19.8/19.7 ms. All
+checksums are unchanged.
+
+### New coverage in `test/regression/tests/test_algorithms.lua` (25 -> 34 assertions)
+
+- zero-round, empty-array, one-element and two-element pins (the last proves the
+  comparator orders the pair ascending),
+- a `rounds = 0..5` x `n = 0..80` grid against a reference that sorts the same
+  LCG values with the **default** comparator, i.e. the other comparison path,
+- an independent **insertion sort** model for every `n = 0..200`, so the order
+  is verified without relying on `table.sort` at all,
+- JIT/interpreter parity at 5 x 300 (small enough for 31 calls) plus
+  `assert_traced`, so the comparator workload really compiles.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the new checksum, raises
+`algorithms.lua` to `benchmarks = 6`, raises its trace ceiling 78 -> 92 (~1.3x
+the stable 69-71) and asserts exactly one `stitch table.sort` line, which pins
+that the C->Lua callback path is actually traced rather than interpreted.
+(65 -> 67 assertions.) `test_bench_harness.lua`, which mirrors the algorithms
+inventory and checksums for the filtered `run_bench.sh` report, gained the new
+benchmark too (40 -> 41 assertions).
+
+### Verification
+
+- `./check.sh` passes: 20 regression files / 659 assertions (was 647), plus the
+  unchanged unit suite (101 assertions) and external corpus (505/508, 3 known
+  failures).
+
+## Metamethod / object-dispatch benchmark family (2026-12-10)
+
+Every earlier family measured field access, library calls or algorithms, but
+none entered the VM's **metamethod dispatch**: `__index` on a miss and `__add`
+on a metatable-bearing value. That is the path object-oriented Lua spends most
+of its time in, and it has its own traced fast path (the trace guards the
+metatable shape and caches the lookup), so a dispatch regression would be
+invisible in the rest of the suite.
+
+### New family (`bench/oop.lua` + `bench/lib/oop.lua`)
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `oop/method` | 12 rounds of 1.6M `obj:advance()` calls; the method is found through `__index` on the class table and the body writes a field | 46080028800000 |
+| `oop/chain` | 12 rounds of 500k reads of `leaf.unit` / `leaf.extra` / `leaf.own` through a two-hop prototype chain | 60000000 |
+| `oop/arith` | 12 rounds of 1.4M `acc + one` additions on vectors whose class defines `__add` | 16800000 |
+
+Each workload returns an exact integer, so the regression test recomputes it
+from a plain-loop model (no metatables) and the benchmark pins it:
+
+- `method_rounds` = `rounds * step * n * (n + 1) / 2` with `step = 3`,
+- `chain_rounds` = `rounds * n * 10` (`unit` 7 + `extra` 1 + `own` 2),
+- `arith_rounds` = `rounds * n`.
+
+Five-sample medians from three `RUNS=5` reports:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `oop/method` | 20.255 | 20.246 | 20.262 |
+| `oop/chain` | 18.977 | 18.978 | 18.986 |
+| `oop/arith` | 17.722 | 17.736 | 17.743 |
+
+All inside the documented 15-30 ms band. The outer round loop stays below the
+hot-loop threshold, so the inner loops record independently (the same sizing
+rule the comparator workload uses).
+
+### Trace diagnostics: 6 traces, zero aborts, in 25/25 fresh processes
+
+`bench/oop.lua` records **exactly 6 traces and zero aborts in 25/25 fresh
+`-jv` processes**: one root loop trace per workload plus one side trace each.
+
+```
+[TRACE   1 oop.lua:39 loop]            oop/method inner loop
+[TRACE   2 (1/4) oop.lua:37 -> 1]      side: advance() return
+[TRACE   3 oop.lua:56 loop]            oop/chain inner loop
+[TRACE   4 (3/3) oop.lua:55 -> 3]      side: chain re-lookup
+[TRACE   5 oop.lua:83 loop]            oop/arith inner loop
+[TRACE   6 (5/4) oop.lua:86 -> 5]      side: vector allocation
+```
+
+`-jdump` confirms the dispatch is *compiled*, not an interpreter fallback,
+which is the point of the family:
+
+- `oop/method` guards the looked-up function identity and walks the metatable
+  explicitly: `HREFK "__index"` on the class table's node, `HLOAD`, then
+  `HREFK "advance"` and `EQ` against `oop.lua:26`;
+- `oop/arith` inlines the `__add` body into the loop trace (`FUNCF` of the
+  metamethod, then `CALLT setmetatable` for the result).
+
+No allowlist entry, no `jit.off` fallback, and no new abort class.
+
+### New `test/regression/tests/test_oop.lua` (41 assertions)
+
+The loops live in `bench/lib/oop.lua`, so the test runs the benchmark's exact
+code:
+
+- pinned values including every edge (`0` rounds, `0` iterations,
+  `method_rounds(1, 3) = 18`, `chain_rounds(1, 4) = 40`,
+  `arith_rounds(3, 7) = 21`),
+- a `rounds = 0..5` x `n = 0..100` grid against plain-loop models that use no
+  metatables at all,
+- **dispatch** assertions, because a workload can be "optimized" into a plain
+  field read or an inlined method body and still return the right number:
+  the objects carry no `advance`/`__add` field of their own, the class and
+  prototype links are pinned, and mutating the exposed
+  `Counter.advance` / `chain_mid.extra` / `Vec.__add` must change the
+  workload's result (then be restored),
+- JIT/interpreter parity at 3 x 200 plus `assert_traced` for all three loops.
+
+Mutation checks (all reverted): inlining `advance`'s body into the loop (same
+checksum, so only the dispatch assertion catches it — `expected 3000, got 18`),
+changing `chain_mid.extra` to `99` (caught by the grid), and dropping the
+`__add` `+1000` stub (caught by the dispatch assertion). Breaking the `-jv`
+root-loop count (`oop.lua:` needle) fails the health gate.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **eight** benchmark
+files and 25 benchmarks: the three new checksums are pinned, `oop.lua` has
+`benchmarks = 3` and `trace_limit = 10` (~1.7x the stable 6), and it asserts
+exactly **3 root loop traces**, so a workload that stopped tracing cannot hide
+behind a side trace. No other file's checksum, ceiling or count changed.
+(67 -> 77 assertions.)
+
+### Verification
+
+- No existing workload changed: the other seven files report the same
+  checksums, trace counts and medians within noise.
+- `./check.sh` passes: 21 regression files / 710 assertions (was 20 / 659),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## Table-iteration benchmark family (2026-12-10)
+
+The `table.lua` family walks tables with numeric `for` loops, and no other
+family entered the Lua iteration protocol at all. That protocol is where the
+JIT replaces a function call with a loop continuation: `pairs` compiles to the
+specialized `ITERN` bytecode (recorded by `rec_itern`, no per-entry `next`
+call), `ipairs` is the generic `ITERC`/`ITERL` loop over the `ipairs_aux` fast
+function (`recff_ipairs_aux`), and explicit `next(t, k)` calls the `next` fast
+function (`recff_next`). None of those three traced paths was timed or
+diagnosed before, so a dispatch regression there would have been invisible.
+
+### New family (`bench/iter.lua` + `bench/lib/iter.lua`)
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `iter/pairs` | 10 rounds of `for _, v in pairs(t)` over 200k array entries plus 200k string-keyed hash entries | 400002000000 |
+| `iter/ipairs` | 25 rounds of `for _, v in ipairs(t)` over a 1M-entry array | 12500012500000 |
+| `iter/next` | 10 rounds of an explicit `next(t, k)` walk over an 80k + 80k table | 64000800000 |
+
+`M.build(n, with_hash)` fills `t[i] = i` (and `t["k"..i] = i`), so every
+driver sums known values and expects a closed form instead of a recorded magic
+number:
+
+- `pairs_sum` / `next_sum` = `rounds * n * (n + 1)` (array sum plus hash sum),
+- `ipairs_sum` = `rounds * n * (n + 1) / 2` (array part only, stops at nil).
+
+The `ipairs` array is larger because that iterator is much cheaper per element;
+rounds stay below the hot-loop threshold so each inner loop records its own
+root trace (the same sizing rule the comparator workload uses). Five-sample
+medians from three `RUNS=5` reports:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `iter/pairs` | 22.635 | 22.674 | 22.680 |
+| `iter/ipairs` | 26.482 | 26.518 | 26.527 |
+| `iter/next` | 21.379 | 21.389 | 21.309 |
+
+All inside the documented 15-30 ms band.
+
+### Trace diagnostics: 13 traces, zero aborts, in 25/25 fresh processes
+
+`bench/iter.lua` records **exactly 13 traces and zero aborts in 25/25 fresh
+`-jv` processes**, with 5 root loop traces every time:
+
+```
+[TRACE   1 iter.lua:25 loop]            build: array part
+[TRACE   3 iter.lua:27 loop]            build: hash part
+[TRACE   4 iter.lua:35 loop]            iter/pairs driver (ITERN)
+[TRACE   8 iter.lua:43 loop]            iter/ipairs driver (ITERC/ITERL + ipairs_aux)
+[TRACE  10 iter.lua:52 loop]            iter/next driver (next fast function)
+```
+
+`-jdump=b` confirms the intended bytecode rather than three copies of the same
+generic loop: the `pairs` loop is `ITERN 10 3 3`, the `ipairs` loop is
+`ITERC ...; . FUNCC ipairs_aux` / `ITERL`, and the explicit driver emits
+`GGET "next"; . FUNCC next`. No allowlist entry, no `jit.off` fallback, no new
+abort class.
+
+### New `test/regression/tests/test_iter.lua` (42 assertions)
+
+The loops live in `bench/lib/iter.lua`, so the test runs the benchmark's exact
+code:
+
+- the builder's shape (`t[i]`, `t["k"..i]`, contiguous array, no hash keys when
+  `with_hash` is false),
+- the no-round and empty-table edges,
+- a `rounds = 0..5` x `n = 0..40` grid against the closed forms,
+- **protocol-semantics** assertions, because every driver could be rewritten
+  as a numeric array walk with the same result on `M.build`'s tables: `pairs`
+  and `next` must visit string-keyed entries and `ipairs` must not, `ipairs`
+  must stop at the first nil while `pairs`/`next` walk past it, none of them
+  may follow an `__index` metamethod, and mutating an array or hash entry must
+  move the result by exactly the value delta,
+- JIT/interpreter parity at 5 x 300 (both parts) and 5 x 600 (array only) plus
+  `assert_traced` for all three drivers.
+
+Mutation checks (all reverted): rewriting `pairs_sum` as `for i = 1, #t`
+fails the grid (`expected 0, got 200` on the hash-key cases) and rewriting
+`ipairs_sum` as `pairs` fails it the same way, so the two drivers cannot
+collapse into each other.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **nine** benchmark
+files and 28 benchmarks: the three new checksums are pinned, `iter.lua` has
+`benchmarks = 3` and `trace_limit = 20` (~1.5x the stable 13), and it asserts
+exactly **5 root loop traces** (two build loops plus one per driver), so a
+driver that stopped being traced cannot hide behind a side trace. That
+assertion was mutation-checked by disabling the JIT inside `ipairs_sum`, which
+drops the count to 4 and fails. (77 -> 87 assertions.) No other file's
+checksum, ceiling or count changed.
+
+### Verification
+
+- Whole-suite `-jv` diagnostics after the change match the previously recorded
+  counts: algorithms 71, coroutine 9, ffi 6, numeric 3, oop 6, pattern 14,
+  string 8, table 12, and the new iter 13 — all with 0 aborts. Each file runs
+  in its own process, so the existing families are untouched.
+- `./check.sh` passes: 22 regression files / 762 assertions (was 21 / 710),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## Call-boundary benchmark family (2026-12-10)
+
+Every workload in the suite up to here either stayed inside one function or
+called library code. The JIT's function-entry and function-exit paths were
+never timed: a vararg callee (`BC_FUNCV` header, `BC_VARG` reads, plus the
+`select` fast function), a protected call (`recff_pcall`) and a tail call
+(`BC_CALLT`), which the recorder compiles as a `tail-recursion` root trace
+instead of a loop. A dispatch regression in any of those paths was invisible.
+
+### New family (`bench/call.lua` + `bench/lib/call.lua`)
+
+| Benchmark | Workload | Checksum |
+| --- | --- | ---: |
+| `call/vararg` | 12 x 1.6M calls to a vararg helper that sums `select(1..3, ...)` and adds `select("#", ...)` | 46080144000000 |
+| `call/pcall` | 12 x 1.4M successful `pcall(callee, i)` calls | 23520016800000 |
+| `call/tailcall` | 12 x 1.2M-element tail-recursive sum (`return step(i + 1, n, acc + i)`) | 8640007200000 |
+
+Each checksum is a closed form, not a recorded magic number:
+
+- `vararg_sum` = `rounds * 3 * n * (n + 5) / 2` — the three forwarded values
+  contribute `3i + 3`, the argument count contributes `3`,
+- `pcall_sum` = `rounds * n * (n + 1)` — each protected call returns `2i`,
+- `tail_sum` = `rounds * n * (n + 1) / 2` — each tail step adds one element.
+
+The vararg and pcall helpers/callees are exported as `M.pick` / `M.double` and
+read once per call (outside the timed loop), so the hot loop has no extra table
+lookup while the regression test can still swap them (below). Five-sample
+medians from three `RUNS=5` reports:
+
+| Benchmark | Sample 1 | Sample 2 | Sample 3 |
+| --- | ---: | ---: | ---: |
+| `call/vararg` | 23.682 | 23.745 | 23.615 |
+| `call/pcall` | 18.484 | 18.466 | 18.447 |
+| `call/tailcall` | 19.133 | 19.156 | 19.187 |
+
+All inside the documented 15-30 ms band.
+
+### Trace diagnostics: 6 traces, zero aborts, in 40/40 fresh processes
+
+`bench/call.lua` records **exactly 6 traces and zero aborts in 40/40 fresh
+`-jv` processes** (20 before and 20 after the final helper hoist):
+
+```
+[TRACE   1 call.lua:47 loop]              call/vararg driver
+[TRACE   2 (1/3) call.lua:46 -> 1]        side trace of the rounds loop
+[TRACE   3 call.lua:60 loop]              call/pcall driver
+[TRACE   4 (3/4) call.lua:59 -> 3]        side trace of the rounds loop
+[TRACE   5 call.lua:70 tail-recursion]    call/tailcall driver (BC_CALLT)
+[TRACE   6 (5/6) call.lua:71 -> 5]        side trace of the rounds loop
+```
+
+`-jdump=b` confirms that each driver really enters the recorder path it claims:
+
+- `call/vararg`: the trace starts at the caller's loop and contains the inlined
+  helper as `. FUNCV 6`, four `VARG` reads and four `. FUNCC select` calls, then
+  `FORL`;
+- `call/pcall`: `GGET "pcall"; FUNCC pcall` with the callee inlined as
+  `. FUNCF 2`, so the protected call, the callee and its return value all stay
+  inside the trace;
+- `call/tailcall`: repeated `CALLT 3 4` + `FUNCF`, and the trace stops with
+  `---- TRACE 5 stop -> tail-recursion` (a root trace, no loop bytecode).
+
+`-jdump=i` additionally shows the `HREFK "select"`/`EQ select` and
+`HREFK "pcall"`/`EQ pcall` identity guards, i.e. the fast functions are really
+resolved rather than called through a slow path.
+
+### Documented rejections: `FNEW` and the `pcall` error path
+
+Two obviously related shapes cannot be kept abort-free, so they are **not**
+workloads (a benchmark of either would be interpreted and would trip the health
+gate):
+
+| Shape | `-jv` result (12 x 400k) | Isolated time |
+| --- | --- | ---: |
+| closure created inside a loop | 1 trace, **11 aborts** (`NYI: bytecode`, `FNEW` at `lj_record.c:2764`) | ~372 ms |
+| `error` raised out of `pcall` | 3 traces, **5 aborts** (`NYI: return to lower frame`) | ~1.7 s |
+
+Both are recorder limitations, not workload bugs: `BC_FNEW` is in the NYI list
+next to `BC_UCLO`, and an unwind out of a protected call cannot be recorded. The
+traced equivalents of the same work take ~6 ms (vararg call) and ~9 ms
+(success-only `pcall`), which is why the compiled variants are the workloads.
+An inline closure as the `xpcall` handler hits the `FNEW` abort as well.
+
+### New `test/regression/tests/test_call.lua` (29 assertions)
+
+The loops live in `bench/lib/call.lua`, so the test runs the benchmark's exact
+code:
+
+- the no-round / no-iteration edges and a `rounds = 0..5` x `n = 0..40` grid
+  against the three closed forms,
+- **vararg forwarding**: swapping `M.pick` for `function(...) return
+  select("#", ...) end` must turn 2 x 5 into `2 * 5 * 3 = 30` (values gone,
+  count kept), for a constant helper into `2 * 5 * 1000`, and a fixed-arity
+  helper must still work because it is the caller that forwards; restoring the
+  helper restores 150,
+- **protected call**: swapping `M.double` for a raising function must *not*
+  escape `pcall_sum` (a direct call would) and must yield 0, a `return 7`
+  callee must yield `2 * 10 * 7`, and restoring the callee restores 220,
+- **tail call**: `tail_sum(1, 200000)` returns the closed form, which a
+  non-tail recursion cannot do without overflowing the stack,
+- JIT/interpreter parity at 5 x 3000 for all three drivers plus
+  `assert_traced`, so the parity checks are not running interpreted only.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| compute `3i + 6` in the loop instead of calling the helper | "forwards exactly three arguments" (150 vs 30) |
+| plain call instead of `pcall` | "a raising callee does not escape pcall_sum" |
+| helper drops `select(3, ...)` and the count | closed-form grid, then the benchmark checksum |
+| rewrite the tail recursion as a loop | health gate: root loop traces 2 -> 3 (and the tail trace count drops to 0) |
+
+### Shared parser and gate changes
+
+`bench/lib/jv.lua` already knew the `loop` root-trace shape, but the tail-call
+family records `tail-recursion` root traces, which `loop_roots` must not count
+and the gate must count separately. The module now exposes `is_root`,
+`is_root_loop`, `is_root_tail`, `loop_roots` and `tail_roots`, implemented on
+top of one root-trace predicate, and its header documents the new line shape.
+`test/regression/tests/test_jv_parser.lua` pins it (a `tail-recursion` line is a
+root trace but not a root *loop* trace; side/linked/aborted forms are none of
+them), 30 -> 39 assertions. Script-mode output is unchanged (`traces`/`aborts`/
+`reason` rows only), so `bench/run_bench.sh` needed no edit.
+
+`test/regression/tests/test_bench_suite.lua` now expects **ten** benchmark
+files and 31 benchmarks: the three new checksums are pinned, `call.lua` has
+`benchmarks = 3` and `trace_limit = 12` (2x the stable 6), and it asserts
+exactly **2 root loop traces** plus exactly **1 tail-recursion root trace**, so
+neither the traced call paths nor the tail shape can silently become
+interpreted. (87 -> 98 assertions.)
+
+### Verification
+
+- No existing workload changed: the whole-suite `-jv` run still reports
+  algorithms 71, coroutine 9, ffi 6, iter 13, numeric 3, oop 6, pattern 14,
+  string 8, table 12 traces, all with 0 aborts; the new call.lua adds 6.
+- `./check.sh` passes: 23 regression files / 811 assertions (was 22 / 762),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:25:25Z)
+
+LuaJIT: `LuaJIT 2.1.1796941180 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 22.234 | 963484782 |
+| algorithms/fib | 41.121 | 25000000 |
+| algorithms/matmul | 17.264 | 5212 |
+| algorithms/quicksort | 19.804 | 106426113807872 |
+| algorithms/search | 27.810 | 59994 |
+| algorithms/sieve | 35.179 | 216816 |
+| call/pcall | 18.639 | 23520016800000 |
+| call/tailcall | 19.150 | 8640007200000 |
+| call/vararg | 23.622 | 46080144000000 |
+| closure/iterator | 20.457 | 17280014400000 |
+| closure/upvalue | 25.371 | 24000000 |
+| coroutine/resume | 24.068 | 80000200000 |
+| coroutine/wrap | 24.255 | 320000400000 |
+| ffi/memcpy | 23.478 | 120 |
+| ffi/struct_sum | 20.250 | 1200000000000 |
+| iter/ipairs | 26.500 | 12500012500000 |
+| iter/next | 21.111 | 64000800000 |
+| iter/pairs | 22.635 | 400002000000 |
+| numeric/bit_mix | 26.353 | 377065184 |
+| numeric/float_mix | 24.595 | 125000011250000 |
+| numeric/int_sum | 21.953 | 400000020000000 |
+| oop/arith | 17.729 | 16800000 |
+| oop/chain | 18.977 | 60000000 |
+| oop/method | 20.257 | 46080028800000 |
+| pattern/gmatch | 19.535 | 1200000 |
+| pattern/gsub | 20.088 | 1011850 |
+| pattern/match | 19.341 | 432700 |
+| string/concat | 24.607 | 4735200 |
+| string/find | 22.149 | 12000000 |
+| string/format | 26.145 | 3866680 |
+| table/alloc_sum | 42.190 | 2000040000000 |
+| table/array_sum | 31.939 | 200010000000 |
+| table/hash_sum | 43.142 | 800400000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 8: Closure & Lua-Iterator Coverage (2026-12-10)
+
+### New `bench/closure.lua` family
+
+Every earlier family either stayed inside one function, called library code, or
+walked a table through a JIT fast path (`pairs`/`ipairs`/`next`). Two VM paths
+had no timed workload at all:
+
+* an upvalue read/write inside a Lua closure (`UGET`/`USETV`), which the JIT
+  inlines into the surrounding loop trace as a `FUNCF` section, and
+* a generic `for ... in f, state, var` loop whose iterator is an ordinary Lua
+  function (`ITERC`/`ITERL` around a `FUNCC` call), i.e. the per-yield call
+  every hand-written iterator pays.
+
+`bench/lib/closure.lua` holds the workloads (the sieve/quicksort/... pattern, so
+the regression test runs the benchmark's exact code):
+
+| Benchmark | Workload | Closed form | Checksum |
+| --- | --- | --- | ---: |
+| `closure/upvalue` | 2,000,000 x 12 counter-closure increments | `rounds * n` | 24000000 |
+| `closure/iterator` | 12 rounds of a Lua-iterator generic-for over `t[i] = i` | `rounds * m * (m + 1)`, `m = n / 2` | 17280014400000 |
+
+The iterator yields every second element, so its result differs from any full
+walk (an `ipairs` rewrite would change the checksum). Medians across three
+5-sample reports: upvalue 25.336 / 25.373 / 25.365 ms, iterator 20.382 / 20.464 /
+20.457 ms.
+
+Both loops are trace-clean: **zero aborts in 90 fresh processes** and 6 or 7
+traces. `-jdump=b` confirms the paths:
+
+* `closure/upvalue` records a `FUNCF` section with `UGET ; n`, `ADDVN 1`,
+  `USETV ; n` inside the loop trace, so the upvalue really is read and written
+  per iteration (not constant-folded),
+* `closure/iterator` records `UGET ; step_iter`, `FUNCC` into the iterator body
+  (`ADDVN 2`, `TGETV`, `ISEQP` for the nil test) and `ITERC`/`ITERL`, i.e. the
+  distinct generic-for-with-a-Lua-function path.
+
+The upvalue loop is flat (`n * rounds` iterations) on purpose: the nested
+rounds/inner-loop shape recorded three side traces for the upvalue driver
+instead of one, which only pads the trace count the gate budgets. The remaining variance is one extra root `return`
+trace when the counter closure's `return` gets hot before the loop trace inlines
+it (6 traces in 54/60 absolute-path runs, 7 in 6/60, always 3 root **loop**
+traces and 3 side traces). The health gate therefore asserts 3 root loop traces
+plus a budget (`traces - root loops <= 4`, i.e. 3 side loops + at most 1 return
+trace) instead of an exact total, and the trace ceiling is 12.
+
+### New `test/regression/tests/test_closure.lua` (30 assertions)
+
+- the `range` builder fixture and the no-round / zero-element edges,
+- a `rounds = 0..5` x `n = 0..40` grid against `rounds * n` and
+  `rounds * m * (m + 1)`,
+- iterator-protocol semantics: only even indices are yielded, a hole at an odd
+  index is stepped over (an `ipairs` rewrite would stop), hash keys are ignored,
+  and only even-element writes change the result,
+- a fresh counter per `upvalue_sum` call (a leaked global would accumulate),
+- **dispatch**: replacing `M.make_counter` with a counter starting at 1000 must
+  change the result to 1006, and replacing `M.step_iter` with a full-range
+  iterator must change 2 x `range(3)` from 4 to 12, so neither workload can be
+  "optimized" into plain local arithmetic or an `ipairs` walk,
+- JIT/interpreter parity at 5 x 200,000 (upvalue) and 5 x 100,000 (iterator),
+  plus `assert_traced` for both drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| plain local arithmetic instead of the closure | dispatch: counter ends at 6, not 1006 |
+| `ipairs` instead of the Lua-iterator generic-for | closed-form grid (0 vs 200) |
+| iterator stride 1 instead of 2 | closed-form grid (0 vs 200) |
+| nested upvalue loop | health gate: non-root traces 3 -> 5 (budget 4) |
+| change the upvalue workload size | health gate: benchmark exit 256 (checksum) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **eleven** benchmark
+files and 33 benchmarks, pins the two new checksums, gives `closure.lua`
+`benchmarks = 2` and `trace_limit = 12`, and asserts the file's loop-root /
+side-trace shape described above. (98 -> 108 assertions.)
+
+### Verification
+
+- No existing workload changed: the whole-suite `-jv` run still reports
+  algorithms 71, call 6, coroutine 9, ffi 6, iter 13, numeric 3, oop 6,
+  pattern 14, string 8, table 12 traces, all with 0 aborts; closure.lua adds 6-7.
+- `./check.sh` passes: 24 regression files / 851 assertions (was 23 / 811),
+  plus the unchanged unit suite (101 assertions) and external corpus
+  (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:35:57Z)
+
+LuaJIT: `LuaJIT 2.1.1796941750 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.432 | 963484782 |
+| algorithms/fib | 16.424 | 25000000 |
+| algorithms/matmul | 7.432 | 5212 |
+| algorithms/quicksort | 12.020 | 106426113807872 |
+| algorithms/search | 19.091 | 59994 |
+| algorithms/sieve | 19.265 | 216816 |
+| call/pcall | 10.256 | 23520016800000 |
+| call/tailcall | 8.670 | 8640007200000 |
+| call/vararg | 11.832 | 46080144000000 |
+| closure/iterator | 12.888 | 17280014400000 |
+| closure/upvalue | 10.736 | 24000000 |
+| coroutine/resume | 12.162 | 80000200000 |
+| coroutine/wrap | 12.506 | 320000400000 |
+| ffi/memcpy | 9.844 | 120 |
+| ffi/struct_sum | 9.243 | 1200000000000 |
+| iter/ipairs | 11.183 | 12500012500000 |
+| iter/next | 12.704 | 64000800000 |
+| iter/pairs | 12.287 | 400002000000 |
+| math/clamp | 18.765 | 604800000 |
+| math/round | 18.847 | 96000008000000 |
+| math/sqrt | 21.103 | 5329332000 |
+| numeric/bit_mix | 16.704 | 377065184 |
+| numeric/float_mix | 10.075 | 125000011250000 |
+| numeric/int_sum | 12.625 | 400000020000000 |
+| oop/arith | 14.969 | 16800000 |
+| oop/chain | 8.023 | 60000000 |
+| oop/method | 10.173 | 46080028800000 |
+| pattern/gmatch | 10.625 | 1200000 |
+| pattern/gsub | 10.860 | 1011850 |
+| pattern/match | 12.015 | 432700 |
+| string/concat | 14.133 | 4735200 |
+| string/find | 10.166 | 12000000 |
+| string/format | 15.844 | 3866680 |
+| table/alloc_sum | 24.420 | 2000040000000 |
+| table/array_sum | 13.538 | 200010000000 |
+| table/hash_sum | 27.393 | 800400000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 6 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 9: Library Fast-Function Coverage (2026-12-10)
+
+### New `bench/math.lua` family
+
+The numeric family only times plain arithmetic, and the pattern/string/iter
+families enter their library code through generic C calls or the iterator fast
+paths. The recorder's *math* fast functions (`src/lj_ffrecord.c`, "Math library
+fast functions") had no timed workload at all, even though they are the path
+that turns a library call into a single IR operation instead of a call:
+
+* `math.floor` / `math.ceil` -> `IR_FPMATH` floor/ceil plus the guarded int
+  narrowing in `recff_math_round`,
+* `math.min` / `math.max` -> `IR_MIN` / `IR_MAX`, folded over every argument by
+  `recff_math_minmax`,
+* `math.abs` -> `IR_ABS`, `math.sqrt` -> `IR_FPMATH` sqrt.
+
+`bench/lib/math.lua` holds the workloads (the sieve/quicksort/... pattern, so
+the regression test runs the benchmark's exact code). Each driver is one flat
+loop, the shape the numeric and closure families use:
+
+| Benchmark | Workload | Model | Checksum |
+| --- | --- | --- | ---: |
+| `math/round` | 80 x 200000 steps of `floor(i / 2) + ceil(i / 4)` | integer arithmetic | 96000008000000 |
+| `math/clamp` | 30 x 200000 steps of `min(a, b, 40) + max(a, b, 60)`, `a = i % 100 + 1`, `b = 101 - a` | plain conditionals, period 100 = 10080 | 604800000 |
+| `math/sqrt` | 8 rounds of `floor(sqrt(abs(i % span - (span - 1))))`, `span = 1000 * 1000` | `sum(k * (2k + 1))`, `k = 1 .. 999` | 5329332000 |
+
+The three-argument min/max is not decorative: `min(a, b)` reaches 50, so
+`min(a, b, 40)` clamps, and `max(a, b)` drops to 51, so `max(a, b, 60)` clamps,
+i.e. both arguments of `recff_math_minmax`'s loop are live. In `math/sqrt` every
+value handed to `math.sqrt` is negative before `math.abs`, and `math.floor`
+turns the root back into an integer, so none of the four operations can be
+folded away without changing the checksum. Medians in the report above: round
+18.847 ms, clamp 18.765 ms, sqrt 21.103 ms.
+
+### Trace diagnostics: 3 traces, zero aborts, in 25/25 fresh processes
+
+The file records **exactly 3 traces, 3 root loop traces and 0 aborts in 25/25**
+fresh `-jv` processes: one flat loop per driver with no side traces, so the
+benchmark-suite health gate can pin the exact trace shape. `-jdump=i` confirms
+the fast-function lowering (all guards are on the library function identity, so
+a monkey-patched `math` table would exit the trace):
+
+* `math/round`: `fun EQ math.floor` + `num FPMATH floor`, then `fun EQ math.ceil`
+  + `num FPMATH ceil`,
+* `math/clamp`: `fun EQ math.min` + `int MIN`/`int MIN +40` and `fun EQ math.max`
+  + `int MAX`/`int MAX +60` (integer specialization, third argument folded on
+  top of the first two),
+* `math/sqrt`: `fun EQ math.abs` + `num ABS`, `fun EQ math.sqrt` +
+  `num FPMATH sqrt`, `fun EQ math.floor` + `num FPMATH floor`.
+
+No new abort family, no `jit.off` fallback, no allowlist entry.
+
+### New `test/regression/tests/test_math.lua` (33 assertions)
+
+- pinned small values and the zero-round / no-iteration edges for all three
+  drivers, including the clamp period boundary (`clamp_sum(1, 50) = 5039`, i.e.
+  5050 minus the eleven clamped steps) and the sqrt mirror pins
+  (`sqrt_sum(1, 2) = 3`, `1, 3 = 13`),
+- a `rounds = 0..5` x `n = 0..40` model grid for rounding and clamping and a
+  `rounds = 0..5` x `m = 0..12` grid for the sqrt driver, where the models use
+  integer arithmetic (`(i - i % 2) / 2`, `(i + 3 - (i + 3) % 4) / 4`), plain
+  conditionals and the `k * (2k + 1)` count - never `math.floor`/`math.ceil`/
+  `math.min`/`math.max`/`math.sqrt` themselves,
+- sensitivity assertions (`round_sum(1, 5) = 12`, not the plain 15;
+  `clamp_sum(1, 50)` is not the unclamped 5050; `sqrt_sum(1, 4) = 34`),
+- JIT/interpreter parity at 5 x 20000 (round, clamp) and 3 x 300 (sqrt), plus
+  `assert_traced` for all three drivers.
+
+Mutation checks (all reverted, each caught by a pinned value):
+
+| Mutation | Caught by |
+| --- | --- |
+| `math.floor` -> `math.ceil` in the rounding driver | pin 3 (1 vs 2) |
+| `math.min` -> `math.max` | pin 9 (101 vs 198) |
+| drop the `40` clamp from `math.min` | pin 11 (5039 vs 5104) |
+| drop the `60` clamp from `math.max` | pin 11 (5039 vs 4985) |
+| drop `math.sqrt` | pin 16 (3 vs 6) |
+| drop `math.abs` (sqrt of a negative) | pin 16 (3 vs nan) |
+| `math.floor` -> `math.ceil` around the root | pin 16 (3 vs 5) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **twelve** benchmark
+files and 36 benchmarks, pins the three new checksums, gives `math.lua`
+`benchmarks = 3` and `trace_limit = 8` (stable count 3), and asserts the exact
+"3 root loop traces" shape, so a driver that stopped being compiled or needed a
+side trace fails the gate. (108 -> 118 assertions.)
+
+### Verification
+
+- No existing workload changed: every checksum in the appended report is
+  identical to the previous one, and the whole-suite `-jv` counts are unchanged
+  (algorithms 71, call 6, closure 6-7, coroutine 9, ffi 6, iter 13, numeric 3,
+  oop 6, pattern 14, string 8, table 12 traces, all 0 aborts); `math.lua` adds 3.
+- The fresh report appended above was recorded with the same 5-sample median
+  method; that run was faster overall than the previous one (e.g.
+  `algorithms/fib` 41.1 -> 16.4 ms), so absolute medians are only comparable
+  within a report.
+- `./check.sh` passes: 25 regression files / 894 assertions (was 24 / 851 at the
+  Phase 8 commit, plus 33 new and 10 gate assertions), plus the unchanged unit
+  suite (101 assertions) and external corpus (505/508, 3 known failures).
+
+
+## Benchmark results (2026-12-10T22:45:07Z)
+
+LuaJIT: `LuaJIT 2.1.1796942212 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.643 | 963484782 |
+| algorithms/fib | 16.368 | 25000000 |
+| algorithms/matmul | 7.186 | 5212 |
+| algorithms/quicksort | 12.082 | 106426113807872 |
+| algorithms/search | 19.084 | 59994 |
+| algorithms/sieve | 21.028 | 216816 |
+| call/pcall | 10.253 | 23520016800000 |
+| call/tailcall | 8.635 | 8640007200000 |
+| call/vararg | 11.803 | 46080144000000 |
+| closure/iterator | 13.003 | 17280014400000 |
+| closure/upvalue | 10.718 | 24000000 |
+| coroutine/resume | 12.076 | 80000200000 |
+| coroutine/wrap | 12.457 | 320000400000 |
+| ffi/memcpy | 9.882 | 120 |
+| ffi/struct_sum | 9.266 | 1200000000000 |
+| iter/ipairs | 11.220 | 12500012500000 |
+| iter/next | 12.758 | 64000800000 |
+| iter/pairs | 12.426 | 400002000000 |
+| math/clamp | 18.779 | 604800000 |
+| math/round | 18.835 | 96000008000000 |
+| math/sqrt | 20.981 | 5329332000 |
+| numeric/bit_mix | 17.028 | 377065184 |
+| numeric/float_mix | 10.079 | 125000011250000 |
+| numeric/int_sum | 12.599 | 400000020000000 |
+| oop/arith | 14.971 | 16800000 |
+| oop/chain | 8.018 | 60000000 |
+| oop/method | 10.167 | 46080028800000 |
+| pattern/gmatch | 10.559 | 1200000 |
+| pattern/gsub | 10.883 | 1011850 |
+| pattern/match | 11.959 | 432700 |
+| strfast/byte | 18.840 | 2970000000 |
+| strfast/char | 17.690 | 253499944 |
+| strfast/rep | 20.526 | 20400000 |
+| strfast/sub | 18.248 | 311999980 |
+| string/concat | 14.200 | 4735200 |
+| string/find | 10.210 | 12000000 |
+| string/format | 16.054 | 3866680 |
+| table/alloc_sum | 24.365 | 2000040000000 |
+| table/array_sum | 13.583 | 200010000000 |
+| table/hash_sum | 28.000 | 800400000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| strfast.lua | 7 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 10: String Fast-Function Coverage (2026-12-10)
+
+### New `bench/strfast.lua` family
+
+The string family only covers `table.concat` / `string.find` /
+`string.format` and the pattern family only `gsub` / `gmatch` / `match`, so the
+recorder's *string* fast functions (`src/lj_ffrecord.c`, "String library fast
+functions") had no timed workload, even though they are the path that turns a
+library call into IR instead of a C call:
+
+* `string.byte` -> `IR_STRREF` + `IR_XLOAD` of one byte (the one-character case
+  of `recff_string_range`),
+* `string.char` -> `IR_TOSTR` per argument plus `IR_BUFPUT` / `IR_BUFSTR`,
+* `string.sub` -> `IR_SNEW` over the string's bytes (`recff_string_range`'s
+  string path),
+* `string.rep` -> `IRCALL_lj_buf_putstr_rep` plus `IR_BUFSTR`.
+
+`bench/lib/strfast.lua` holds the workloads (the sieve/quicksort/... pattern, so
+the regression test runs the benchmark's exact code). Every checksum is an
+exact integer well below 2^53 and is recomputed by an independent plain-Lua
+model in the test, never by calling the function under test:
+
+| Benchmark | Workload | Model | Checksum |
+| --- | --- | --- | ---: |
+| `strfast/byte` | 30 rounds of `string.byte(s, i)` over `("abcde"):rep(200000)` | `495 * n * rounds` (`"abcde"` sums to 495) | 2970000000 |
+| `strfast/char` | 4 x 250000 steps of `string.char(65 + i%26, 97 + (7i)%26, 48 + i%10, 10)` plus the length and all four bytes | `224 + i%26 + (7i)%26 + i%10` per step | 253499944 |
+| `strfast/sub` | 2 rounds of a five-byte `string.sub` window per start of `("abcde"):rep(300000)`, slice used as a table key | `rounds * (520 * n - 10)` | 311999980 |
+| `strfast/rep` | 12 x 100000 steps of `string.rep("ab", i % 16 + 1)` | 272 bytes per 16-step cycle = `17 * n * rounds` | 20400000 |
+
+Medians in the report above: byte 18.840 ms, char 17.690 ms, sub 18.248 ms,
+rep 20.526 ms.
+
+The `string.sub` driver feeds the slice to a table key on purpose. With only
+its length observed (`b = b + #string.sub(...)`) the optimizer folds the whole
+`IR_SNEW` away: `-jdump=i` then shows a `STRREF` + `XLOAD` straight from the
+source string, i.e. the fast function's allocation path never runs. Keying the
+slice forces the real string. The checksum is the same either way (the sum of
+the window lengths and their first bytes does not depend on the table), so the
+health gate pins the trace count - see below - to keep the allocation path
+covered.
+
+### Trace diagnostics: 7 traces, 4 root loops, zero aborts in 140/140 processes
+
+The file records **exactly 7 traces / 4 root loop traces / 3 side traces and 0
+aborts in 140/140** fresh `-jv` processes:
+
+* `byte`: the inner per-byte loop is the root loop trace, the nested `rounds`
+  loop records one side trace,
+* `char`: one flat loop, one root loop trace,
+* `sub`: the inner loop is the root loop trace, the tail-window path and the
+  table-keyed store record two side traces,
+* `rep`: one flat loop, one root loop trace.
+
+`-jdump=i` confirms the lowering: `STRREF` + `u8 XLOAD` for `string.byte`,
+`TOSTR CHAR` x4 + `BUFPUT` + `BUFSTR` for `string.char`, `str SNEW` for
+`string.sub`, and `CALLL lj_buf_putstr_rep` + `BUFSTR` for `string.rep`. No new
+abort family, no `jit.off` fallback, no allowlist entry.
+
+### New `test/regression/tests/test_strfast.lua` (36 assertions)
+
+- Pins the byte-workload pattern itself (`"abcde"` sums to 495) before using
+  that constant in the model, so a rewritten pattern cannot silently make the
+  model agree with a workload it no longer describes.
+- Pinned small values and the zero-round / empty-input edges for all four
+  drivers, including `char_sum(1, 1) = 233`, `sub_sum(1, 1) = 510` (with an
+  explicit assertion that it is *not* the unclipped 520) and
+  `rep_sum(1, 16) = 272`.
+- `rounds = 0..3` x `n = 0..20` grids for byte/char/sub and a `0..3` x `0..32`
+  grid for rep, against models built from the documented byte formulas with
+  plain arithmetic (no `string.byte` / `char` / `sub` / `rep` in the model).
+- JIT/interpreter parity at 5 x 2000 (byte, char), 3 x 1000 (sub) and 5 x 1000
+  (rep), plus `assert_traced` for all four drivers.
+
+Mutation checks (all reverted, each caught by a pinned value):
+
+| Mutation | Caught by |
+| --- | --- |
+| `string.byte(s, i)` -> `+ 1` | pin 4 (495 vs 500) |
+| pattern `"abcde"` -> `"abcdx"` | pin 4 (495 vs 514) |
+| `65 + i % 26` -> `64 + i % 26` in `string.char` | pin 7 (233 vs 232) |
+| `string.sub(s, i, i + 4)` -> `i + 3` | pin 12 (510 vs 509) |
+| drop the `string.byte(t, 1)` term | pin 12 (510 vs 15) |
+| `i % 16` -> `i % 8` in `string.rep` | pin 19 (272 vs 144) |
+| drop `seen[t] = true` (allocation path) | health gate: 7 -> 6 traces |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **thirteen** benchmark
+files and 40 benchmarks, pins the four new checksums, gives `strfast.lua`
+`benchmarks = 4` and `trace_limit = 10`, and asserts the exact shape: 4 root
+loop traces (one per driver) and 7 traces in total (4 root loops + 3 side
+traces). The exact total is what catches a "simplification" of the `sub` driver
+that stops allocating. (118 -> 130 assertions.)
+
+### Verification
+
+- No existing workload changed: every checksum in the appended report is
+  identical to the previous one and the whole-suite `-jv` counts are unchanged
+  (algorithms 71, call 6, closure 6-7, coroutine 9, ffi 6, iter 13, math 3,
+  numeric 3, oop 6, pattern 14, string 8, table 12 traces, all 0 aborts);
+  `strfast.lua` adds 7.
+- Trace stability was measured over 140 fresh processes (40 for the first
+  layout, 100 for the final one): always 7 traces, 4 root loops, 0 aborts. That
+  is why this family, unlike `closure.lua`, can pin the exact total.
+- `./check.sh` passes: 26 regression files / 942 assertions (was 25 / 894 at the
+  Phase 9 commit, plus 36 new and 12 gate assertions), plus the unchanged unit
+  suite (101 assertions) and external corpus (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:49:15Z)
+
+LuaJIT: `LuaJIT 2.1.1796942212 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.888 | 963484782 |
+| algorithms/fib | 17.204 | 25000000 |
+| algorithms/matmul | 7.441 | 5212 |
+| algorithms/quicksort | 12.724 | 106426113807872 |
+| algorithms/search | 19.722 | 59994 |
+| algorithms/sieve | 20.781 | 216816 |
+| call/pcall | 10.571 | 23520016800000 |
+| call/tailcall | 8.973 | 8640007200000 |
+| call/vararg | 12.364 | 46080144000000 |
+| closure/iterator | 13.504 | 17280014400000 |
+| closure/upvalue | 11.267 | 24000000 |
+| coroutine/resume | 12.488 | 80000200000 |
+| coroutine/wrap | 12.989 | 320000400000 |
+| ffi/memcpy | 9.915 | 120 |
+| ffi/struct_sum | 9.480 | 1200000000000 |
+| iter/ipairs | 11.752 | 12500012500000 |
+| iter/next | 13.374 | 64000800000 |
+| iter/pairs | 13.023 | 400002000000 |
+| math/clamp | 19.576 | 604800000 |
+| math/round | 19.336 | 96000008000000 |
+| math/sqrt | 21.621 | 5329332000 |
+| numeric/bit_mix | 17.349 | 377065184 |
+| numeric/float_mix | 10.474 | 125000011250000 |
+| numeric/int_sum | 13.133 | 400000020000000 |
+| oop/arith | 15.213 | 16800000 |
+| oop/chain | 8.152 | 60000000 |
+| oop/method | 10.296 | 46080028800000 |
+| pattern/gmatch | 11.014 | 1200000 |
+| pattern/gsub | 11.444 | 1011850 |
+| pattern/match | 12.490 | 432700 |
+| strfast/byte | 18.875 | 2970000000 |
+| strfast/char | 16.784 | 253499944 |
+| strfast/rep | 20.526 | 20400000 |
+| strfast/sub | 18.315 | 311999980 |
+| string/concat | 14.006 | 4735200 |
+| string/find | 10.183 | 12000000 |
+| string/format | 15.925 | 3866680 |
+| table/alloc_sum | 24.585 | 2000040000000 |
+| table/array_sum | 13.614 | 200010000000 |
+| table/hash_sum | 28.086 | 800400000 |
+| table/insert_remove | 23.489 | 360018000200000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| strfast.lua | 7 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 19 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 11: Table-Library Coverage (2026-12-10)
+
+### Why the table family had a gap
+
+`bench/table.lua` only timed raw array stores, hash stores and table
+allocation, i.e. `TNEW`/`HSTORE`/`ALOAD`. The two library entry points that
+mutate an array's *length* were never timed or trace-checked:
+
+* `table.insert(t, v)` with two arguments is the recorder's simple-push fast
+  function (`recff_table_insert` in `src/lj_ffrecord.c`): it reads the array
+  length with `IR_ALEN` and records an ordinary index store at `#t + 1`, so the
+  length guard and the array-growth path are part of the trace,
+* `table.remove(t)` is *not* a fast function - `src/lib_table.c` implements it
+  as `LJLIB_LUA(table_remove)`, i.e. ordinary Lua bytecode (`#`, `rawget`,
+  `rawset`). It is traced in the caller's trace through the normal Lua
+  function-call path, which makes it the only timed workload that inlines a
+  library function's own bytecode rather than a fast function or an FFI call.
+
+### New `table/insert_remove` benchmark
+
+`bench/lib/table.lua` gained `M.insert_remove(rounds, n)`: each round builds a
+fresh array with `table.insert(t, i)` and then drains it from the tail with
+`table.remove(t)`, accumulating `removed * i` (the removal step). The
+position weight matters: removing `n, n-1, ..., 1` gives
+`sum(i * (n + 1 - i)) = n(n + 1)(n + 2)/6` per round, while removing from the
+front would give `sum(i * i) = n(n + 1)(2n + 1)/6`. Without the weight both
+drains sum to `n(n + 1)/2` and the checksum could not tell them apart.
+
+`bench/table.lua` runs it at 10 rounds x 60000: checksum 360018000200000
+(= `10 * 60000*60001*60002 / 6`, exact and far below 2^53), 23.489 ms in the
+appended report and 22.464 / 22.652 ms in two filtered 5-sample reports, so it
+sits inside the 15-30 ms band.
+
+`-jdump=i` confirms the lowering: a `HREFK "insert"` function guard followed by
+`int ALEN <tab> nil` (the guard-less length read the fast function emits) and
+the sparse store for the push, plus `int ALEN <tab> <len>` for the `#t` read
+inside `table.remove`'s bytecode. The drain loop's weight and the push loop are
+both compiled.
+
+### Trace diagnostics: 19 traces, 7 root loops, zero aborts in 25/25 processes
+
+`bench/table.lua` rises from 12 to **19 traces and 0 aborts, identical in 25/25
+fresh `-jv` processes**, still well under the unchanged ceiling of 30. The
+seven root loop traces are the two loops of `array_sum` (store, load), the two
+of `hash_sum`, the record loop of `alloc_sum`, and the new push and drain loops
+of `insert_remove`. No new abort family, no `jit.off` fallback, no allowlist
+entry. (The drain loop also records one side loop trace and the push loop two
+side traces, because the first iterations of a fresh table start in a
+different array-growth state.)
+
+### New coverage in `test/regression/tests/test_table.lua` (26 -> 40 assertions)
+
+- Pinned values and the zero-round / zero-element edges, including
+  `insert_remove(1, 1) = 1`, `insert_remove(1, 10) = 220` and
+  `insert_remove(2, 10) = 440`, plus an explicit assertion that the result is
+  220 and *not* the front-removal 385.
+- `insert_remove` added to the existing `rounds = 0..5` x `n = 0..100` grid,
+  against `rounds * n(n + 1)(n + 2)/6` (exact: the largest product is
+  `5 * 100 * 101 * 102 / 6 = 858500`).
+- JIT/interpreter parity at 5 x 300 (22,725,500) and `assert_traced`.
+- Dispatch assertions: wrapping `table.insert` / `table.remove` with counting
+  wrappers keeps the result at 440 but must observe exactly 20 calls each, so
+  a rewrite that appends with `t[i] = i` (same checksum) is still caught; the
+  wrappers are then restored and the result is re-checked.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `table.remove(t)` -> `table.remove(t, 1)` (front drain) | pin 18 (220 vs 385) |
+| drop the `* i` weight | grid (220 vs 55) |
+| `table.insert(t, i)` -> `t[i] = i` | dispatch assertion (20 inserts vs 0) |
+| delete `table.remove` call from the loop | pin 18 (0 vs 220) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the new checksum, gives
+`table.lua` `benchmarks = 4` (ceiling unchanged at 30), and adds a
+deterministic "7 root loop traces" assertion for the table family - the same
+shape as the `oop`/`iter`/`math`/`strfast` assertions - so a workload loop that
+stops being traced cannot hide behind the file total. (130 -> 132 assertions.)
+
+### Verification
+
+- No existing workload changed: every checksum in the appended report is
+  identical to the previous report's (verified by diffing the two report
+  tables: 40 -> 41 rows, the only new row is `table/insert_remove`) and the
+  `-jv` counts of the other twelve files are unchanged.
+- Trace stability: 19 traces / 7 root loops / 0 aborts in 25/25 fresh
+  processes.
+- `./check.sh` passes: 26 regression files / 958 assertions (was 26 / 942;
+  `test_table.lua` 26 -> 40, the gate 130 -> 132), plus the unchanged unit
+  suite (101 assertions) and external corpus (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T22:53:51Z)
+
+LuaJIT: `LuaJIT 2.1.1796943018 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| algorithms/comparator_sort | 12.572 | 963484782 |
+| algorithms/fib | 16.417 | 25000000 |
+| algorithms/matmul | 7.145 | 5212 |
+| algorithms/quicksort | 12.040 | 106426113807872 |
+| algorithms/search | 19.090 | 59994 |
+| algorithms/sieve | 20.906 | 216816 |
+| call/pcall | 10.396 | 23520016800000 |
+| call/tailcall | 8.831 | 8640007200000 |
+| call/vararg | 11.777 | 46080144000000 |
+| closure/iterator | 12.976 | 17280014400000 |
+| closure/upvalue | 10.733 | 24000000 |
+| conv/tonumber | 20.413 | 450001500000 |
+| conv/tostring | 18.737 | 1688895 |
+| coroutine/resume | 12.014 | 80000200000 |
+| coroutine/wrap | 12.455 | 320000400000 |
+| ffi/memcpy | 9.836 | 120 |
+| ffi/struct_sum | 9.392 | 1200000000000 |
+| iter/ipairs | 11.392 | 12500012500000 |
+| iter/next | 12.896 | 64000800000 |
+| iter/pairs | 12.355 | 400002000000 |
+| math/clamp | 18.760 | 604800000 |
+| math/round | 18.827 | 96000008000000 |
+| math/sqrt | 21.040 | 5329332000 |
+| numeric/bit_mix | 16.753 | 377065184 |
+| numeric/float_mix | 10.082 | 125000011250000 |
+| numeric/int_sum | 12.593 | 400000020000000 |
+| oop/arith | 15.003 | 16800000 |
+| oop/chain | 8.039 | 60000000 |
+| oop/method | 10.167 | 46080028800000 |
+| pattern/gmatch | 10.558 | 1200000 |
+| pattern/gsub | 10.937 | 1011850 |
+| pattern/match | 12.083 | 432700 |
+| strfast/byte | 18.855 | 2970000000 |
+| strfast/char | 17.292 | 253499944 |
+| strfast/rep | 20.528 | 20400000 |
+| strfast/sub | 18.481 | 311999980 |
+| string/concat | 14.269 | 4735200 |
+| string/find | 10.373 | 12000000 |
+| string/format | 16.098 | 3866680 |
+| table/alloc_sum | 24.437 | 2000040000000 |
+| table/array_sum | 13.587 | 200010000000 |
+| table/hash_sum | 27.869 | 800400000 |
+| table/insert_remove | 23.295 | 360018000200000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| algorithms.lua | 71 | 0 |
+| call.lua | 6 | 0 |
+| closure.lua | 7 | 0 |
+| conv.lua | 2 | 0 |
+| coroutine.lua | 9 | 0 |
+| ffi.lua | 6 | 0 |
+| iter.lua | 13 | 0 |
+| math.lua | 3 | 0 |
+| numeric.lua | 3 | 0 |
+| oop.lua | 6 | 0 |
+| pattern.lua | 14 | 0 |
+| strfast.lua | 7 | 0 |
+| string.lua | 8 | 0 |
+| table.lua | 19 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| algorithms/comparator_sort | 12.888 | 12.572 | -2.5% | 963484782 | ok |
+| algorithms/fib | 17.204 | 16.417 | -4.6% | 25000000 | ok |
+| algorithms/matmul | 7.441 | 7.145 | -4.0% | 5212 | ok |
+| algorithms/quicksort | 12.724 | 12.040 | -5.4% | 106426113807872 | ok |
+| algorithms/search | 19.722 | 19.090 | -3.2% | 59994 | ok |
+| algorithms/sieve | 20.781 | 20.906 | +0.6% | 216816 | ok |
+| call/pcall | 10.571 | 10.396 | -1.7% | 23520016800000 | ok |
+| call/tailcall | 8.973 | 8.831 | -1.6% | 8640007200000 | ok |
+| call/vararg | 12.364 | 11.777 | -4.7% | 46080144000000 | ok |
+| closure/iterator | 13.504 | 12.976 | -3.9% | 17280014400000 | ok |
+| closure/upvalue | 11.267 | 10.733 | -4.7% | 24000000 | ok |
+| conv/tonumber | - | 20.413 | - | 450001500000 | new |
+| conv/tostring | - | 18.737 | - | 1688895 | new |
+| coroutine/resume | 12.488 | 12.014 | -3.8% | 80000200000 | ok |
+| coroutine/wrap | 12.989 | 12.455 | -4.1% | 320000400000 | ok |
+| ffi/memcpy | 9.915 | 9.836 | -0.8% | 120 | ok |
+| ffi/struct_sum | 9.480 | 9.392 | -0.9% | 1200000000000 | ok |
+| iter/ipairs | 11.752 | 11.392 | -3.1% | 12500012500000 | ok |
+| iter/next | 13.374 | 12.896 | -3.6% | 64000800000 | ok |
+| iter/pairs | 13.023 | 12.355 | -5.1% | 400002000000 | ok |
+| math/clamp | 19.576 | 18.760 | -4.2% | 604800000 | ok |
+| math/round | 19.336 | 18.827 | -2.6% | 96000008000000 | ok |
+| math/sqrt | 21.621 | 21.040 | -2.7% | 5329332000 | ok |
+| numeric/bit_mix | 17.349 | 16.753 | -3.4% | 377065184 | ok |
+| numeric/float_mix | 10.474 | 10.082 | -3.7% | 125000011250000 | ok |
+| numeric/int_sum | 13.133 | 12.593 | -4.1% | 400000020000000 | ok |
+| oop/arith | 15.213 | 15.003 | -1.4% | 16800000 | ok |
+| oop/chain | 8.152 | 8.039 | -1.4% | 60000000 | ok |
+| oop/method | 10.296 | 10.167 | -1.3% | 46080028800000 | ok |
+| pattern/gmatch | 11.014 | 10.558 | -4.1% | 1200000 | ok |
+| pattern/gsub | 11.444 | 10.937 | -4.4% | 1011850 | ok |
+| pattern/match | 12.490 | 12.083 | -3.3% | 432700 | ok |
+| strfast/byte | 18.875 | 18.855 | -0.1% | 2970000000 | ok |
+| strfast/char | 16.784 | 17.292 | +3.0% | 253499944 | ok |
+| strfast/rep | 20.526 | 20.528 | +0.0% | 20400000 | ok |
+| strfast/sub | 18.315 | 18.481 | +0.9% | 311999980 | ok |
+| string/concat | 14.006 | 14.269 | +1.9% | 4735200 | ok |
+| string/find | 10.183 | 10.373 | +1.9% | 12000000 | ok |
+| string/format | 15.925 | 16.098 | +1.1% | 3866680 | ok |
+| table/alloc_sum | 24.585 | 24.437 | -0.6% | 2000040000000 | ok |
+| table/array_sum | 13.614 | 13.587 | -0.2% | 200010000000 | ok |
+| table/hash_sum | 28.086 | 27.869 | -0.8% | 800400000 | ok |
+| table/insert_remove | 23.489 | 23.295 | -0.8% | 360018000200000 | ok |
+
+Baseline comparison passed.
+
+## Phase 12: Conversion Fast-Function Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+Every family so far times arithmetic, table/iterator walks, or library calls
+that the recorder lowers to a fixed fast function. The two number/string
+conversions were never timed or trace-checked, although they are two distinct
+recorder paths in `src/lj_ffrecord.c` (see "Conversion library fast
+functions"):
+
+* `tostring(number)` (`recff_tostring`) emits `IR_TOSTR`, i.e. `lj_strfmt`'s
+  number formatting and a string allocation happen *inside* the trace, after a
+  guard on the `tostring` function object,
+* `tonumber(string)` (`recff_tonumber`) emits `IR_STRTO`, i.e. the string scan
+  that turns a runtime string back into a number. The recorded string only
+  fixes the parse; the conversion itself is in the trace.
+
+Both are used by ordinary code (logging, serialization, config parsing), and
+both mix a library fast function with string allocation/scanning, which no
+other family does.
+
+### New `conv` family
+
+`bench/lib/conv.lua` has two flat loops (`n * rounds` iterations, the shape the
+numeric/math/strfast families use, so each records one root loop trace):
+
+* `M.tostring_sum(rounds, n)` adds the decimal length of every integer in
+  `1 .. n * rounds` (`#tostring(i)`), i.e. `IR_TOSTR` plus a `str.len` load.
+* `M.tonumber_sum(rounds, n)` formats `i`, appends a zero and parses the result
+  back (`tonumber(tostring(i) .. "0")`), so the value really travels through a
+  string and both `IR_TOSTR` and `IR_STRTO` are in the same loop.
+
+`bench/conv.lua` runs them at 3 x 100000 and 2 x 150000: checksums 1688895
+(`sum of digit counts 1..300000`) and 450001500000 (`10 * sum(1..300000)`),
+both exact integers far below 2^53. The appended report gives a 18.737 ms
+median for `conv/tostring` and 20.413 ms for `conv/tonumber`; three filtered
+5-sample reports give 18.593 / 18.774 / 18.780 and 20.117 / 20.408 / 20.426 ms,
+so both sit inside the 15-30 ms band.
+
+The appended zero in `tonumber_sum` is deliberate: a plain round trip
+(`tonumber(tostring(i))`) sums to `sum(i)`, which is exactly the value a
+"simplification" to `s + i` would produce, so the checksum could not tell the
+conversion from arithmetic. Appending the zero makes the result 10x the plain
+sum, and a dispatch assertion (below) covers the remaining "same result, no
+call" rewrite.
+
+### Trace diagnostics: 2 traces / 2 root loops / zero aborts in 25/25 processes
+
+`-jv` records **exactly 2 traces, both root loop traces, and 0 aborts in 25/25
+fresh processes**. `-jdump` confirms the lowering:
+
+```
+TRACE 1 (conv.lua:27, tostring_sum)
+0009 >  p64 HREFK  0008  "tostring" @54
+0010 >  fun HLOAD  0009
+0011 >  fun EQ     0010  tostring
+0012    str TOSTR  0003  INT
+0013    int FLOAD  0012  str.len
+...
+0020    str TOSTR  0017  INT      (inside the loop body)
+0021    int FLOAD  0020  str.len
+
+TRACE 2 (conv.lua:41, tonumber_sum)
+0014    str TOSTR  0003  INT
+0018 >  str BUFSTR 0017  0015     (concat with "0")
+0020 >  num STRTO  0018           (tonumber of the built string)
+...
+0030 >  str BUFSTR 0029  0027
+0031 >  num STRTO  0030
+```
+
+No `NYI` fallback, no `jit.off`, no allowlist entry: both conversions are
+compiled, including the allocation (`TOSTR`/`BUFSTR`) and the scan (`STRTO`).
+
+### New coverage in `test/regression/tests/test_conv.lua` (35 assertions)
+
+* Models that do not call the conversions: `digit_count()` counts decimal
+  digits with repeated integer division (pinned at 1, 9, 10, 999, 1000), and
+  `tonumber_model(rounds, n) = 5 * N * (N + 1)` with `N = n * rounds` is the
+  closed form of `10 * sum(1..N)`.
+* Pinned values and the zero-round / zero-step edges, including the
+  power-of-ten digit boundaries (`tostring_sum(1, 99) = 189`,
+  `tostring_sum(1, 100) = 192`, `tostring_sum(1, 1000) = 2893`) and
+  `tonumber_sum(1, 10) = 550` with an explicit assertion that it is *not* 55.
+* The full `rounds = 0..3` x `n = 0..40` grid for both drivers against those
+  models.
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for both drivers.
+* Dispatch assertions: wrapping the global `tostring` / `tonumber` in counting
+  wrappers must keep the results (5 and 150 at 1 x 5) and must observe exactly
+  one call per loop step, so a rewrite that formats or parses differently (or
+  replaces the conversion with arithmetic) is caught even when the checksum
+  agrees. The wrappers are always restored, and the results are re-checked
+  afterwards.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `tostring(i)` -> `string.format("%d", i)` (same checksum) | dispatch assertion (5 tostring calls vs 0) |
+| `tonumber(tostring(i) .. "0")` -> `10 * i` (same checksum) | dispatch assertion (5 tonumber calls vs 0) |
+| drop the appended `"0"` | pin 16 (`tonumber_sum(1, 1)` 1 vs 10) |
+| `tostring(i)` -> `tostring(i * 10)` | digit grid against the model |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` expects **fourteen** benchmark
+files / 43 benchmarks, pins the two new checksums, gives `conv.lua` a trace
+ceiling of 8 and an exact "2 root loop traces and exactly 2 traces" assertion,
+so a conversion that fell back to an interpreted C call (or needed a side
+trace) cannot hide behind the file total. (132 -> 142 assertions.)
+
+### Verification
+
+* No existing workload changed: the appended report's 41 previous rows are
+  byte-identical in checksum, and `--baseline BENCH_LOG.md` reports every one
+  of them `ok` (largest delta +3.0%, within the 20% tolerance), with the two
+  new rows marked `new`.
+* Trace stability: 2 traces / 2 root loops / 0 aborts in 25/25 fresh
+  processes.
+* `./check.sh` passes: 27 regression files / 1003 assertions (was 26 / 958;
+  `test_conv.lua` 35 new, the gate 132 -> 142), plus the unchanged unit suite
+  (101 assertions) and external corpus (505/508, 3 known failures).
+
+## Benchmark results (2026-12-10T23:01:54Z)
+
+LuaJIT: `LuaJIT 2.1.1796943306 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| bit/hex | 27.319 | 54308910816 |
+| bit/mix | 28.258 | 343364547264 |
+| bit/shift | 26.155 | 126242226395 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| bit.lua | 3 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| bit/hex | - | 27.319 | - | 54308910816 | new |
+| bit/mix | - | 28.258 | - | 343364547264 | new |
+| bit/shift | - | 26.155 | - | 126242226395 | new |
+
+Baseline-only benchmarks (not measured in this run): algorithms/comparator_sort, algorithms/fib, algorithms/matmul, algorithms/quicksort, algorithms/search, algorithms/sieve, call/pcall, call/tailcall, call/vararg, closure/iterator, closure/upvalue, conv/tonumber, conv/tostring, coroutine/resume, coroutine/wrap, ffi/memcpy, ffi/struct_sum, iter/ipairs, iter/next, iter/pairs, math/clamp, math/round, math/sqrt, numeric/bit_mix, numeric/float_mix, numeric/int_sum, oop/arith, oop/chain, oop/method, pattern/gmatch, pattern/gsub, pattern/match, strfast/byte, strfast/char, strfast/rep, strfast/sub, string/concat, string/find, string/format, table/alloc_sum, table/array_sum, table/hash_sum, table/insert_remove
+
+Baseline comparison passed.
+
+## Phase 13: Bit-Library Fast-Function Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+The numeric family reaches `bit.rol`, `bit.bxor` and `bit.band` inside one
+mixed loop, and the patterns family reaches nothing else; no other family
+enters the bit library at all. So all but three of the recorder's bit fast
+functions were never timed or trace-checked, although they are the paths every
+32-bit hashing / checksum / PRNG loop in LuaJIT uses:
+
+| fast function | recorder | IR |
+| --- | --- | --- |
+| `bit.band` / `bit.bor` / `bit.bxor` (n-ary) | `recff_bit_nary` | folded `IR_BAND` / `IR_BOR` / `IR_BXOR` chain |
+| `bit.bnot`, `bit.bswap` | `recff_bit_unary` | `IR_BNOT`, `IR_BSWAP` |
+| `bit.lshift` / `bit.rshift` / `bit.arshift` | `recff_bit_shift` | `IR_BSHL` / `IR_BSHR` / `IR_BSAR` |
+| `bit.rol` / `bit.ror` | `recff_bit_shift` | `IR_BROL` / `IR_BROR` (flipped + negated on `LJ_TARGET_UNIFYROT`) |
+| `bit.tobit` | `recff_bit_tobit` | `lj_opt_narrow_tobit` (a double -> int32 narrowing) |
+| `bit.tohex` | `recff_bit_tohex` | `IR_BUFSTR` around a formatting buffer (allocates a string in the trace) |
+
+### New `bit` family
+
+`bench/lib/bit.lua` has three flat loops (`n * rounds` steps, the
+numeric/math/strfast shape), so each records one root loop trace:
+
+* `M.mix_sum(rounds, n)` — three-argument `bit.bor` / `bit.bxor` (the argument
+  loop of `recff_bit_nary`), two-argument `bit.band`, `bit.bnot`, final
+  `band(..., 0x7fff)` to keep the accumulator non-negative.
+* `M.shift_sum(rounds, n)` — `lshift` / `rshift` / `rol` / `ror` with the
+  varying amount `i % 31 + 1` (so the non-constant amount path is taken; on
+  x64 the optimizer knows the modulo range and folds the 5-bit mask away), plus
+  `arshift` of a value with bit 31 set, i.e. a real arithmetic shift.
+* `M.hex_sum(rounds, n)` — `bit.tobit(4294967296.0 + i)` narrows a double,
+  `bit.bswap` reverses the low half, `bit.tohex(b, 8)` formats an 8-character
+  string, and both the string length and the narrowed value are accumulated so
+  neither the allocation nor the narrowing can be dropped.
+
+`bench/bit.lua` runs them at 4 x 5,500,000 (checksum 343364547264), 4 x
+1,400,000 (126242226395) and 2 x 150,000 (54308910816). The appended report
+gives 28.258 / 26.155 / 27.319 ms medians, and three filtered 5-sample reports
+give 28.24-28.38 / 26.15 / 27.23-27.33 ms.
+
+**Host note.** This session's machine measures 1.5-2x slower than the host that
+recorded the Phase 1-12 baseline (same binary and checksums; `numeric/int_sum`
+18.680 vs 12.593 ms, `math/round` 29.861 vs 18.827 ms, `table/array_sum`
+28.434 vs 13.587 ms), so a full-suite `--baseline BENCH_LOG.md` run fails on
+every family for environmental reasons. The report appended above was
+therefore produced with a `bit.lua` filter: it records the new family's real
+medians without overwriting the other 43 rows, which stay comparable to the
+Phase 12 report (`--baseline` takes the last row per benchmark). The workload
+sizes were scaled up ~1.4x from the first measurement so that they land in the
+15-30 ms band on the reference host as well.
+
+### Trace diagnostics: 3 traces / 3 root loops / zero aborts in 25/25 processes
+
+`-jv` records **exactly 3 traces, all root loop traces, and 0 aborts in 25/25
+fresh processes**. `-jdump` confirms every lowering:
+
+```
+TRACE 1 (bit.lua:36, mix_sum)
+0013    int BAND   0003  +65535
+0018    int BOR    0013  +37428          (bor(a, 0x1234, 0x8000), second arg folded)
+0025    int BXOR   0024  0018            (bxor(b, i * 3, a) -> two chained BXOR)
+0026    int BXOR   0025  0013
+0030    int BNOT   0026
+0031    int BAND   0030  +32767
+
+TRACE 2 (bit.lua:61, shift_sum)
+0020    int BSHL   0013  0019            (variable amount)
+0024    int BSHR   0020  +8
+0028    int BROL   0024  0019            (bit.rol)
+0032    int BROL   0028  +29             (bit.ror -> flipped rotate, negated amount)
+0037    int BSAR   0035  0019            (arshift of a negative value)
+0042    int BSHR   0037  +16
+
+TRACE 3 (bit.lua:86, hex_sum)
+0012    num CONV   0003  num.int         (bit.tobit narrowing of 2^32 + i)
+0023    int BSWAP  0021
+0028    u64 CONV   0023  u64.int
+0032 >  str BUFSTR 0031  0027           (bit.tohex allocation)
+```
+
+No `NYI` fallback, no `jit.off`, no allowlist entry. `i % 31 + 1` is a
+non-constant shift amount, and `bit.ror` shows up as the unified `BROL` with
+`+29`, both visible above.
+
+**Discovered quirk (why the workload uses `2^32 + i`).** The first draft used
+`bit.tobit(i * 1.5)`; `bit.tobit(1.5)` is **2**, not 1 — `lj_vm_tobit` adds
+`2^52` and keeps the low dword, i.e. the hardware double-to-int conversion
+rounds half to even. That is identical in the interpreter and the JIT (checked),
+but it makes the expected value depend on the conversion's rounding mode. The
+workload therefore narrows `4294967296.0 + i`, which wraps to `i` on any
+platform, and the regression test models it as `to_int32(i)`.
+
+### New coverage in `test/regression/tests/test_bit.lua` (42 assertions)
+
+* An independent 32-bit model library built from plain arithmetic only: per-bit
+  folds for `band`/`bor`/`bxor` (no `bit` calls), `shl` by repeated exact
+  doubling modulo 2^32, `shr` by division, `sar` by floor division of the
+  signed value, `rotl`/`rotr` from those, `bswap` by byte extraction.
+* Pinned values and zero-round/no-iteration edges for all three drivers,
+  including `shift_sum(1, 2048) = 10857935` (the first size where `a << 20` is
+  negative, so the sign extension is observable).
+* A `rounds = 0..3` x `n = 0..40` grid against the models for all three, plus a
+  sensitivity assertion that the arithmetic-shift model differs from a logical
+  one (10857935 vs 10833359 at 2048 steps).
+* JIT/interpreter parity at 4 x 5000, 4 x 2000 and 2 x 500, plus
+  `assert_traced` for every driver.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `bit.rol(w, k)` -> `bit.lshift(w, k)` | pin `shift_sum(1, 20)` (50994 vs 50982) |
+| `bit.arshift` -> `bit.rshift` | pin `shift_sum(1, 2048)` (10857935 vs 10833359) |
+| `bit.bor(a, 0x1234, 0x8000)` -> `bit.band(...)` | pin `mix_sum(1, 1)` |
+| `bit.bxor(b, i * 3, a)` -> `bit.bxor(b, i, a)` | pin `mix_sum(1, 1)` |
+| drop `bit.bnot` | pin `mix_sum(1, 1)` (28104 vs 4663) |
+| `bit.tohex(b, 8)` -> `bit.tohex(b, 4)` | pin `hex_sum(1, 1)` (10 vs 6) |
+| drop `bit.bswap` | pin `hex_sum(1, 1)` (10 vs 9) |
+| `bit.tobit(2^32 + i)` -> `2^32 + i` | pin `hex_sum(1, 1)` (10 vs 4294967306) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **fifteen** benchmark
+files / 46 benchmarks, pins the three new checksums, gives `bit.lua` a trace
+ceiling of 8, and asserts both "3 root loop traces" and "exactly 3 traces", so
+a bit fast function that fell back to an interpreted call (or a driver that
+needed a side trace) cannot hide behind the file total. The exact total also
+pins the `bit.tohex` allocation path, which the checksum alone would not
+(142 -> 153 assertions).
+
+### Verification
+
+* `./check.sh` passes: 28 regression files / 1056 assertions (was 27 / 1003;
+  `test_bit.lua` 42 new, the gate 142 -> 153), plus the unchanged unit suite
+  (101 assertions) and external corpus (505/508, 3 known failures).
+* Trace stability: 3 traces / 3 root loops / 0 aborts in 25/25 fresh
+  processes (75 traces total, all root loops).
+* No existing workload changed: the appended filtered report contains only the
+  three new `bit/*` rows, and its `--baseline BENCH_LOG.md` comparison reports
+  them as `new` while leaving the other 43 rows untouched.
+
+## Benchmark results (2026-12-10T23:10:20Z)
+
+LuaJIT: `LuaJIT 2.1.1796943781 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| strops/lower | 27.952 | 275400000 |
+| strops/reverse | 25.773 | 232800000 |
+| strops/upper | 28.123 | 198600000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| strops.lua | 3 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| strops/lower | - | 27.952 | - | 275400000 | new |
+| strops/reverse | - | 25.773 | - | 232800000 | new |
+| strops/upper | - | 28.123 | - | 198600000 | new |
+
+Baseline-only benchmarks (not measured in this run): algorithms/comparator_sort, algorithms/fib, algorithms/matmul, algorithms/quicksort, algorithms/search, algorithms/sieve, bit/hex, bit/mix, bit/shift, call/pcall, call/tailcall, call/vararg, closure/iterator, closure/upvalue, conv/tonumber, conv/tostring, coroutine/resume, coroutine/wrap, ffi/memcpy, ffi/struct_sum, iter/ipairs, iter/next, iter/pairs, math/clamp, math/round, math/sqrt, numeric/bit_mix, numeric/float_mix, numeric/int_sum, oop/arith, oop/chain, oop/method, pattern/gmatch, pattern/gsub, pattern/match, strfast/byte, strfast/char, strfast/rep, strfast/sub, string/concat, string/find, string/format, table/alloc_sum, table/array_sum, table/hash_sum, table/insert_remove
+
+Baseline comparison passed.
+
+## Phase 14: String Transformation Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+String coverage had grown sideways but not over the whole-string
+transformations. `bench/string.lua` times `table.concat`, plain `string.find`
+and `string.format`; `bench/pattern.lua` times `gsub` / `gmatch` / `match`;
+`bench/strfast.lua` times `byte` / `char` / `sub` / `rep`. None of them enters
+`string.lower`, `string.upper` or `string.reverse`, which `src/lib_string.c`
+declares as bytecode builtins (`LJLIB_ASM` + `LJLIB_REC(string_op ...)`) and
+`src/lj_ffrecord.c` records through one shared entry point, `recff_string_op`:
+
+| fast function | IR call | result |
+| --- | --- | --- |
+| `string.lower` | `IRCALL_lj_buf_putstr_lower` | `IR_BUFSTR` allocation |
+| `string.upper` | `IRCALL_lj_buf_putstr_upper` | `IR_BUFSTR` allocation |
+| `string.reverse` | `IRCALL_lj_buf_putstr_reverse` | `IR_BUFSTR` allocation |
+
+This is the path parsing, normalization and serialization code spends its
+string time in, and it had neither a timed workload nor a trace assertion.
+
+### New `strops` family
+
+`bench/lib/strops.lua` (shared with the regression test, like every other
+family) exposes eight 10-character words that alternate upper/lower case from
+an upper-case first letter, and three flat loops over `n * rounds` steps
+(`i % 8 + 1` walks the word table, so each step's argument is a runtime string,
+not a constant the recorder could specialize away):
+
+* `M.lower_sum(rounds, n)` — `string.lower`.
+* `M.upper_sum(rounds, n)` — `string.upper`.
+* `M.reverse_sum(rounds, n)` — `string.reverse`.
+
+`bench/strops.lua` runs them at 3 x 400,000 (1.2M = 150,000 full word cycles)
+with checksums 275400000 / 198600000 / 232800000. Three filtered 5-sample
+reports give lower 28.135 / 27.994 / 28.016 ms, upper 28.000 / 27.984 /
+28.025 ms and reverse 25.800 / 25.658 / 25.703 ms; the appended report records
+27.952 / 28.123 / 25.773 ms.
+
+**Design note (a real trap this family had to avoid).** The accumulator is
+`#w + string.byte(w, 1) + string.byte(w, 2)`. The obvious shape — length plus
+the two *end* bytes — would have been blind to `string.reverse`: for the eight
+words one cycle sums to 1566 with `#w + first + last` whether or not the word is
+reversed, because the addition is symmetric. Reading two ordered positions from
+the front instead separates them (untouched cycle 1580, reversed 1552), and it
+also keeps `lower` (moves byte 1) and `upper` (moves byte 2) distinguishable
+from each other and from a no-op. The regression test pins exactly those four
+cycle sums.
+
+The third loop is written per driver and not through a shared helper function:
+a helper is hot enough to record its own root `return` trace, which would make
+the trace count 4 and prevent the gate from pinning one trace per workload.
+
+### Trace diagnostics: 3 traces / 3 root loops / zero aborts in 25/25 processes
+
+`-jv` records **exactly 3 traces, all root loop traces, and 0 aborts in 25/25
+fresh processes**. `-jdump=i` shows the lowering for each driver (the two
+copies are the unrolled entry iteration plus the loop body):
+
+```
+TRACE 1 (strops.lua:62, lower_sum)
+0029 >  p64 CALLL  lj_buf_putstr_lower  (0027 0025)
+0030 >  str BUFSTR 0029  0027
+0061 >  p64 CALLL  lj_buf_putstr_lower  (0059 0058)
+0062 >  str BUFSTR 0061  0059
+
+TRACE 2 (strops.lua:74, upper_sum)  -> CALLL lj_buf_putstr_upper + BUFSTR
+TRACE 3 (strops.lua:86, reverse_sum) -> CALLL lj_buf_putstr_reverse + BUFSTR
+```
+
+`CALLL` (not plain `CALL`) is expected: the buffer call can throw, so the trace
+carries a snapshot. No `NYI` fallback, no `jit.off`, no allowlist entry.
+
+### New coverage in `test/regression/tests/test_strops.lua` (42 assertions)
+
+* Models built from the word table plus ASCII byte arithmetic only — no
+  `string.lower` / `string.upper` / `string.reverse` anywhere in the test — so a
+  changed transformation cannot make the model agree with it.
+* The word table's documented shape is pinned (8 words, each 10 characters
+  alternating upper/lower from an upper-case first letter, first and last
+  literals), so a rewritten table cannot make a model describe a workload the
+  benchmark no longer runs.
+* Pinned one-step values (225 / 161 / 209 for the second word the rotating
+  index selects first), zero-round and zero-step edges, the four one-cycle sums
+  (1836 lower, 1324 upper, 1552 reversed, 1580 untouched) and the explicit
+  "each driver differs from the untouched accumulator, reverse differs *by
+  value*" assertions.
+* A `rounds = 0..3` x `n = 0..40` grid against the models, JIT/interpreter
+  parity at 3 x 2000 and `assert_traced` for all three drivers.
+* A dispatch assertion that replaces the exposed word and verifies each driver
+  picks it up and still matches the models.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `lower_sum` calls `string.upper` | pin `lower_sum(1, 1)` (225 vs 161) |
+| `upper_sum` calls `string.lower` | pin `upper_sum(1, 1)` |
+| `reverse_sum` returns the word unchanged | pin `reverse_sum(1, 1)` (209 vs 225) |
+| `reverse_sum` calls `string.lower` | pin `reverse_sum(1, 1)` |
+| accumulator drops `string.byte(w, 2)` | pin and grid |
+| `words[i % 8 + 1]` -> `words[1]` | pin `lower_sum(1, 1)` |
+| a word literal edited | pin and grid |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects **sixteen** benchmark
+files / 49 benchmarks, pins the three new checksums, gives `strops.lua` a trace
+ceiling of 8, and asserts "3 root loop traces" plus "exactly 3 traces", so a
+transformation that fell back to an interpreted call (or a driver that needed a
+side trace) cannot hide behind the file total (153 -> 164 assertions). Dropping
+one `b.run` from `bench/strops.lua` fails "reports every expected benchmark",
+and changing a workload size fails "every benchmark checksum passed" (both
+checked).
+
+### Host note
+
+A full-suite `--baseline BENCH_LOG.md` run on this host reports 36 regressions
+at +27% to +131% for many families (`pattern/gsub` +84%, `strfast/rep` +131%,
+`table/hash_sum` +79%) while `numeric/int_sum` is only +7.1% — the same
+hardware mismatch Phase 13 documented, still present. To avoid overwriting the
+43 comparable rows with host-specific numbers, the appended report is filtered
+to `strops.lua`; its baseline comparison marks the three new rows `new` and
+leaves the other 43 untouched.
+
+### Verification
+
+* `./check.sh` passes: 29 regression files / 1109 assertions (was 28 / 1056;
+  `test_strops.lua` 42 new, the gate 153 -> 164), the unchanged unit suite
+  (101 assertions) and the external corpus (505/508, 3 known failures).
+* Trace stability: 3 traces / 3 root loops / 0 aborts in 25/25 fresh processes.
+* Bench inventory: 16 files / 49 benchmarks; the filtered appended report adds
+  only the three new `strops/*` rows.
+
+## Benchmark results (2026-12-10T23:18:57Z)
+
+LuaJIT: `LuaJIT 2.1.1796944312 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| ffi/alloc | 22.390 | 2400024000000 |
+| ffi/cast | 19.148 | 2000980000000 |
+| ffi/memcpy | 20.618 | 120 |
+| ffi/string | 18.859 | 335750000 |
+| ffi/struct_sum | 16.996 | 1200000000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| ffi.lua | 14 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+### Baseline comparison (`--baseline BENCH_LOG.md`)
+
+Allowed slowdown: +20.0% and +0.5 ms per benchmark.
+
+| Benchmark | Baseline (ms) | Current (ms) | Delta | Checksum | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| ffi/alloc | - | 22.390 | - | 2400024000000 | new |
+| ffi/cast | - | 19.148 | - | 2000980000000 | new |
+| ffi/memcpy | 9.836 | 20.618 | +109.6% | 120 | REGRESSION |
+| ffi/string | - | 18.859 | - | 335750000 | new |
+| ffi/struct_sum | 9.392 | 16.996 | +81.0% | 1200000000000 | REGRESSION |
+
+Baseline-only benchmarks (not measured in this run): algorithms/comparator_sort, algorithms/fib, algorithms/matmul, algorithms/quicksort, algorithms/search, algorithms/sieve, bit/hex, bit/mix, bit/shift, call/pcall, call/tailcall, call/vararg, closure/iterator, closure/upvalue, conv/tonumber, conv/tostring, coroutine/resume, coroutine/wrap, iter/ipairs, iter/next, iter/pairs, math/clamp, math/round, math/sqrt, numeric/bit_mix, numeric/float_mix, numeric/int_sum, oop/arith, oop/chain, oop/method, pattern/gmatch, pattern/gsub, pattern/match, strfast/byte, strfast/char, strfast/rep, strfast/sub, string/concat, string/find, string/format, strops/lower, strops/reverse, strops/upper, table/alloc_sum, table/array_sum, table/hash_sum, table/insert_remove
+
+Baseline comparison FAILED: 2 regression(s) or checksum change(s).
+
+## Phase 15: FFI Memory & Allocation Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+The FFI family only timed two things: struct field access through an array
+element (`ffi/struct_sum`) and a `ffi.C.memcpy` library call (`ffi/memcpy`).
+That leaves the FFI paths real programs use most of the time untimed and
+untrace-checked:
+
+* `ffi.cast` on a byte buffer plus typed pointer indexing (`lj_crecord.c`
+  `cdata_index`, which lowers to `IR_XLOAD`/`IR_XSTORE` with a `CONV` and no
+  Lua table involved),
+* `ffi.new` on every loop step, i.e. the per-call cdata allocation path
+  (`IR_CNEW`) rather than an element of a pre-allocated array — the allocation
+  that shows up in parsers, FFI-backed records and C interop,
+* `ffi.string`, the C buffer -> Lua string copy (`IR_XSNEW`), which is how a
+  traced loop turns foreign memory back into an interned Lua string.
+
+The question "does the FFI really compile inside a trace?" was unanswered for
+all three: no workload ever recorded `IR_CNEW` or `IR_XSNEW`.
+
+### New workloads in `bench/lib/ffi.lua` and `bench/ffi.lua`
+
+All three are exact-integer loops with closed-form checksums, so the test can
+recompute them with plain arithmetic (no ffi call in the model):
+
+| Benchmark | Workload | Checksum |
+| --- | --- | --- |
+| `ffi/cast` | 100 x 200000 read-modify-write steps over an `int32_t *` cast onto a byte buffer | 2000980000000 |
+| `ffi/alloc` | 60 x 200000 `ffi.new("bench_pair")` allocations, both fields written and read back | 2400024000000 |
+| `ffi/string` | 20 x 100000 `ffi.string(buf + (i % 16), 16)` copies, first and last byte summed | 335750000 |
+
+`cast_rounds` reads each element before incrementing it, so the checksum
+depends on the read-then-store order (`rounds*n(n-1)/2 + n*rounds(rounds-1)/2`).
+`alloc_rounds` sums `i + (i + 1)` per step (`rounds*n*(n+2)`), which only holds
+if every step really allocates a fresh struct (a hoisted or shared allocation
+would change nothing, so the counting-`ffi.new` wrapper in the test pins that
+instead). `string_rounds` copies a 16-byte window whose start is `i % 16` out of
+a 64-byte buffer filled with `65 + (k % 26)`; window starts above 10 cross the
+26-letter wrap, which is exactly what makes the "naive no-wrap" model
+(161 + 2m) disagree — pinned in the test so a "simplification" of the buffer
+cannot silently stop exercising the copy.
+
+Medians across three filtered 5-run reports: `ffi/cast` 19.16/19.21/19.30 ms,
+`ffi/alloc` 22.37/22.42/22.43 ms, `ffi/string` 19.35/18.73/18.70 ms (this host;
+see the host note below).
+
+### Trace diagnostics: 14 traces / 9 root loops / zero aborts in 25/25 processes
+
+`-jv` records exactly **14 traces, 9 root loop traces and 5 side traces, with
+0 aborts in 25/25** fresh processes. The per-workload split, pinned by the gate:
+
+| Workload | Root loops | Side traces | Trace lines |
+| --- | ---: | ---: | --- |
+| struct_sum | 2 (store, load) | 2 | `ffi.lua:38`, `:42` |
+| memcpy | 2 (fill, copy) | 0 | `ffi.lua:50`, `:51` |
+| cast | 2 (fill, read-modify-write) | 1 | `ffi.lua:65`, `:68` |
+| alloc | 1 (allocation loop) | 1 | `ffi.lua:82` |
+| string | 2 (fill, copy) | 1 | `ffi.lua:100`, `:103` |
+
+`-jdump=i` confirms all three new lowerings:
+
+```
+TRACE 7/8 (cast_rounds)
+0010    int XLOAD  0009            <- typed pointer read through the cast
+0013    int XSTORE 0009  0012      <- typed pointer write, no table store
+
+TRACE 10 (alloc_rounds)
+0010 >  p64 HREFK  0009  "new"
+0013 }  cdt CNEW   +106            <- the ffi.new allocation inside the trace
+0017 }  int XSTORE 0016  +0        <- field writes straight into the cdata
+0018 }  int XSTORE 0014  0003
+
+TRACE 13 (string_rounds)
+0020 >  fun EQ     0011  ffi.string
+0021    str XSNEW  0018  +16      <- 16-byte copy out of the char buffer
+0022    int FLOAD  0021  str.len
+0040    u8  XLOAD  0039  R        <- t:byte(1) reads the copied string
+0048    u8  XLOAD  0047  R        <- t:byte(-1)
+```
+
+No `NYI` fallback, no `jit.off`, no allowlist entry: the three paths record as
+ordinary traces with `IR_CNEW`, `IR_XSNEW` and `IR_XLOAD`/`IR_XSTORE`.
+
+### A rejected variant: pointer advance over an array cdata
+
+The obvious "walk the pointer" rewrite (`local p = ip; p = p + 1`) was measured
+in two shapes and only one is clean:
+
+* **array cdata** (`local p = buf` where `buf` is `int32_t[?]`, then
+  `p = p + 1`): **4 `guard would always fail` aborts plus one `fallback to
+  interpreter` trace per process** (3/3 processes), because every iteration
+  re-derives a pointer from the array cdata and the recorded ctype guard cannot
+  hold for the next iteration;
+* **cast pointer** (`ffi.cast("int32_t *", buf)`, then `p = p + 1`): clean, but
+  it is the same lowering as the `ip[i]` shape, so it buys nothing.
+
+The array-cdata shape is rejected for the suite: it runs at the same speed
+(2.29-2.56 ms vs 2.30-2.31 ms for 2 M steps), so it would only add a new abort
+family to the health gate. `bench/lib/ffi.lua` casts first for that reason.
+
+### New coverage in `test/regression/tests/test_ffi.lua` (24 -> 62 assertions)
+
+* Models built from plain arithmetic over the documented loops (triangular
+  sums, `rounds*n*(n+2)` and the per-window byte sum), never from ffi calls, so
+  a changed workload cannot make the model agree with it.
+* Pinned small values including every zero-round / zero-element edge, the
+  read-before-store order pin (`cast_rounds(2, 2) = 4`, not 3), and the
+  alphabet-wrap pin (`string_rounds(1, 16) = 2686` vs the naive no-wrap 2736).
+* A `rounds = 0..5` x `n = 0..40` grid against the three models.
+* JIT/interpreter parity at fully traced sizes (`5 x 20000`, `5 x 2000`,
+  `5 x 20000`) plus `assert_traced` for all three drivers.
+* Counting wrappers around `ffi.cast` / `ffi.new` / `ffi.string` that keep the
+  results and observe exactly 1 cast, 10 allocations and 10 string copies, so
+  the allocation and copy paths cannot be optimized away or hoisted.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `cast_rounds` drops the increment | pin `cast_rounds(1, 2)` and the grid |
+| `cast_rounds` fills with 0 instead of `i` | pin `cast_rounds(1, 2)` |
+| `ffi.string` window 16 -> 15 | pin `string_rounds(1, 1)` and the grid |
+| `string_rounds` drops `t:byte(-1)` | pin `string_rounds(1, 1)` |
+| `alloc_rounds` writes `y = i + 2` | pin `alloc_rounds(1, 1)` |
+| gate checksum for `ffi/cast` changed | "checksum for ffi/cast" |
+| `ffi/alloc` `b.run` removed | "reports every expected benchmark" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now pins the three new checksums,
+expects **five** `ffi.lua` benchmarks with a trace ceiling of 18, and asserts
+the exact "9 root loop traces / 14 traces" shape, so a workload whose FFI path
+fell back to an interpreted call cannot hide behind the file total
+(164 -> 169 assertions). The five benchmark checksums were cross-checked by
+running the file in `BENCH_DISCOVER=1` mode and diffing against the closed
+forms before they were pinned.
+
+### Host note
+
+The Phase 13/14 hardware mismatch is still present: the appended filtered
+report re-measures the two pre-existing rows on this (1.8-2.2x slower) host, so
+`ffi/memcpy` and `ffi/struct_sum` show up as `+109.6%` / `+81.0%` against the
+last recorded values while the three new rows are marked `new`. Absolute
+numbers for the new workloads are therefore only comparable to future runs on
+the same machine; the trace counts, abort count and checksums are
+host-independent and are what the gate enforces.
+
+### Verification
+
+* `./check.sh` passes: 29 regression files / 1152 assertions (was 1109;
+  `test_ffi.lua` 24 -> 62, the gate 164 -> 169), the unchanged unit suite
+  (101 assertions) and the external corpus (505/508, 3 known failures).
+* Trace stability: 14 traces / 9 root loops / 0 aborts in 25/25 fresh processes.
+* Bench inventory: 16 files / 52 benchmarks (was 49); the filtered appended
+  report adds only the five `ffi/*` rows.
+
+## Phase 16: Math Fast-Function Coverage, Part 2 (2026-12-10)
+
+Phase 9 timed the `IR_FPMATH` / `IR_MIN` / `IR_MAX` / `IR_ABS` half of the
+"Math library fast functions" section of `src/lj_ffrecord.c` (floor/ceil,
+three-argument min/max, abs/sqrt). Three recorder paths from the same section
+were still untimed and had no trace assertion:
+
+| Recorder | Lowering |
+| --- | --- |
+| `recff_math_pow` | `IR_POW` through `lj_opt_narrow_arith`, with a constant base and a variable integer exponent |
+| `recff_math_ldexp` | the only producer of `IR_LDEXP` |
+| `recff_math_random` | `IR_CALLN lj_prng_u64d`, a multiply by the range and `IR_FPMATH floor`, all inside the trace |
+
+### New workloads
+
+| Benchmark | Workload (`rounds` x `n`) | Checksum | Median (ms) |
+| --- | --- | --- | ---: |
+| `math/pow` | `20 x 100000` steps of `math.pow(2, i % 20)` | `104857500000` | 22.5 |
+| `math/ldexp` | `60 x 100000` steps of `math.ldexp(1.5, i % 10)` | `920700000` | 22.4 |
+| `math/random` | `40 x 100000` draws of `math.random(1, 1000)` after `math.randomseed(42)` | `2001687077` | 18.7 |
+
+All three are flat loops, and all three checksums are exact and
+host-independent:
+
+* `math/pow` only takes exponents `0 .. 19`, so every term is an integer and a
+  full period of `i % 20` sums `2^20 - 1 = 1048575` (20 rounds x 100000 steps
+  is 100000 full periods).
+* `math.ldexp` only takes exponents `0 .. 9` with a mantissa of `1.5`, so every
+  term is a dyadic rational (`1.5, 3, 6, ..., 768`) and a full period is
+  `1.5 * 1023 = 1534.5`; the chosen step count makes the total integral.
+* `math.random(1, 1000)` returns integers, and the driver applies the seed
+  itself so the benchmark's warm-up and timed call compute the same stream and
+  the checksum does not depend on how many draws an earlier caller consumed.
+
+The seeded PRNG is the one driver without an independent closed-form model
+(reimplementing the Tausworthe generator would just duplicate
+`src/lib_math.c`). Its regression coverage is therefore a pinned prefix of the
+stream plus range, reseed and seed-sensitivity assertions, and the gate pins the
+full checksum.
+
+### `-jdump=i` evidence
+
+```
+num  POW    +2      <exp>          <- math.pow, constant base
+num  LDEXP  +1.5    <exp>          <- math.ldexp
+num  CALLS  lj_prng_u64d  (...)    <- math.random
+num  MUL    <rnd>   +1000
+num  FPMATH <mul>   floor
+```
+
+### Trace shape
+
+`bench/math.lua` now records **exactly 6 traces / 6 root loop traces / 0
+aborts in 25/25** fresh `-jv` processes (was 3 traces for the three Phase 9
+drivers). There are no side traces: every driver is a single flat loop, so a
+driver that fell back to an interpreted C call would come in under 6 and a
+stitched or side-traced rewrite would come in over it.
+
+### Paths that stay out of the family (documented, not rejected as broken)
+
+* `math.fmod` has no recorder: `src/lib_math.c` registers it without
+  `LJLIB_REC`, so a hot `math.fmod` loop records as a stitched C call
+  (`TRACE 2 stitch math.fmod` plus a `(2/stitch)` side trace) and never as a
+  root loop trace. It works and is exact, but it is not a fast-function
+  lowering, so adding it would break the family's exact "one root loop trace
+  per driver" shape without covering a lowering.
+* `math.log`, `math.exp`, `math.sin`, ... are recorded (through
+  `recff_math_log`/`recff_math_call`), but their results are libm-dependent, so
+  a checksum would not be comparable across hosts. They are excluded for the
+  same reason the suite has no float-transcendental workload anywhere else.
+
+### Regression coverage in `test_math.lua` (33 -> 71 assertions)
+
+* Repeated-doubling models for `pow_sum` (`2^e` for `e = 0..19`) and
+  `ldexp_sum` (`1.5 * 2^e` for `e = 0..9`) that never call `math.pow` or
+  `math.ldexp`, and a reference loop for `random_sum` that calls
+  `math.random` directly.
+* Pinned small values and edges, including a full power period
+  (`pow_sum(1, 20) = 1048575`), the period wrap (step 21 adds `2^1` again),
+  `ldexp_sum(1, 10) = 1534.5`, and the first three seed-42 draws
+  (`957`, `966` cumulative, `5403` for ten draws) plus the seed-7 first ten
+  (`6154`).
+* A `rounds = 0..5` x `n = 0..40` grid against all three models, plus a
+  `[steps, 1000 * steps]` range check for every `random_sum` cell.
+* Reseed reproducibility (two calls agree) and seed sensitivity (seed 42 and
+  seed 7 differ) for `random_sum`.
+* Explicit "not plain arithmetic" pins (`pow_sum(1, 20)` is 1048575, not
+  `2 * sum(1..20) = 420`; `ldexp_sum(1, 10)` is 1534.5, not `1.5 * 10 = 15`).
+* JIT/interpreter parity at 5 x 20000 for `pow`/`ldexp` and 2 x 2000 for
+  `random`, and `assert_traced` for all six drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `math.pow(2, ...)` -> `math.pow(3, ...)` | pin `pow_sum(1, 1)` (2 vs 3) |
+| pow exponent period `% 20` -> `% 19` | pin `pow_sum(1, 19)` |
+| `math.ldexp(1.5, ...)` -> `math.ldexp(2.5, ...)` | pin `ldexp_sum(1, 1)` (3 vs 5) |
+| ldexp exponent period `% 10` -> `% 9` | pin `ldexp_sum(1, 10)` (1534.5 vs 769.5) |
+| `math.random(1, 1000)` -> `math.random(1, 999)` | pinned stream prefix (957 -> 956) |
+| the driver's `math.randomseed` line removed | pinned prefix (stream continues) and the seed-sensitivity assertion |
+| gate checksum for `math/pow` changed | "checksum for math/pow" |
+| gate root-loop count 6 -> 5 | "each fast-function driver records one root loop trace" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **six** `math.lua` benchmarks with a trace ceiling of 12, and asserts
+"6 root loop traces" plus "exactly 6 traces" (169 -> 173 assertions), so a
+`math.pow`/`math.ldexp`/`math.random` that became a generic C call cannot hide
+behind the file total.
+
+### Host note
+
+The Phase 13-15 hardware mismatch is still present. The three pre-existing math
+rows re-measured here are ~1.5-1.6x the values recorded on the Phase 1-12 host
+(`math/round` 18.8 -> 29.9 ms, `math/clamp` 18.8 -> 28.0 ms, `math/sqrt` 21.1
+-> 33.9 ms), and a filtered `numeric/int_sum` control run is 18.7 ms against
+the recorded 12.6 ms (+48%). The appended report is therefore filtered to
+`math.lua`: its three new rows are `new`, its three old rows are host-specific
+re-measurements, and the other 49 rows are untouched. Trace counts and
+checksums are host-independent and are what the gate enforces.
+
+
+## Benchmark results (2026-12-10T23:26:12Z)
+
+LuaJIT: `LuaJIT 2.1.1796944817 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| math/clamp | 27.998 | 604800000 |
+| math/ldexp | 22.393 | 920700000 |
+| math/pow | 22.500 | 104857500000 |
+| math/random | 18.708 | 2001687077 |
+| math/round | 29.881 | 96000008000000 |
+| math/sqrt | 33.928 | 5329332000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| math.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+
+## Phase 17: Table Allocator Reuse Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+`table.new` and `table.clear` are LuaJIT's pre-sizing and reset API, the
+canonical way to avoid rehashing a table that is filled in a loop. They are
+also **not fields of the table library**: `table.new` and `table.clear` are
+both `nil`, and the constructors are registered as preloaded modules
+(`lj_lib_prereg` at the end of `luaopen_table` in `src/lib_table.c`), so real
+code gets them with `local tnew = require("table.new")`. Nothing in the suite
+used either one, which left three recorder paths in `src/lj_ffrecord.c` never
+timed or trace-checked:
+
+| Recorder path | Emitted IR |
+| --- | --- |
+| `recff_table_new`, constant sizes | `IR_TNEW` (the allocation the optimizer can sink) |
+| `recff_table_new`, computed size | `IRCALL lj_tab_new_ah` (a real allocation per call) |
+| `recff_table_clear` | `IRCALL lj_tab_clear` plus `J->needsnap = 1` |
+
+The table family only had raw array/hash stores, object allocation,
+`table.insert`/`table.remove` and `table.sort` (algorithms family), so a
+regression in any of these three paths would have been invisible.
+
+### New workloads in `bench/lib/table.lua` and `bench/table.lua`
+
+`M.tnew`/`M.tclear` hold the two preloaded constructors on the module table so
+`test_table.lua` can swap in counting wrappers (the checksum alone cannot tell
+a pre-sized table from a plain `{}`).
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `table/new` | 50 x 400000 fresh `table.new(8, 0)` per element, store/load `t[1]` | 200000010000000 | `sum(1 .. rounds*n)` |
+| `table/new_var` | 2 x 300000 fresh `table.new(step % 8 + 1, 0)` per element | 180000300000 | `sum(1 .. rounds*n)` |
+| `table/reuse` | 1800 x 4000: one `table.new(4096, 0)`, fill/sum, `table.clear` per round | 14403600000 | `rounds * n(n+1)/2` |
+
+The `new`/`new_var` loops sum their global step counter, so their closed form
+is `sum(1 .. rounds*n)`, *not* `rounds * sum(1 .. n)` — the test pins
+`new(2, 10) = 210` to keep that distinction honest.
+
+`reuse` is written as one flat loop (`(step - 1) % n + 1`) with the round
+boundary as `step % n == 0`. It stores a stale sentinel `t[n + 1] = 999` once,
+outside the loop, and adds `t[n + 1] or 0` after each clear. If `table.clear`
+runs, the sentinel is gone and adds nothing; if the clear were dropped, every
+round would add 999 again (ten elements, one round: 55 instead of 1054). That
+sentinel is what makes a dropped clear observable at all.
+
+### `-jdump=i` evidence
+
+The three lowerings really are in the traces (colors stripped):
+
+```
+table/new     0012 > fun EQ  table.new
+              0013 } tab TNEW  #9 #0
+table/new_var 0014 > fun EQ  table.new
+              0017 > tab CALLA lj_tab_new_ah  (0015 +0)
+table/reuse   0014 > fun EQ  table.clear
+              0015   nil CALLS lj_tab_clear  (0013)
+```
+
+`TNEW #9 #0` is the folded `table.new(8, 0)` (array slots 8+1, no hash slots);
+the `CALLA` carries the computed size and allocates every iteration, and the
+`CALLS` is `table.clear`. The reuse side trace also contains the sentinel
+`ALOAD` and the `tab.meta == NULL` guard, i.e. the array read is raw.
+
+### Trace shape: 23 traces / 10 root loops / zero aborts in 100/100 processes
+
+`bench/table.lua` now records 23 traces, 10 root loop traces and 0 aborts in
+**100/100** fresh `-jv` processes (another 25-run sample agreed on 23 traces /
+0 aborts). The seven existing workloads keep their two/one/two root loops; each
+new driver records exactly one root loop. `table/reuse`'s clear path is the one
+side trace (`(1/5) table.lua:... -> 1`): the root loop covers the fill path and
+the side trace covers `tclear` + the sentinel read, so the exact total of 23 is
+pinned in the gate as well — a clear that stopped being recorded would take the
+side trace with it even if the checksum still passed.
+
+### Rejected loop shapes (documented, not weaknesses in the gate)
+
+Both were measured before the flat loop was adopted; each aborts, so neither
+can be in the suite:
+
+| Shape | `-jv` result |
+| --- | --- |
+| `for rounds do for i = 1, n do t[i] = i end; for i = 1, n do s = s + t[i] end; ...` | `loop unroll limit reached` on the read-back loop (the inner loop's bounds change per round) |
+| flat loop, but reading `#t` before and after `table.clear` | `loop unroll limit reached` at the second `ALEN` (the guarded length changes inside the loop) |
+
+The adopted shape uses one flat loop and a nil-valued sentinel read instead of
+a length read, which records cleanly.
+
+### New coverage in `test/regression/tests/test_table.lua` (40 -> 81 assertions)
+
+* Pinned small values and the zero-round / zero-element edges for `new`,
+  `new_var` and `reuse`, including `new(2, 10) = 210` (`sum(1..20)`, not
+  `2 * 55`) and `reuse(1, 10) = 55` (the clear removed the sentinel, it did not
+  add `55 + 999 = 1054`).
+* A `rounds = 0..5` x `n = 0..100` grid for all three new workloads against
+  `steps * (steps + 1) / 2` and `rounds * n(n + 1) / 2`.
+* JIT/interpreter parity at 5 x 2000 (`new`, `new_var`) and 20 x 2000
+  (`reuse`), plus `assert_traced` for all three.
+* Dispatch assertions: wrapping `M.tnew`/`M.tclear` keeps every result but must
+  observe exactly one `table.new` call for `reuse` (with `4096x0`), one
+  `table.clear` call per round, one `table.new` per element for the other two
+  drivers, the literal `8x0` arguments, and the exact `1..8` cycling argument
+  list for `new_var`.
+* A deliberately no-op `table.clear` must change the result back to 1054, which
+  pins the sentinel read that makes a dropped clear detectable.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `M.tclear(t)` dropped from `reuse` | `reuse(1, 1)` returns 1000 instead of 1 |
+| `M.tnew(8, 0)` -> `{}` in `new` | "new allocates one pre-sized table per element" (20 vs 0) |
+| `new_var` size `% 8 + 1` -> `% 7 + 1` | the pinned `1..8` cycling argument list |
+| the sentinel read `s + (t[n + 1] or 0)` dropped | the no-op-clear assertion (55 instead of 1054) |
+| gate checksum for `table/reuse` changed | "checksum for table/reuse" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **seven** `table.lua` benchmarks, raises the root-loop count from 7 to
+10 and adds an exact "23 traces" assertion for the clear/sentinel side trace
+(173 -> 177 assertions). The trace ceiling of 30 is unchanged.
+
+### Host note
+
+This host is still the slower Phase 13-16 machine: the four pre-existing table
+rows re-measure at roughly 1.35-2.2x the Phase 1-12 values (`table/alloc_sum`
+20.0 -> 37.4 ms, `table/hash_sum` 20.0 -> 44.4 ms, `table/array_sum` 20.0 ->
+28.4 ms, `table/insert_remove` 22.7 -> 27.6 ms), so the appended report is
+filtered to `table.lua`. Checksums and trace counts are host-independent and
+are what the gate enforces. Medians over three filtered 5-sample reports:
+`table/new` 18.666/18.714/18.715 ms, `table/new_var`
+27.129/26.766/26.812 ms, `table/reuse` 23.773/23.933/23.947 ms.
+
+### Verification
+
+`./check.sh` passes: **29 regression files / 1239 assertions** (was 29 / 1194;
+`test_table.lua` 40 -> 81, `test_bench_suite.lua` 173 -> 177), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-10T23:37:19Z)
+
+LuaJIT: `LuaJIT 2.1.1796945210 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| table/alloc_sum | 37.338 | 2000040000000 |
+| table/array_sum | 28.417 | 200010000000 |
+| table/hash_sum | 44.630 | 800400000 |
+| table/insert_remove | 27.435 | 360018000200000 |
+| table/new | 18.667 | 200000010000000 |
+| table/new_var | 27.066 | 180000300000 |
+| table/reuse | 23.752 | 14403600000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| table.lua | 23 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 18: Raw Table-Access Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+`rawget`, `rawset` and `rawequal` are the base library's "skip the metamethod"
+API, and all three are recorded by `src/lj_ffrecord.c` (`recff_rawget`,
+`recff_rawset` through `lj_record_idx`; `recff_rawequal` through
+`lj_record_objcmp`). Nothing in the suite called any of them: the table/iter
+families only used plain indexing (`__index`/`__newindex` dispatch was timed by
+the `oop` family, but not the *bypass*), and comparisons were never the timed
+operation. A regression that routed `rawget`/`rawset` back through the
+metamethod path, or that made `rawequal` call `__eq`, would have been invisible.
+
+`rawlen` stays out on purpose: the default (Lua 5.1) build registers
+`recff_rawlen` only under `LJ_52`, so `rawlen == nil` here. Covering it would
+make the benchmark build-dependent, which the suite avoids.
+
+### New workloads in `bench/lib/raw.lua` and `bench/raw.lua`
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `raw/access` | 40 x 200000: build the array, then `rawget` + `rawset` (`v + 1`) per step | 156000000 | `n * rounds(rounds - 1)/2` |
+| `raw/equal` | 20 x 100000: build two mixed-type arrays, then one `rawequal` per step | 1500000 | `rounds * 3n/4` (n divisible by 4) |
+
+`raw/access` reads the value *before* storing it, so cycle `c` adds `c` per
+slot: the first cycle reads the freshly zeroed slots, which is why
+`access(1, n) == 0` and a broken "store then read" order is caught by the
+pinned `access(2, 1) = 1`.
+
+`raw/equal` is the interesting one. The two arrays hold the same kind of value
+at each index: a shared table, an interned string `"abc"`, a plain number, or
+the pair `(o1, o2)` of two distinct tables whose metatable has
+`__eq = function() return true end`. `rawequal` is true for the first three
+kinds and **false for the object pair**, while `==` would be true for all four.
+That is what makes the checksum able to distinguish a raw comparison from a
+metamethod dispatch: rewriting the workload's `rawequal` as `==` changes
+`raw.equal(1, 4)` from 3 to 4 (pinned), and a bench run would checksum
+`rounds * n` instead of `rounds * 3n/4`.
+
+Both drivers are one flat loop, the shape the numeric/math/conv families use.
+
+### `-jdump=i` evidence
+
+The raw paths really are compiled (colors stripped):
+
+```
+raw/access 0020 > fun EQ  rawget          raw/equal 0017 > p64 HREFK "rawequal" @25
+           0028 > num ALOAD 0027                    0034 > fun EQ  rawget
+           0030 > fun EQ  rawset                    0035 > num EQ  0033 0027
+           0033   num ASTORE 0027 0031              0055 > num EQ  0054 0051
+```
+
+`ALOAD`/`ASTORE` are the same IR plain indexing emits, guarded by a
+`fun EQ rawget`/`rawset` identity check; the `rawequal` walk lowers to a direct
+value/identity comparison (`num EQ`, `str EQ`, `tab EQ`, `tab NE`) behind the
+`fun EQ rawequal` guard. The mixed-type array is what produces the side traces:
+one per value kind, including the `tab NE` path for the `(o1, o2)` pair.
+
+### Trace shape: 13 traces / 4 root loops / zero aborts in 25/25 processes
+
+`bench/raw.lua` records exactly **13 traces, 4 root loop traces and 0 aborts in
+25/25** fresh `-jv` processes (and 9 side traces): the builder + main loop of
+`access` (2 roots) and the two-array builder + `rawequal` walk of `equal`
+(2 roots), plus 9 side traces for the mixed-type loads and the object-pair
+comparison. Trace count is identical in every process, so no allowlist entry is
+needed.
+
+### New coverage in `test/regression/tests/test_raw.lua` (50 assertions)
+
+* Pinned small values and the zero-round / zero-element edges, including
+  `access(1, 10) = 0` (read before store), `access(2, 1) = 1` and every
+  `equal(1, n)` up to `n = 10`.
+* A `rounds = 0..3` x `n = 0..40` grid for both drivers against models built
+  without `rawget`/`rawset`/`rawequal`: a closed form for `access`, and an
+  identity-id model for `equal` (a shared table gets the same id, the two
+  objects get different ids, numbers compare by value).
+* The semantic contract that makes the lowering valid: `rawget` bypasses a
+  `__index` function (and a plain read still calls it), `rawset` bypasses a
+  `__newindex` function (and a plain write still calls it — using a *different*
+  key, because `__newindex` only fires for an absent key), `rawequal` ignores
+  `__eq`, `rawequal(1, 1.0)` is true, `not rawequal(1, "1")`, `rawequal(nil,
+  nil)`.
+* JIT/interpreter parity at 4 x 1000 and `assert_traced` for both drivers.
+* Dispatch assertions: wrapping the `rawget`/`rawset`/`rawequal` globals keeps
+  both results and observes exactly one call per loop step (10/10 for
+  `access(2, 5)`, 8 for `equal(1, 8)`), which catches "raw is just a normal
+  read/compare" even though the checksum cannot.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `rawget(t, i)` -> `t[i]` | "access calls rawget once per loop step" (0 vs 10) |
+| `rawequal(a[i], b[i])` -> `a[i] == b[i]` | `equal(1, 4)` returns 4 instead of 3, grid and checksum |
+| store-before-read in `access` | `access(1, 10) = 0` / `access(2, 1) = 1` |
+| `o1`/`o2` built as the same table | `equal(1, 4)` and the grid |
+| gate checksum for `raw/access` changed | "checksum for raw/access" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the two checksums, expects
+**two** `raw.lua` benchmarks and seventeen benchmark files, and adds an exact
+"4 root loops / 13 traces" assertion (177 -> 187 assertions). The `raw.lua`
+trace ceiling is 20.
+
+### Host note
+
+This host is still the slower Phase 13-17 machine, so the appended report is
+filtered to `raw.lua`. Three filtered 5-sample reports:
+`raw/access` 20.313/20.342/20.376 ms, `raw/equal` 19.431/19.459/19.358 ms.
+Checksums and trace counts are host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-10T23:42:59Z)
+
+LuaJIT: `LuaJIT 2.1.1796945210 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| raw/access | 20.402 | 156000000 |
+| raw/equal | 19.321 | 1500000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| raw.lua | 13 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 19: Base-Library Type & Metatable Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+`type`, `getmetatable` and `setmetatable` are the three base-library functions
+every dispatch table, class constructor and generic serializer is built on, and
+all three are recorded by `src/lj_ffrecord.c` (`recff_type`, `recff_getmetatable`
+and `recff_setmetatable`). Nothing in the suite called any of them inside a
+traced loop: the `oop` family timed metamethod *dispatch* (methods, prototype
+reads, `__add`), the `raw` family timed the metamethod *bypass*, and `iter`
+walked tables through the iterator fast paths. A regression that turned `type()`
+into an untraced C call, broke its constant fold, or made `getmetatable`/
+`setmetatable` stub-call would have been invisible.
+
+The three lowerings are different in kind, which is why they are timed together:
+
+* `recff_type` replaces the call with a **constant string** chosen from the
+  argument's IR type at record time, so a traced `type()` dispatch keeps one
+  guard per value kind and the call itself disappears from the trace,
+* `recff_getmetatable` lowers to the object's metatable field load plus the
+  `__metatable` protection guard,
+* `recff_setmetatable` lowers to a metatable field store plus the write barrier,
+  so a class-style constructor is compiled rather than stub-called.
+
+`rawlen` remains a documented gap from Phase 18: the default (Lua 5.1) build
+does not register `recff_rawlen`, and the reflection functions are the natural
+neighbours of the already-covered `rawget`/`rawset`/`rawequal` trio.
+
+### New workloads in `bench/lib/refl.lua` and `bench/refl.lua`
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `refl/type` | 10 x 400000: `type()` over a five-kind probe, summed through a dispatch table | 12000000 | `3 * rounds * n` |
+| `refl/getmetatable` | 10 x 1000000: `getmetatable(v).tag` over two objects sharing one metatable | 70000000 | `7 * rounds * n` |
+| `refl/setmetatable` | 12 x 1000000: fresh table + `setmetatable(t, mt)` per step, sum the slot and the tag | 72000042000000 | `S(S+1)/2 + 3S`, `S = rounds * n` |
+
+`refl/type`'s probe holds a number, a string, a table, a function and a boolean,
+coded 1..5, so one full cycle adds 15 and every step adds
+`((step - 1) % 5) + 1`. The dispatch-table lookup (`CODE[type(v)]`) is part of
+the workload on purpose: it is the shape real `type()` dispatch uses, and it
+does not change the trace shape (an if-chain variant produced the same traces).
+
+`refl/getmetatable` deliberately builds **two** objects that share one metatable.
+The lowering guards the metatable identity, not the object identity, so one root
+trace covers both objects instead of fragmenting into a path per object; the
+shared metatable is the point of the benchmark (a per-object metatable would
+measure a different shape).
+
+`refl/setmetatable` is the class-constructor shape: allocate a table, attach the
+class/metatable, then read both the plain slot and the metatable's tag. The
+accumulated value is `Σ(step + 3)`; at `S = 12,000,000` it is
+72,000,042,000,000, still an exact integer below 2^53.
+
+### `-jdump=i` evidence
+
+The three lowerings really are compiled (colors stripped; one type path and the
+two metatable traces shown):
+
+```
+type_path 0023 >  fun EQ     0022  type          getmetatable 0022    tab FLOAD  0013  tab.meta
+          0027 >  p64 HREFK  0026  "number" @1                 0024    p64 HREF   0022  "__metatable"
+                                                              setmetatable 0004 }  tab TNEW   #3    #0
+                                                                           0018    p64 FREF   0004  tab.meta
+                                                                           0019 }  tab FSTORE 0018  0016
+```
+
+`type()` is gone from the loop body: only the `fun EQ type` identity guard and a
+constant `HREFK` for the type name remain, and each of the five value kinds
+records its own constant (`"number"`, `"string"`, `"table"`, `"function"`,
+`"boolean"` all appear as `HREFK` keys). `getmetatable` becomes a direct
+`FLOAD tab.meta` guarded by the `HREF "__metatable"` protection check.
+`setmetatable` becomes `FREF`/`FSTORE tab.meta` on the freshly allocated table,
+with the barrier folded into the `}`-marked `TNEW`/`FSTORE`.
+
+### Trace shape: 12 traces / 3 root loops / zero aborts in 25/25 processes
+
+`bench/refl.lua` records exactly **12 traces, 3 root loop traces and 0 aborts in
+25/25** fresh `-jv` processes: one root loop for `refl/type` plus nine side
+traces (one path per value kind and per kind transition needed to close the
+five-step cycle), and one root loop each for `refl/getmetatable` and
+`refl/setmetatable`. The count is identical in every process, so no allowlist
+entry is needed.
+
+### New coverage in `test/regression/tests/test_refl.lua` (70 assertions)
+
+* Pinned small values and the zero-round / zero-element edges, including the
+  per-kind codes (`type_sum(1, 3) = 6`, `type_sum(1, 5) = 15`,
+  `type_sum(1, 6) = 16` for the cycle wrap), `mt_sum(1, 5) = 35`, and
+  `setmt_sum(1, 10) = 85` (55 slots + 10 tags).
+* A `rounds = 0..3` x `n = 0..40` grid for all three drivers against models
+  built without calling `type`/`getmetatable`/`setmetatable` (plain arithmetic
+  and a closed form), so a workload that silently stopped calling them cannot
+  hide behind its own model.
+* The semantic contract the lowerings depend on: all ten `type()` names the VM
+  can return (`nil`, `boolean`, `number` for integers and floats, `string`,
+  `table`, `function`, `thread`, `userdata`, `cdata`); `getmetatable` of a plain
+  table/number is `nil`, of a string is its shared metatable, and the
+  `__metatable` protection both hides the table and makes `setmetatable` fail;
+  `setmetatable` returns its first argument, clears on `nil`, rejects a
+  non-table target/metatable, and an attached metatable still drives `__index`.
+* JIT/interpreter parity at 4 x 1000 and `assert_traced` for all three drivers.
+* Dispatch assertions per driver: wrapping the globals keeps the results and
+  observes `type` once per step (10 for `type_sum(2, 5)`), `getmetatable` once
+  per step (8 for `mt_sum(1, 8)`), `setmetatable` once per step (4 for
+  `setmt_sum(1, 4)`) plus its two build-time calls, and the matching
+  `getmetatable` read-back per constructor step. A no-op `setmetatable` makes
+  the read-back fail outright, which the "still runs" assertion catches.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| type code for `"string"` 2 -> 6 | `type_sum(1, 2)` / grid / checksum |
+| `{tag = 7}` -> `{tag = 8}` in `mt_sum` | `mt_sum(1, 1)`, grid |
+| `{tag = 3}` -> `{tag = 4}` in `setmt_sum` | `setmt_sum(1, 1)`, grid |
+| dropped `t[1]` from `setmt_sum` | `setmt_sum(1, 1) = 4`, grid |
+| `TYPE_CODE[type(v)]` -> `1` | "type_sum calls type once per loop step" (0 vs 10) |
+| `getmetatable(v).tag` -> `7` | "mt_sum calls getmetatable once per loop step" (0 vs 8) |
+| `setmetatable(t, mt)` -> no-op | `setmt_sum still runs with a wrapped setmetatable` (read-back errors) |
+| gate checksum for `refl/type` changed | "checksum for refl/type" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three checksums, expects
+**three** `refl.lua` benchmarks and eighteen benchmark files, and adds an exact
+"3 root loops / 12 traces" assertion (187 -> 198 assertions). The `refl.lua`
+trace ceiling is 16. `./check.sh` passes: 31 regression files / 1380 assertions,
+unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host is still the slower Phase 13-18 machine, so the appended report is
+filtered to `refl.lua`. Three filtered 5-sample reports: `refl/type`
+26.760/26.988/26.813 ms, `refl/getmetatable` 17.364/17.188/18.375 ms,
+`refl/setmetatable` 16.943/16.963/16.858 ms. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-10T23:51:56Z)
+
+LuaJIT: `LuaJIT 2.1.1796946241 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| refl/getmetatable | 17.438 | 70000000 |
+| refl/setmetatable | 16.233 | 72000042000000 |
+| refl/type | 25.571 | 12000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| refl.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 20: String Buffer Coverage (2026-12-10)
+
+### Why the suite had a gap
+
+By Phase 19 the benchmark suite timed every recorded fast-function family in
+`src/lj_ffrecord.c` except one: the "String buffer methods" section. The suite
+never loaded `require("string.buffer")`, LuaJIT 2.1's serialization buffer, so
+the whole `recff_buffer_method_*` set was untimed and trace-unchecked even
+though it is the module real code uses for building output without allocating a
+Lua string per append.
+
+It is also structurally different from every earlier family: the buffer is a
+userdata with a protected metatable (`__metatable = "buffer"`), its methods are
+recorded as `HREFK`-guarded method lookups plus `BUFHDR`/`BUFPUT` writes into a
+growing buffer, and `#buf` is the `__len` fast function rather than a plain
+length read. That covers three separate lowerings:
+
+* `recff_buffer_method_put`: `IR_TOSTR` + `IR_BUFPUT` per argument, then
+  `IR_USE`;
+* `recff_buffer_method___len` (the `#buf` read): `FLOAD sbuf.r`,
+  `FLOAD sbuf.w`, `SUB` — no call;
+* `recff_buffer_method_get`: `IR_MIN` over the unread length, `IR_XSNEW` for the
+  chunk string and the `FSTORE` that advances `sbuf.r`;
+* `recff_buffer_method_putf` -> `recff_format` with the sbufx flag, i.e. the
+  buffer's own format path (literal `IR_BUFPUT`s plus `lj_strfmt_putfnum`)
+  instead of `string.format`'s allocating `IR_BUFSTR` path.
+
+### New workloads in `bench/lib/buffer.lua` and `bench/buffer.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `buffer/put` | 2000 rounds x 2800 `buf:put(i)` + `#buf` per step | 26178776000 |
+| `buffer/get` | 4000 rounds of fill 4000 bytes, drain in 4-byte `buf:get(4)` chunks | 412000000 |
+| `buffer/putf` | 1000 rounds x 800 `buf:putf("%d,%s,%.1f;", i, "x", i * 0.5)` | 3608759000 |
+
+Sizes are chosen for the usual 18-20 ms band on this host. The buffer object is
+created inside each driver, so one benchmark call is one independent run
+(warm-up and timed calls both produce the same checksum).
+
+The `get` driver documents a real quirk it depends on: `get(n)` of an empty
+buffer returns `""`, never `nil`, so the drain loop stops on `#c == 0`. A
+`get(nil)` rewrite would return the whole 4000-byte payload once (a checksum of
+4097 per round instead of 103000), which the regression test pins.
+
+Checksums are exact closed forms over the documented record lengths:
+
+* `put`: per round `sum(prefix(i))` with `prefix(i)` = total decimal digits of
+  `1..i`;
+* `get`: 1000 chunks of `4 + first byte`, alternating `a` (97) and `e` (101) in
+  the `"abcdefgh"` payload, i.e. `500 * 101 + 500 * 105 = 103000` per round;
+* `putf`: per record `digits(i) + digits(floor(i / 2)) + 6` bytes (`%.1f` of
+  `i * 0.5` is always `<floor(i/2)>.<0 or 5>`), summed as running lengths.
+
+### `-jdump=i` evidence
+
+The three lowerings really are compiled (colors stripped, one excerpt per
+driver):
+
+```
+put  0015    p64 BUFHDR 0014  WRITE         get  0015    int MIN    0014  +4
+     0016    str TOSTR  0003  INT                0017    str XSNEW  0011  0015
+     0017 >  p64 BUFPUT 0015  0016                0018    p64 FREF   0001  sbuf.r
+     0019    p64 FLOAD  0004  sbuf.r              0019    p64 FSTORE 0018  0016
+     0020    p64 FLOAD  0004  sbuf.w
+     0022    int CONV   0021  int.i64 none
+
+putf 0018    str TOSTR  0003  INT
+     0019 >  p64 BUFPUT 0017  0018
+     0020 >  p64 BUFPUT 0019  ",x,"
+     0023 >  p64 CALLL  lj_strfmt_putfnum  (0020 +33554469 0014)
+     0024 >  p64 BUFPUT 0023  ";"
+```
+
+`put` shows `TOSTR` + `BUFPUT`; the `#buf` read is inlined as the two `sbuf`
+field loads and the `SUB`/`CONV` (a call to `__len` would not appear as IR).
+`get` shows `MIN`/`XSNEW`/`FSTORE sbuf.r`, i.e. the chunk is allocated inside
+the trace and the read pointer advances without a call. `putf` shows the
+buffer-format path: a literal `",x,"` `BUFPUT`, the live `%.1f` number lowered
+to `CALLL lj_strfmt_putfnum`, and the `";"` literal.
+
+### Trace shape: 6 traces / 3 root loops / zero aborts in 25/25 processes
+
+`bench/buffer.lua` records exactly **6 traces, 3 root loop traces and 0 aborts
+in 25/25** fresh `-jv` processes (identical count in every process, so no
+allowlist entry is needed). Each driver is one root loop plus one side trace:
+the `put` and `putf` drivers' `buf:reset()` call and the `get` driver's
+constant-payload `buf:put(fill)` call run once per round and exit the round
+loop. The gate pins both the root count and the exact total.
+
+### New coverage in `test/regression/tests/test_buffer.lua` (80 assertions)
+
+* Pinned small values and the zero-round / zero-element edges for all three
+  drivers (`put_sum(1, 10) = 56`, `putf_sum(1, 10) = 441`,
+  `get_sum(1) = 103000`, ...), including the record-length change at the
+  two-digit boundary (`putf_sum(1, 9) = 360` vs `putf_sum(1, 10) = 441`).
+* A `rounds = 0..3` x `n = 0..40` grid for `put`/`putf` and a `rounds = 0..3`
+  grid for `get`, against models built with division-based digit counts only
+  (no `tostring`, no `string.format`, no buffer calls), so a workload that
+  silently stopped calling the buffer cannot hide behind its own model.
+* Payload pins: 4000 bytes, starts/ends with the 8-byte cycle, and the first
+  bytes of the first two 4-byte chunks are `a` (97) and `e` (101), which is
+  what makes the get model's alternating sum valid.
+* Buffer protocol semantics the drivers rely on: `#buf`/`tostring` of a fresh
+  buffer, `put` appending several arguments (ints and a float) in order,
+  `reset` clearing both pointers and leaving the buffer reusable, `get(n)`
+  returning and consuming exactly `n` unread bytes, `get(0)` consuming
+  nothing, `get(nil)` returning the whole remainder, `get` clamped to the
+  remainder, `get` on an empty buffer returning `""`, and `putf` formatting
+  before and after a reset.
+* JIT/interpreter parity at 3 x 300, 20 rounds and 3 x 200, plus
+  `assert_traced` for all three drivers.
+* Dispatch assertions: the buffer metatable is protected, so the test reaches
+  the real method table with `debug.getmetatable` and wraps `put`, `get`,
+  `putf`, `reset` and `__len`. It then observes `put` 10 times, `reset` 2 times
+  and `#buf` 10 times for `put_sum(2, 5)`, `put` once and `get` 1001 times for
+  `get_sum(1)` (1000 chunks plus the empty read that stops the loop), and
+  `putf` 10 times for `putf_sum(2, 5)`, then restores the table. In the get
+  driver `len_calls` must stay 0: the chunks are plain strings, so `#c` is the
+  primitive string length and never reaches the buffer `__len`.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| dropped `s = s + #buf` from `put_sum` | `put_sum(1, 1) = 1` (got 0), grid |
+| `buf:get(4)` -> `buf:get(nil)` | `get_sum(1) = 103000` (got 4097), grid |
+| `putf` format `%.1f` -> `%d` | `putf_sum(1, 1) = 8` (got 6), grid |
+| `put_sum` rewritten as a digit loop with no buffer | "put_sum calls put once per loop step" (0 vs 10) |
+| payload `string.rep("abcdefgh", 500)` -> 499 copies | payload / `get_sum(1)` pins |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three checksums, expects
+**three** `buffer.lua` benchmarks and nineteen benchmark files, adds a
+`buffer.lua` trace ceiling of 8 and an exact "3 root loops / 6 traces"
+assertion (198 -> 209 assertions). `./check.sh` passes: 32 regression files /
+1471 assertions, unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host is still the slower Phase 13-19 machine, so the appended report is
+filtered to `buffer.lua`. Three filtered 5-sample reports: `buffer/get`
+19.798/19.784/19.968 ms, `buffer/put` 18.595/18.428/18.629 ms, `buffer/putf`
+18.111/18.065/18.184 ms. Checksums and trace counts are host-independent and
+are what the gate enforces.
+
+## Benchmark results (2026-12-10T23:59:04Z)
+
+LuaJIT: `LuaJIT 2.1.1796946738 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| buffer/get | 19.308 | 412000000 |
+| buffer/put | 18.079 | 26178776000 |
+| buffer/putf | 17.734 | 3608759000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| buffer.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 21: Format Conversion Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+`recff_format` in `src/lj_ffrecord.c` specializes to the format string at
+record time, but it only shortcuts two specifiers:
+
+* plain `%d` lowers to `IR_TOSTR` + `IR_BUFPUT` (no call at all), and
+* plain `%s` lowers to a bare `IR_BUFPUT` of the argument.
+
+Every other integer, string and character conversion becomes a runtime call:
+
+* `%08d`, `%x`, `%X` -> `IR_CONV` + `IRCALL_lj_strfmt_putfxint` (`%d` with a
+  width/flag other than zero pads the same way),
+* `%10s`, `%-12s` -> `IRCALL_lj_strfmt_putfstr`,
+* `%q` -> `IRCALL_lj_strfmt_putquoted`,
+* `%c` -> the `TOSTR CHAR` shortcut, `%3c` -> `IRCALL_lj_strfmt_putfchar`.
+
+The string family (`bench/string.lua`) times `%d`/`%s`/`%.2f`, i.e. the two
+shortcuts plus the float path, and the conversion family times
+`tostring`/`tonumber`. Nothing in the suite entered the four calls above, so a
+recorder regression in them (or in the `%q`/`%c` handling) was invisible.
+
+### New workloads in `bench/lib/fmt.lua` and `bench/fmt.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `fmt/int` | 12 rounds x 20000 `#string.format("%08d:%x:%X", i, i, i)` | 4215240 |
+| `fmt/str` | 25 rounds x 20000 `#string.format("[%10s][%-12s][%q]", ...)` | 18125000 |
+| `fmt/char` | 50 rounds x 20000 `%c%3c`, first and last result byte summed | 133997300 |
+
+Sizes are chosen for the usual 18-21 ms band on this host. The rotating
+argument tables are exposed (`M.words`, `M.qwords`) so the regression test can
+pin and mutate them, but the loops index the locals.
+
+`fmt/str` deliberately mixes words shorter than both field widths, a word
+exactly the left-aligned width and a word longer than both, so a right-aligned
+field has to pad *and* print a long word in full. `fmt/char` accumulates the
+first and last byte of the formatted string, so the checksum depends on the
+characters, not only on the 1 + 3 byte layout.
+
+Checksums are exact closed forms:
+
+* `int`: per step `8 + 1 + hex_digits(i) + 1 + hex_digits(i)`, i.e.
+  `10 + 2 * hex_digits(i)` (the `%08d` field is always 8 bytes for the sizes
+  used here);
+* `str`: per step `6` bracket bytes + `max(10, #word)` + `max(12, #word)` + the
+  quoted length of the rotating qword (`2` quote bytes + `1` per printable
+  byte + `2` per escaped byte);
+* `char`: per step `4 + (65 + i % 26) + (48 + i % 10)`.
+
+Two format quirks the workload and its models had to match:
+
+* `%q` of a tab is `\9`, not `\t`, and `%q` of a newline is a backslash
+  followed by a *real* newline, so both are two bytes (pinned directly in the
+  test);
+* `%X` has exactly the same length as `%x`, so uppercase hex is
+  checksum-invisible. The test pins `string.format("%X", 171) == "AB"` and the
+  workload's format string through a wrapper instead.
+
+`%08d` of a value wider than 8 bytes is not truncated (pinned too), and the
+`%3c` field is right-aligned, which is why the last result byte is the
+character.
+
+### `-jdump=i` evidence
+
+All four call lowerings really are compiled (colors stripped, one excerpt per
+driver):
+
+```
+int   0020 >  p64 CALLL  lj_strfmt_putfxint  (0017 +525315 0003)
+      0024 >  p64 CALLL  lj_strfmt_putfxint  (0021 +20     0003)
+      0028 >  p64 CALLL  lj_strfmt_putfxint  (0025 +8212   0003)
+
+str   0045 >  p64 CALLL  lj_strfmt_putfstr   (0042 +655366 0025)
+      0049 >  p64 CALLL  lj_strfmt_putfstr   (0046 +786694 0032)
+      0052 >  p64 CALLL  lj_strfmt_putquoted (0050 0039)
+
+char  0023    str TOSTR  0022  CHAR
+      0028 >  p64 CALLL  lj_strfmt_putfchar  (0024 +196615 0025)
+```
+
+The three `putfxint` constants are the three SFormats (`%08d`, `%x`, `%X`);
+the two `putfstr` constants are the right-aligned and left-aligned fields; the
+`TOSTR CHAR` is the plain `%c` shortcut and `putfchar` is `%3c`. A plain `%d`
+or `%s` would leave no call in the trace at all, so this family is the only one
+that pins these four calls.
+
+### Trace shape: 6 traces / 3 root loops / zero aborts in 25/25 processes
+
+`bench/fmt.lua` records **exactly 6 traces, 3 root loop traces and 0 aborts in
+25/25** fresh `-jv` processes, identical in every process, so no allowlist
+entry is needed. Each driver is one root loop (the inner `1..n` loop) plus one
+side trace for the outer `rounds` loop, which is the same shape as
+`strfast/byte`'s nested rounds loop.
+
+### New coverage in `test/regression/tests/test_fmt.lua` (91 assertions)
+
+* Argument-table pins: four words and four qwords, including that `words[2]` is
+  exactly 12 bytes (the left-aligned width) and `words[4]` is longer than both
+  widths, plus the tab / embedded quote / newline / plain qwords.
+* Helper pins: `hex_digits` at 1/15/16/255/256 and `quoted_len` on all four
+  qwords, cross-checked against the actual `%q` output (`"a\\9b"`,
+  `"q\\"x"`, a backslash plus a newline, `"plain"`).
+* Direct `string.format` pins for every specifier: `%08d` zero-padding and
+  no-truncation, `%x`/`%X` case, `%3c`/`%c` alignment, `%10s`/`%-12s`
+  padding and long-word handling.
+* Pinned small values and the zero-round/zero-step edges for all three drivers
+  (`int_sum(1, 16) = 194`, `str_sum(1, 1) = 36`, `char_sum(1, 26) = 3478`, ...),
+  including the point where the hex field grows a digit and the `%3c` padding
+  byte.
+* A `rounds = 0..3` x `n = 0..40` grid against models built from byte lengths
+  and integer division (no `string.format` in a model), plus a word-table
+  mutation assertion that changes `str_sum` and restores it.
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for all three drivers.
+* Dispatch assertions: a `string.format` wrapper observes exactly one call per
+  step, the exact format string (`"%08d:%x:%X"`, `"[%10s][%-12s][%q]"`,
+  `"%c%3c"`) and the live arguments (the same integer three times for `int`,
+  the rotating words for `str`, `65 + i % 26` / `48 + i % 10` for `char`). The
+  wrapper is removed before every assertion so a failure cannot break the TAP
+  helper's own `string.format` use; a replacement formatter that returns `"Z"`
+  proves `char_sum` reads the produced bytes.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `%08d` -> `%d` | `int_sum(1, 1) = 12` (got 5), grid |
+| `%-12s` -> `%12s` (same length) | "str_sum formats with the documented specifier string" |
+| `%q` -> `%s` | `str_sum(1, 1) = 36` (got 33), grid |
+| `%3c` -> `%c` | `char_sum(1, 1) = 119` (got 117), grid |
+| `byte(out, -1)` -> `byte(out, 2)` | `char_sum(1, 1) = 119` (got 102), grid |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three checksums, expects
+**three** `fmt.lua` benchmarks and twenty benchmark files, adds a `fmt.lua`
+trace ceiling of 8 and an exact "3 root loops / 6 traces" assertion (209 ->
+220 assertions). The checksum pin was mutation-checked (a wrong `fmt/int`
+checksum fails "every benchmark checksum passed"). `./check.sh` passes:
+33 regression files / 1573 assertions, unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host still reproduces the Phase 13-20 hardware mismatch relative to the
+old baseline machine, so the appended report is filtered to `fmt.lua`. Three
+filtered 5-sample reports: `fmt/int` 20.854/20.874/20.987 ms, `fmt/str`
+18.938/18.865/18.897 ms, `fmt/char` 19.827/20.199/19.834 ms. Checksums and
+trace counts are host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-11T00:06:56Z)
+
+LuaJIT: `LuaJIT 2.1.1796947175 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| fmt/char | 19.920 | 133997300 |
+| fmt/int | 20.887 | 4215240 |
+| fmt/str | 18.892 | 18125000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| fmt.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 22: unpack() Multi-Result Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+`unpack` is the recorder's multi-result fast function (`recff_unpack` in
+`src/lj_ffrecord.c`): it records one table load per requested index, computes
+the result count at record time and hands that many results back to the
+caller. No `bench/*.lua` workload called it. The only use in the repository is
+`test/regression/lib/harness.lua`, which unpacks a callsite's argument table
+with a *variable* `args.n` in subprocesses that never run under `-jv`.
+
+Two distinct bounds paths were untimed:
+
+* default bounds (`unpack(t)`): the recorder computes the end from `#t`,
+  emits `IR_ALEN` plus a length guard, and records `#t` results;
+* explicit constant bounds (`unpack(t, 6, 8)`): the recorder narrows both
+  arguments and records a fixed three-result window without reading the
+  length.
+
+A regression in either path (wrong result count, missing length guard, a
+fallback to an interpreted C call) was invisible to the suite and to the
+trace gate.
+
+### New workloads in `bench/lib/unpack.lua` and `bench/unpack.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `unpack/spread` | 12 x 500000 `f(unpack(t))`, four-element array, `f(a,b,c,d) = a+b+c+d` | 1500057000000 |
+| `unpack/window` | 12 x 700000 `local a,b,c = unpack(t, 6, 8)`, eight-element array | 2941096200000 |
+
+Both drivers are flat loops sized for the usual 19-21 ms band on this host.
+They mutate one element before unpacking it (`t[1] = i`, `t[8] = i`), so the
+loads cannot be folded to constants and the checksum depends on every
+iteration. `spread` exercises the default-bounds path *and* the
+multi-result-into-a-call shape; `window` exercises the explicit-bound path
+*and* result assignment into locals.
+
+Checksums are exact closed forms from plain numeric loops:
+
+* `spread`: per step `i + 2 + 3 + 4 = i + 9`, i.e. `rounds * n * (n + 19) / 2`;
+* `window`: per step `60 + 70 + i = i + 130`, i.e. `rounds * n * (n + 261) / 2`.
+
+### `-jdump=i` evidence
+
+Both bounds paths really are recorded through the fast function (colors
+stripped, one excerpt per driver):
+
+```
+spread  p64 HREFK  "unpack" @36
+        fun EQ     unpack
+        int ALEN   nil           <- default end = #t
+        fun EQ     unpack.lua:30 <- the inlined add4 helper
+
+window  p64 HREFK  "unpack" @36
+        fun EQ     unpack
+        (no ALEN)                <- constant start/end
+```
+
+The `fun EQ unpack` guard is the fast-function identity check; a driver that
+was rewritten to index the table directly would lose it, and the regression
+test catches the rewrite through a counting `unpack` wrapper even though the
+checksum stays the same.
+
+### Trace shape: 4 traces / 2 root loops / zero aborts in 25/25 processes
+
+Each driver records one root loop trace (the inner `1..n` loop) plus one side
+trace for the outer `rounds` loop, i.e. exactly four traces per process, in
+25/25 fresh `-jv` processes. No aborted recordings in those 25 processes, so
+no allowlist entry is needed and the gate can pin the exact shape.
+
+### New coverage in `test/regression/tests/test_unpack.lua` (34 assertions)
+
+* Zero-round and zero-iteration edges for both drivers, and pinned small
+  values (`spread(1, 1) = 10`, `window(1, 1) = 131`).
+* A `rounds = 0..5` x `n = 0..40` grid against the two closed forms.
+* Direct `unpack` semantics the lowering must reproduce: inclusive bounds,
+  the three-result count of `unpack(t, 6, 8)`, an inverted window returning no
+  values, and default bounds returning `#t` values (including the
+  four-element array the workload uses).
+* Spread-shape assertions that swap `M.add4`: a `select('#', ...)` helper
+  proves exactly four results are passed (40 not 120), a one-argument helper
+  proves the first result is `t[1] = i` (30 not 120), and a constant helper
+  proves the call's return value is used.
+* A global `unpack` wrapper proves both drivers call it once per iteration
+  (7 calls for 7 steps) while keeping the result, which catches the
+  direct-indexing rewrite the checksum cannot.
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for both drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `f(unpack(t))` -> `f(t[1], t[2], t[3], t[4])` | "spread calls unpack once per iteration" (0 calls) |
+| `unpack(t, 6, 8)` -> `unpack(t, 6, 7)` | arithmetic on the missing third result, grid |
+| dropped `t[1] = i` in `spread` | `spread(2, 5) = 120` (got 100), grid |
+| `unpack(t, 6, 8)` -> `unpack(t)` in `window` | `window(2, 5) = 1330` (got 600), grid |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the two checksums, expects
+**two** `unpack.lua` benchmarks and twenty-one benchmark files, adds an
+`unpack.lua` trace ceiling of 8 and an exact "2 root loops / 4 traces"
+assertion (220 -> 230 assertions). Both gate mutations were checked: a wrong
+`unpack/spread` checksum fails "every benchmark checksum passed", and dropping
+the `unpack/window` call fails "reports every expected benchmark". `./check.sh`
+passes: 34 regression files / 1617 assertions, unit suite 101, external corpus
+505/508.
+
+### Host note
+
+This host still reproduces the Phase 13-21 hardware mismatch relative to the
+old baseline machine, so the appended report is filtered to `unpack.lua`.
+Three filtered 5-sample reports: `unpack/spread` 19.659/19.660/19.628 ms and
+`unpack/window` 20.615/20.602/20.616 ms. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-11T00:11:31Z)
+
+LuaJIT: `LuaJIT 2.1.1796947630 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| unpack/spread | 19.635 | 1500057000000 |
+| unpack/window | 20.612 | 2941096200000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| unpack.lua | 4 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Call-boundary extension: assert pass-through and xpcall (Phase 23)
+
+The call family (Phase 7) already timed vararg forwarding (`recff_select`),
+`pcall` (`recff_pcall`) and a tail call (`BC_CALLT`), but two recorded
+call-boundary fast functions in `src/lj_ffrecord.c` were still untimed and
+trace-unchecked:
+
+* `recff_assert` is the one recorded call whose result is pure argument
+  pass-through: it keeps every argument (`rd->nres = J->maxslot`), so a
+  compiled loop holds only the upstream value guards and the call itself
+  disappears. A lowering that dropped arguments, or a rewrite that stopped
+  calling `assert` at all, could not be seen by any existing benchmark.
+* `recff_xpcall` is a second protected-call recorder. Unlike `recff_pcall` it
+  swaps the function and traceback handler on the stack and records the
+  pending call through `lj_vm_cpcall`, so a pcall-only benchmark says nothing
+  about it.
+
+### New workloads in `bench/lib/call.lua` and `bench/call.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `call/assert` | 12 x 600000 `local a,b,c = assert(i, i + 1, i + 2)`, all three summed | 6480032400000 |
+| `call/xpcall` | 12 x 2000000 `xpcall(bit.band, handler, i, 7)`, result summed | 84000000 |
+
+Both are flat `rounds` x `n` loops like the rest of the family and sit in the
+usual 15-21 ms band on this host. Checksums are exact closed forms:
+
+* `assert`: each step adds `i + (i + 1) + (i + 2) = 3i + 3`, so the total is
+  `rounds * (3 * n(n + 1) / 2 + 3n) = rounds * 3 * n * (n + 3) / 2`.
+* `xpcall`: each step adds `i & 7`. Eight consecutive values sum to 28, so
+  with `q, r = n // 8, n % 8` a round is `28q + r(r + 1)/2`. The benchmark's
+  `n = 2000000` is a multiple of eight, giving `12 * 250000 * 28 = 84000000`.
+
+Neither driver can be constant-folded: `assert_sum` sums three distinct
+values, and `xpcall_sum` accumulates `bit.band` results. The regression test
+also swaps the exposed `M.xpcall_work` / `M.xpcall_handler` and the global
+`assert`, which proves the calls really happen even where the checksum is
+rewrite-invariant.
+
+### `-jdump=i` evidence
+
+`assert` (colors stripped):
+
+```
+> p64 HREFK  "assert" @21
+> fun EQ     assert
+  int ADDOV  ... +1
+  int ADDOV  ... +2
+  num ADD    ...           <- no CALL: the three arguments pass through
+```
+
+`xpcall`:
+
+```
+> p64 HREFK  "xpcall" @63
+> fun EQ     xpcall
+> p64 HREFK  "bit" @40
+> tab HLOAD  ...
+> p64 HREFK  "band" @12
+> fun EQ     bit.band
+  int BAND   ... +7        <- callee lowered inside the protected trace
+```
+
+So the fast-function identity guards are present exactly as for pcall, and
+the assert call leaves no call instruction behind.
+
+### A Lua callee for xpcall aborts; a C callee does not
+
+The first implementation wrapped a Lua callee (`function inc(x) return x + 7
+end`), which is the natural analogue of the pcall driver. It is not usable in
+the health gate: the recorder occasionally starts a trace at the hot Lua
+callee's own return, inside xpcall's `lj_vm_cpcall` frame, and aborts with
+`NYI: return to lower frame`:
+
+| Shape | Callee | Fresh `-jv` processes | Aborts |
+| --- | --- | ---: | ---: |
+| `rounds` x `n` | Lua | 100 | 3 (`NYI: return to lower frame`) |
+| flat single loop | Lua | 200 | 5 (`NYI: return to lower frame`) |
+| `rounds` x `n` | `bit.band` | 300 | 0 |
+| flat single loop | `bit.band` | 200 | 0 |
+
+A C fast-function callee keeps the recorder on the loop trace (the callee is
+lowered to `IR_BAND` inside it), so the benchmark uses `bit.band` and keeps
+the family's `rounds` x `n` shape. This is a documented property of the
+recorder, not a weakened gate: `call.lua` still requires zero aborted
+recordings, and the xpcall *error* path (unwind out of the protected call)
+remains untraceable, like pcall's, so it is not benchmarked.
+
+### Trace shape: 10 traces / 4 root loops / 1 tail root / zero aborts
+
+Each of the vararg, pcall, assert and xpcall drivers records one root loop
+trace (the inner `1..n` loop) and one side trace for the outer `rounds` loop;
+the tail-call driver records a tail-recursion root trace and one side trace.
+That is exactly 10 traces in 100/100 fresh processes (and a separate
+300-process count sample), with no abort lines, so no allowlist entry is
+needed and the gate pins the exact shape.
+
+### New coverage in `test/regression/tests/test_call.lua` (29 -> 53 assertions)
+
+* Zero-round and zero-iteration edges for both new drivers.
+* The two closed forms on a `rounds = 0..5` x `n = 0..40` grid.
+* Direct `assert` semantics: `select('#', assert(7, 8, 9)) == 3` pins the
+  pass-through arity the workload depends on.
+* A counting global `assert` wrapper observes exactly one call per iteration
+  and three arguments per call (30 for 2 x 5 x 3), which catches the
+  direct-arithmetic rewrite whose checksum is identical.
+* `xpcall` semantics: swapping the callee for a raising function must not
+  escape (`pcall(call.xpcall_sum, ...)` stays true and the sum becomes 0), the
+  handler must receive the `"kaboom"` message, a fixed-return callee must be
+  used (140 for 2 x 10 x 7), and restoring the pair restores the result.
+* JIT/interpreter parity at 5 x 3000 for both, and `assert_traced` for all
+  five drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `local a, b, c = assert(...)` -> `local a = assert(...)` | grid and `assert_sum(2, 5) = 120` (the `b`/`c` are nil) |
+| `xpcall(f, h, i, 7)` -> direct `f(i, 7)` | "a raising callee does not escape xpcall_sum" |
+| `M.xpcall_work = bit.band` -> `bit.bxor` | xpcall grid (195 mismatches over the 0..5 x 0..40 grid) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the two checksums, expects
+**five** `call.lua` benchmarks, keeps a trace ceiling of 14, and adds an exact
+"4 root loops + 1 tail-recursion root + 10 traces" assertion (230 -> 233
+assertions). Both gate mutations were checked: a wrong `call/xpcall` checksum
+fails "every benchmark checksum passed", and dropping its `b.run` fails
+"reports every expected benchmark". `./check.sh` passes: 34 regression files
+/ 1644 assertions, unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host still reproduces the Phase 13-22 hardware mismatch relative to the
+old baseline machine, so the appended report is filtered to `call.lua`. Three
+filtered 5-sample reports: `call/assert` 17.65/17.68/17.67 ms and
+`call/xpcall` 20.18/20.17/20.20 ms. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-11T00:26:04Z)
+
+LuaJIT: `LuaJIT 2.1.1796947916 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| call/assert | 17.669 | 6480032400000 |
+| call/pcall | 14.666 | 23520016800000 |
+| call/tailcall | 14.925 | 8640007200000 |
+| call/vararg | 18.348 | 46080144000000 |
+| call/xpcall | 20.178 | 84000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| call.lua | 10 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 24: String Buffer Direct-Access Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+Phase 20 added the `string.buffer` family, but only four of the module's
+recorded methods: `put`, `get`, `putf` and `__len` (plus `reset`, which has no
+dedicated benchmark). `src/lib_buffer.c` marks five more methods `LJLIB_REC(.)`
+and `src/lj_ffrecord.c` lowers each one with very different IR:
+
+* `recff_buffer_method_skip`: `IR_MIN` over the unread length, a pointer
+  `IR_ADD` that advances `sbuf.r`, then the pointer `FSTORE`;
+* `recff_buffer_method_set` (string branch): a `BUFHDR` plus
+  `CALLL lj_bufx_set`, which frees the old contents and aliases the argument
+  (copy-on-write);
+* `recff_buffer_method___tostring` (reachable as both `tostring(buf)` and
+  `buf:tostring()`): `IR_XSNEW` of the whole readable region;
+* `recff_buffer_method_reserve`: `CALLL lj_bufx_more` plus the `uint8_t *`
+  write pointer returned as cdata;
+* `recff_buffer_method_commit`: `IR_ULE` against `sbuf.e - sbuf.w` (the only
+  capacity check in this section) plus the `sbuf.w` store.
+
+Without a workload, a skip that forgot to advance `sbuf.r`, a set that copied
+instead of aliasing, or a commit that skipped the capacity guard would change
+no benchmark and no trace count.
+
+### New workloads in `bench/lib/buffer.lua` and `bench/buffer.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `buffer/skip` | 4000 rounds of the 4000-byte payload, one `buf:skip(1)` + `#buf` per step | 31992000000 |
+| `buffer/set` | 10 x 270000 rotating `buf:set(w)` + `buf:tostring()`, summing `#t + byte(t, 1)` | 285525000 |
+| `buffer/reserve` | 10 x 600000 `buf:reserve(4)`, four bytes written through the pointer, `buf:commit(4)`, `#buf` summed | 7200012000000 |
+
+The skip driver refills the payload per round and consumes one byte at a time,
+so one round adds `n*4000 - n*(n+1)/2` (the unread length after step `i` is
+`4000 - i`; `n` stays at 4000, exactly the payload length). The set driver
+rotates eight words with distinct lengths and first bytes, so one step adds
+`#w + byte(w, 1)` and a full cycle adds 42 length bytes plus the bytes
+`97..104` = 846. The reserve driver commits four bytes per step, so one round
+adds `4 + 8 + ... + 4n = 2*n*(n+1)`; the written bytes are verified by the
+regression test, while the checksum pins the reserve/commit pair (whose
+capacity check has no other observable effect).
+
+### `-jdump=i` evidence
+
+The lowerings really are compiled (colors stripped):
+
+```
+skip      0018    int MIN    0017  +1
+          0019  + p64 ADD    0018  0014
+          0021    p64 FSTORE 0020  0019
+
+set       0028    p64 STRREF 0015  +0
+          0033    nil CALLS  lj_bufx_set  (0027 0028 0029 0015)
+          0041    str XSNEW  0037  0040
+
+reserve   0017 >  int CALLS  lj_bufx_more  (0015 +4)
+          0023    u8 XSTORE 0018  0022
+          0027    u8 XSTORE 0025  0026
+          0032    u8 XSTORE 0030  0031
+          0034    u8 XSTORE 0033  +10
+          0044    p64 FSTORE 0043  0042
+```
+
+`skip` is `MIN` + `ADD` + `FSTORE sbuf.r` with no call; `set` is the
+`lj_bufx_set` call and the `XSNEW` of the read-back; `reserve` calls
+`lj_bufx_more` and the four byte stores land as `u8 XSTORE`s before the
+`FSTORE sbuf.w` that `commit` emits.
+
+### Trace shape: 12 traces / 6 root loops / zero aborts
+
+`bench/buffer.lua` records exactly **12 traces, 6 root loop traces, 6 side
+traces and 0 aborts** in every fresh `-jv` process. Each driver is one root loop
+plus one side trace: the reset/fill call that runs once per round exits the
+round loop. The gate pins both the root count and the exact total, so a method
+that fell back to an interpreted C call changes the count even when the
+checksum still passes.
+
+An early sample recorded one abort in twelve runs (`error thrown or hook called
+during recording` at the skip loop). 460 further fresh processes recorded zero
+aborts, so it is treated as a transient environment event rather than a
+property of the workload; the gate keeps the family at the zero-abort budget
+like the other non-`algorithms` files.
+
+### New coverage in `test/regression/tests/test_buffer.lua` (80 -> 155 assertions)
+
+* Pinned small values and zero-round / zero-element edges for the three new
+  drivers (`skip_sum(1, 1) = 3999`, `skip_sum(1, 4) = 15990`,
+  `set_sum(1, 8) = 846`, `set_sum(1, 9) = 948`, `reserve_sum(1, 5) = 60`,
+  ...).
+* A `rounds = 0..3` x `n = 0..40` grid for all five grid-based drivers, against
+  models built from the exposed payload length and word table using `#`,
+  `string.byte` and integer arithmetic only, so a model never re-runs the
+  buffer.
+* Direct semantics the drivers rely on: `skip` chaining and consumption,
+  skipping past the end and reusing the buffer, `set` replacing/growing the
+  contents and its copy-on-write behaviour before an append, `commit(4)` after
+  writing through the `reserve` pointer reproducing exactly those bytes,
+  `commit(0)` as a no-op, a too-large commit raising, and `reserve(0)`.
+* JIT/interpreter parity at 3 x 300 / 3 x 200 and `assert_traced` for all six
+  drivers.
+* Dispatch assertions through `debug.getmetatable(buf)`: wrapping `skip`, `set`,
+  `tostring`, `reserve` and `commit` observes one call per loop step (plus the
+  existing put/reset/`__len` counts), which catches the checksum-identical
+  rewrites (e.g. a plain arithmetic counter in place of `skip`).
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `buf:skip(1)` -> no-op | `skip_sum(1, 1)` / grid / "calls skip once per loop step" |
+| `buf:set(w)` -> `buf:put(w)` | set grid / "calls set once per loop step" |
+| `commit(4)` without `reserve` | `reserve_sum(1, 1)` / "calls reserve once per loop step" |
+| dropped `s = s + #buf` from `reserve_sum` | `reserve_sum(1, 1) = 4` (got 0) |
+| dropped first-byte term from `set_sum` | `set_sum(1, 1) = 102` (got 5) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **six** `buffer.lua` benchmarks (21 benchmark files / 76 benchmarks),
+raises the `buffer.lua` trace ceiling from 8 to 16 and pins the exact
+"6 root loops / 12 traces" shape (233 -> 236 assertions). `./check.sh` passes:
+34 regression files / 1722 assertions, unit suite 101, external corpus
+505/508.
+
+### Host note
+
+This host reproduces the Phase 20 buffer timings, so the new rows are directly
+comparable: three filtered 5-sample reports measured `buffer/skip`
+16.72/16.71/16.71 ms, `buffer/set` 17.66/17.75/18.79 ms and `buffer/reserve`
+18.13/18.20/18.44 ms. The appended report is still filtered to `buffer.lua` so
+it does not rewrite the other 70 rows with this host's numbers.
+
+## Benchmark results (2026-12-11T00:33:47Z)
+
+LuaJIT: `LuaJIT 2.1.1796948785 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| buffer/get | 19.395 | 412000000 |
+| buffer/put | 15.299 | 26178776000 |
+| buffer/putf | 15.632 | 3608759000 |
+| buffer/reserve | 18.130 | 7200012000000 |
+| buffer/set | 17.546 | 285525000 |
+| buffer/skip | 16.713 | 31992000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| buffer.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 25: Serialization & Raw Buffer Access Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+Phases 20 and 24 covered `put`, `get`, `putf`, `__len`, `skip`, `set` (string
+branch), `__tostring`, `reserve` and `commit`. `src/lib_buffer.c` marks seven
+more entries `LJLIB_REC(.)`, and `src/lj_ffrecord.c` lowers each distinctly:
+
+* `recff_buffer_encode` / `recff_buffer_decode` (module level):
+  `IRCALL lj_serialize_encode` / `IRCALL lj_serialize_decode` through a
+  `tmp` ref. Both may throw, so each call is followed by an `IR_USE` (they
+  compile as `IR_CALLA`, not `IR_CALLS`), and `decode` types its result from
+  `lj_serialize_peektype` and emits a typed `VLOAD` of the out slot.
+* `recff_buffer_method_encode` / `recff_buffer_method_decode`: the same
+  serializer on an `SBufExt` (`lj_serialize_put` / `lj_serialize_get`), plus
+  the `sbuf.r` pointer store **after** the `VLOAD` type check, so a failed
+  decode does not move the read pointer.
+* `recff_buffer_method_set` (cdata branch): `IRCALL lj_bufx_set` with the
+  cdata pointer and length; the buffer borrows the memory instead of copying
+  it.
+* `recff_buffer_method_putcdata`: `lj_crecord_topcvoid` for the source,
+  `IRCALL lj_buf_putmem` plus an `IR_USE` (the copy can allocate/fail).
+* `recff_buffer_method_ref`: two `FLOAD sbuf.r` / `sbuf.w`, the shared
+  `recff_sbufx_len` subtraction, and a `uint8_t *` cdata result.
+
+A decode that returned the wrong slot type, an encode/decode pair that did
+not advance the read pointer, a `putcdata` that copied in the wrong direction,
+or a `ref` length that included the write pointer would change no existing
+checksum and no existing trace count.
+
+### New workloads in `bench/lib/buffer.lua` and `bench/buffer.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `buffer/codec` | 20 x 8000 module `buffer.encode({i, i+1, i+2})` / `buffer.decode`, adding `#enc + out[1] + 3*out[3]` | 2565920000 |
+| `buffer/encbuf` | 25 x 10000 `buf:encode(v)` / `buf:decode()` on one buffer, adding `out[1] + 3*out[3]` | 5002000000 |
+| `buffer/ref` | 40 x 16000 `buf:set(src, 32)` then `n` x `buf:putcdata(src, 32)`, byte-summing the `buf:ref()` region | 337941120 |
+
+The serialization format is fixed by `src/lj_serialize.c`: a table is one tag
+byte plus a one-byte array count, and each number is one tag byte plus an
+8-byte little-endian double (this build has no dual-number mode). One codec
+step therefore adds `29 + i + 3*(i+2) = 4i + 35`, i.e. `rounds * (2n^2 + 37n)`
+over all steps. The method-level buffer drops the record length from the sum,
+so it adds `i + 3*(i+2) = 4i + 6` and `rounds * (2n^2 + 8n)`. The ref driver
+copies a 32-byte cycle (`byte k = k + 1`, sum 528) once with `set` and `n` more
+times with `putcdata`, then reads the `(n+1)*32` payload back through `ref`,
+so one round adds `(n+1) * 528`.
+
+Both `buf:encode` appends a record to the buffer and `buf:decode` consumes it,
+so the read pointer follows the write pointer and the buffer is reset once per
+round. The checksum deliberately uses decoded values rather than record
+lengths: a codec that silently switched to a formatted representation would
+change `buffer/codec`'s `#enc` term but not `buffer/encbuf`'s, and the
+`test_buffer.lua` record-length pins catch it anyway.
+
+### Trace and gate changes
+
+`-jv` records **exactly 21 traces / 11 root loop traces / 10 side traces in
+60/60** fresh processes. Each new driver is one root loop plus one side trace
+for the once-per-round call (`buf:reset()` for `encbuf`, the 32-byte source
+fill for `ref`); `ref` needs a third loop for the pointer read-back, and its
+outer rounds loop records as an extra root at the end. The trace ceiling rises
+8 -> 32 and the exact shape assertion (6 -> 11 roots, 12 -> 21 traces) is
+mutation-checked by the existing checksum/add-a-loan reasoning: a lowering
+that fell back to an interpreted C call drops the count.
+
+`-jdump=i` confirms every new lowering in a compiled trace:
+
+```
+TRACE 13  str CALLA lj_serialize_encode / int CALLA lj_serialize_decode
+TRACE 15  p64 CALLS lj_serialize_put / lj_serialize_get
+TRACE 20  nil CALLS lj_bufx_set (...) +32 ...)      (set cdata branch)
+TRACE 17  p64 CALLS lj_buf_putmem (..., +32)        (putcdata)
+TRACE 20  p64 FLOAD sbuf.r / sbuf.w, SUB            (ref length)
+```
+
+### A retried GC abort is not a structural abort
+
+The 21 recorded traces are deterministic, but 13 of 60 fresh `-jv` runs also
+show:
+
+```
+[TRACE --- buffer.lua:106 -- error thrown or hook called during recording at buffer.lua:108]
+[TRACE   5 buffer.lua:106 loop]
+```
+
+`gc_call_finalizer` in `src/lj_gc.c` calls `lj_trace_abort`, so any GC step
+that runs a finalizer while a trace is recording aborts it. The string-buffer
+objects are finalized userdata, and the driver before `putf_sum` leaves one
+garbage, so the abort is asynchronous and LuaJIT immediately restarts the same
+trace at the same origin and records it. With `collectgarbage("stop")` the
+abort disappears (40/40 clean), confirming the mechanism; it is not a workload
+shape like the quicksort/binary-search aborts.
+
+Previously the health gate treated every abort line as fatal, which made
+`buffer.lua` flaky, so `bench/lib/jv.lua` now has `origin()` (the location and
+`(parent/idx)` prefix shared by an abort and its retry) and returns separate
+`retried` and `unretried` abort lists. `test_bench_suite.lua` fails only on
+`unretried` aborts: an abort with a later successful recording at the same
+origin is a compiled trace with a restart blip, while a structural abort (NYI
+bytecode, an unroll limit, a repeating error) never records and still fails.
+`test_jv_parser.lua` pins the classification (39 -> 62 assertions), including
+that an earlier recording is not a retry and that a same-line recording in a
+different trace is. The report keeps counting raw aborts so the diagnostics
+stay honest; a filtered report simply may show `1` where the health gate
+reports zero unexplained aborts.
+
+### Test coverage
+
+`test/regression/tests/test_buffer.lua` grows 155 -> 232 assertions:
+
+* pinned record lengths (`nil`/`false`/`true` = 1, integer/float = 9, `"hi"`
+  = 3, `{1,2,3}` = 29) and round trips of nil/false/true/integer/float/string
+  and a nested table;
+* `buf:encode` chaining and per-record `buf:decode` order, and decode of an
+  exhausted, non-serialized or truncated buffer raising;
+* `buf:ref` length == `#buf`; `putcdata` copies (later source writes are
+  invisible) while `set`'s cdata branch borrows (later source writes are
+  visible); a fresh buffer's `ref` is empty but returns a pointer;
+* a `rounds x n` 0..3 x 0..40 grid for codec/encbuf/ref against arithmetic
+  models, plus the existing six;
+* JIT/interpreter parity at 3 x 200 and `assert_traced` for all nine drivers;
+* wrappers around the module `buffer.encode`/`buffer.decode` and the
+  metatable `encode`/`decode`/`ref`/`putcdata`/`set` observing one call per
+  step or round, which catches the checksum-identical direct-indexing rewrite.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| codec `decode` returns its argument | `codec_sum` value / record-length pins |
+| `buffer.encode` record length off by one | `codec_sum(1,1) = 39` |
+| dropped `#enc` term from `codec_sum` | `codec_sum(1,1)` / grid |
+| `putcdata` direction swapped | `ref_sum(1,0)` / borrowed-vs-copied assertions |
+| dropped `ref` read from `ref_sum` | `ref_sum(1,1) = 1056` |
+| `buf:set(src)` not borrowing | `set` cdata mutation assertion |
+| `encbuf_sum` not resetting per round | `encbuf` grid / reset count |
+
+### Gate and suite totals
+
+`test/regression/tests/test_bench_suite.lua` now pins the three new checksums,
+expects **nine** `buffer.lua` benchmarks (21 benchmark files / 79 benchmarks),
+raises the `buffer.lua` trace ceiling to 32 and pins the exact
+"11 root loops / 21 traces" shape (236 -> 239 assertions). `./check.sh` passes:
+34 regression files / 1825 assertions, unit suite 101, external corpus
+505/508.
+
+## Benchmark results (2026-12-11T00:56:00Z)
+
+LuaJIT: `LuaJIT 2.1.1796948785 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| buffer/codec | 23.323 | 2565920000 |
+| buffer/encbuf | 16.565 | 5002000000 |
+| buffer/get | 19.519 | 412000000 |
+| buffer/put | 15.391 | 26178776000 |
+| buffer/putf | 15.773 | 3608759000 |
+| buffer/ref | 16.126 | 337941120 |
+| buffer/reserve | 18.371 | 7200012000000 |
+| buffer/set | 18.440 | 285525000 |
+| buffer/skip | 16.828 | 31992000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| buffer.lua | 21 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 26: String Fast-Function Branch Coverage (2026-12-11)
+
+### Why these three branches
+
+The Phase 10 string fast-function family exercised `string.byte` only in its
+one-character form, `string.sub` only with a positive start and explicit end,
+and `string.rep` only without a separator. That left three recorder branches in
+`src/lj_ffrecord.c` untimed and untrace-checked:
+
+* `recff_string_range`'s multi-result path (`start < end`): one
+  `IR_STRREF`/`IR_XLOAD` per byte, an `IR_SUBOV` result-count guard and
+  `rd->nres` results. The single-byte driver only takes the one-character fast
+  path.
+* `recff_string_start`'s negative-index path: `start < 0` emits an
+  `IR_LT` guard, folds the index to `len + start` and guards the lower bound.
+  `string.byte(s, -i)` also goes through the multi-result code with a one-byte
+  length, so a broken bounds guard would only show up as a wrong interpreted
+  answer.
+* `recff_string_rep`'s separator argument: it builds a two-copy seed
+  ("ab-ab") through a second buffer (`IR_BUFPUT` of the separator and the
+  string, then `IR_BUFSTR`), replaces the string and repeats the seed
+  `rep - 1` more times. The plain `rep_sum` driver never enters that branch.
+
+### Workloads
+
+Three new drivers in `bench/lib/strfast.lua`, each a flat rounds loop around a
+nested step loop like the existing ones:
+
+* `bytes_sum(6, 200000)` — a four-byte `string.byte(s, i, i + 3)` window per
+  start, summing all four results, stopping at `len - 3` so no window truncates
+  (the `sub` driver already covers the tail clamp). Checksum 2375992872.
+* `byte_neg_sum(24, 200000)` — every byte read once through `-i`, so the total
+  is the same closed form as `byte_sum`: `495 * n * rounds` = 2376000000.
+* `rep_sep_sum(5, 100000)` — the same 16-step rep cycle as `rep_sum` but with a
+  `"-"` separator. A k-repeat of `"ab"` with `"-"` is `3k - 1` bytes, so a
+  cycle is `3 * 136 - 16 = 392` bytes and the checksum is 12250000. The cycle
+  includes `k = 1`, so both sides of the recorder branch are compiled in one
+  run: one trace repeats `"ab"` directly (the no-seed path) and another builds
+  the `"-ab"` seed and repeats it `k - 1` times. Which one becomes the root
+  trace depends on the iteration the hot-loop counter starts on; the gate pins
+  the per-file totals, not that assignment.
+
+Medians in the appended 5-run report: bytes 23.498 ms, byte_neg 27.338 ms,
+rep_sep 19.554 ms; the four pre-existing drivers re-measured at 29.100 /
+29.609 / 38.342 / 37.913 ms on this host (same binary and checksums, the
+Phase 13-25 hardware mismatch, so the report is filtered to `strfast.lua` to
+leave the other 72 rows alone).
+
+### IR evidence
+
+`-jdump=i` confirms all three lowerings run in a trace:
+
+```
+TRACE 1 (bytes)     ULE / ADDOV -1 / GE / SUBOV  then four STRREF + u8 XLOAD
+TRACE 2 (byte_neg)  LT ... +0  (negative index) / GE / SUBOV / STRREF / XLOAD,
+                    plus a side trace when the one-byte window guard fails
+TRACE 4 (rep_sep)   CALLL lj_buf_putstr_rep ("ab", k)      (k = 1, no seed)
+TRACE 5 (rep_sep)   BUFPUT "ab" then CALLL lj_buf_putstr_rep ("-ab", k-1)
+                    then BUFSTR                          (k > 1, seed path)
+```
+
+### Trace and gate changes
+
+`-jv` records **exactly 13 traces / 7 root loop traces / 6 side traces and 0
+aborts in 15/15** fresh processes. Each new driver is the same shape as its
+older sibling: the root loop is the rounds loop, and the step loop inside it
+records as one side trace. The `strfast.lua` trace ceiling rises 10 -> 18, its
+benchmark count 4 -> 7, and the exact shape assertion becomes "7 root loops /
+13 traces" (mutation-checkable: a driver that stopped being compiled, or a new
+side trace, changes the count).
+
+### Test coverage
+
+`test/regression/tests/test_strfast.lua` grows 36 -> 72 assertions:
+
+* pinned values and edges for all three drivers (`bytes_sum(1,1) = 792`,
+  `byte_neg_sum(1,1) = 495`, `rep_sep_sum(1,1) = 5`, one rep cycle = 392 and
+  not the separator-free 272);
+* a `rounds x n` 0..3 x 0..20 (or 0..32 for the rep cycles) grid against
+  models built from the exposed pattern bytes and `3k - 1` lengths — no
+  `string.*` call in a model;
+* JIT/interpreter parity and `assert_traced` for all seven drivers;
+* wrapper dispatch assertions: `string.byte` must be called once per full
+  window with a three-argument window and return four results; `byte_neg_sum`
+  must pass a negative index on every call (this is the assertion that catches
+  the rewrite below); `string.rep` must receive `"ab"`, the cycle count and the
+  `"-"` separator, and each result must be `3k - 1` bytes.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `bytes_sum` window `i + 3` -> `i + 2` | nil arithmetic / window-argument assertion |
+| `byte_neg_sum` index `-i` -> `i` (same checksum!) | "always passes a negative index" |
+| `rep_sep_sum` drops the `"-"` separator | `rep_sep_sum(1,1) = 5` vs 4, cycle 392 vs 272 |
+
+The `byte_neg_sum` mutation is the important one: a positive index reads the
+same bytes and returns the same 495 * n * rounds checksum, so only the
+dispatch assertion distinguishes the two paths.
+
+### Gate and suite totals
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **seven** `strfast.lua` benchmarks, raises the trace ceiling to 18 and
+pins the exact "7 root loops / 13 traces" shape (239 -> 242 assertions).
+`./check.sh` passes: 34 regression files / 1864 assertions, unit suite 101,
+external corpus 505/508.
+
+## Benchmark results (2026-12-11T01:06:17Z)
+
+LuaJIT: `LuaJIT 2.1.1796950741 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| strfast/byte | 29.100 | 2970000000 |
+| strfast/byte_neg | 27.338 | 2376000000 |
+| strfast/bytes | 23.498 | 2375992872 |
+| strfast/char | 29.609 | 253499944 |
+| strfast/rep | 38.342 | 20400000 |
+| strfast/rep_sep | 19.554 | 12250000 |
+| strfast/sub | 37.913 | 311999980 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| strfast.lua | 13 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 27: table.concat Recorder Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+`table.concat` is recorded by `recff_table_concat` in `src/lj_ffrecord.c`: it
+narrows the optional start/end, gets the end from `IR_ALEN` when it is omitted,
+formats a numeric separator with `lj_ir_tostr`, and lowers the join to
+`IRCALL lj_buf_puttab` plus `IR_BUFSTR`. The only existing workload
+(`string/concat`) passed a table of **strings** with **default** bounds and a
+string separator, so three recorder branches were never timed or
+trace-checked:
+
+| Branch | Existing coverage | New coverage |
+| --- | --- | --- |
+| explicit `i`/`e` narrowed to int IR (no `IR_ALEN`) | none | `concat_bounds` |
+| integer elements (`lj_strfmt_wint`) / double elements (`lj_strfmt_putfnum`) | strings only (copy path) | `concat_bounds` / `concat_num` |
+| numeric separator lowered with `IR_TOSTR` | string separator only | `concat_sepnum` |
+| empty window (`i > e`) | none | `concat_bounds` for `n <= 2` |
+
+`lj_buf_puttab`'s element conversion is inside the C call, so none of this is
+visible in a checksum that only uses strings; a regression to the string copy
+path, a missing bounds guard or a dropped separator conversion would have
+passed the suite silently.
+
+### New workloads in `bench/lib/table.lua` and `bench/table.lua`
+
+| Benchmark | Workload | Checksum | Closed form |
+| --- | --- | ---: | --- |
+| `table/concat_bounds` | 80 x 20000: integers joined with `","`, explicit window `2 .. n-1` | 8710800 | `rounds * (sum(digits(i), 2..n-1) + n-3)` |
+| `table/concat_num` | 60 x 20000: `i + 0.5` doubles joined with `","`, default bounds | 8933580 | `rounds * (sum(digits(i) + 2, 1..n) + n-1)` |
+| `table/concat_sepnum` | 80 x 20000: integers joined with numeric separator `r % 2` | 8711440 | `rounds * (sum(digits(i), 1..n) + n-1)` |
+
+The three checksums are distinct even though two of them share a byte model:
+`bounds` leaves out the first and last element (one digit less and two fewer
+separators than `sepnum`), which is exactly the 240-byte difference
+(`80 * 3`) between 8710800 and 8711440. The `concat_num` total is larger
+because every element prints as `digits(i) + 2` bytes (`"1.5"`,
+`"19999.5"`), which is pinned at `concat_num(1, 10) = 40` versus the
+bare-integer 20. The rounds counts are 80/60/80 because the rounds loop itself
+must cross the hot-loop threshold (56): an earlier 45-round `concat_num` was
+never compiled and recorded no trace at all.
+
+### `-jdump=i` evidence
+
+The three record-time shapes are visible in the compiled loops:
+
+```
+concat_bounds   CONV 0017 int.num          ; n converted to int
+                ADD  0020 -1               ; explicit end = n - 1
+                CALLL lj_buf_puttab (hdr, tab, ",", +2, 0021)
+concat_num      ALEN 0016 nil              ; default end
+                CALLL lj_buf_puttab (hdr, tab, ",", +1, <ALEN>)
+concat_sepnum   BAND 0003 +1               ; numeric separator r % 2
+                TOSTR 0017 INT             ; IR_TOSTR on the separator
+                ALEN 0016 nil
+                CALLL lj_buf_puttab (hdr, tab, <TOSTR>, +1, <ALEN>)
+```
+
+`concat_bounds` contains no `ALEN` at all (both bounds are argument-derived),
+while the other two read the array length. All three are followed by
+`IR_BUFSTR`, so the allocation is inside the trace.
+
+### Trace shape: 32 traces / 16 root loops / 0 aborts in 15/15 processes
+
+Each driver records its array builder loop and its rounds loop as root loops,
+plus one side trace, so the file moves from 23 traces / 10 root loops to
+**32 traces / 16 root loops / 0 aborts**. The count was 32 (and 16 root loops)
+in 15/15 fresh `-jv` processes, so the gate pins both exactly; a concat driver
+that stopped being recorded would come in under, and a driver that started
+needing an interpreted fallback would change the total.
+
+### New coverage in `test/regression/tests/test_table.lua` (81 -> 129 assertions)
+
+* Pinned values and edges: `concat_bounds(1, 10) = 15` (the full table would be
+  20, which pins that both ends are excluded), an empty window for `n <= 2`,
+  `concat_num(1, 1) = 3` for `"1.5"`, `concat_num(1, 10) = 40` rather than the
+  bare-integer 20, and `concat_sepnum(1, 10) = 20`.
+* A `rounds = 0..5` x `n = 0..40` grid for all three drivers against models
+  built from a local `digits()` helper — the models never call `table.concat`.
+* JIT/interpreter parity at **60 x 200** (not a small round count): 60 rounds
+  is above the hot-loop threshold, so this really compares the compiled
+  lowering against the interpreter instead of two interpreted calls. Expected
+  41100 / 65460 / 41460.
+* `assert_traced` for all three drivers.
+* Dispatch assertions with a wrapper around `table.concat`: one call per round;
+  `sep = ","` with `i = 2`, `e = n - 1` for `concat_bounds`; `sep = ","` with
+  `i = nil`, `e = nil` for `concat_num`; and a **numeric** separator that
+  alternates 1, 0, 1 for `concat_sepnum`. The last two catch rewrites whose
+  checksum is identical.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `concat_bounds` end `n - 1` -> `n` | `concat_bounds(1, 2) = 0` (returns 1) and the grid |
+| `concat_num` elements `i + 0.5` -> `i` | `concat_num(1, 10) = 40` (returns 20) |
+| `concat_sepnum` separator `r % 2` -> `","` (same checksum) | "passes a numeric separator" (`number` -> `string`) |
+| `concat_bounds` separator `","` -> `";"` (same checksum) | "passes a comma separator" |
+| `concat_num` explicit `1, n` bounds (same checksum) | "uses the default start/end" |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **ten** `table.lua` benchmarks, raises the trace ceiling from 30 to 36,
+and moves the exact shape from "10 root loops / 23 traces" to "16 root loops /
+32 traces" (242 -> 245 assertions). The trace growth is entirely the three new
+build+concat root pairs plus one side trace each.
+
+### Host note
+
+This host's absolute numbers differ from the Phase 17 recording for the
+pre-existing rows (`table/alloc_sum` 37.3 -> 20.8 ms, `table/hash_sum`
+44.6 -> 36.8 ms, `table/new` 18.7 -> 10.4 ms, `table/new_var`
+27.1 -> 19.7 ms), so the appended report is filtered to `table.lua` to avoid
+rewriting the other 82 rows. Checksums and trace counts are host-independent
+and are what the gate enforces. Medians over three filtered 5-sample reports:
+`concat_bounds` 23.355/23.218/23.322 ms, `concat_num`
+28.528/28.500/28.670 ms, `concat_sepnum` 23.342/23.275/23.341 ms.
+
+### Verification
+
+`./check.sh` passes: **34 regression files / 1915 assertions** (was 34 / 1864;
+`test_table.lua` 81 -> 129, `test_bench_suite.lua` 242 -> 245), unit suite
+101, external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:16:51Z)
+
+LuaJIT: `LuaJIT 2.1.1796951298 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| table/alloc_sum | 20.802 | 2000040000000 |
+| table/array_sum | 16.989 | 200010000000 |
+| table/concat_bounds | 23.341 | 8710800 |
+| table/concat_num | 28.455 | 8933580 |
+| table/concat_sepnum | 23.356 | 8711440 |
+| table/hash_sum | 36.778 | 800400000 |
+| table/insert_remove | 26.777 | 360018000200000 |
+| table/new | 10.430 | 200000010000000 |
+| table/new_var | 19.697 | 180000300000 |
+| table/reuse | 22.798 | 14403600000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| table.lua | 32 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 28: debug.getmetatable() Recorder Coverage (2026-12-11)
+
+`src/lj_ffrecord.c` has a dedicated recorder for `debug.getmetatable`
+(`recff_debug_getmetatable`) that the reflection family never reached: Phase 19
+timed `type`/`getmetatable`/`setmetatable`, and even the buffer tests only used
+`debug.getmetatable` *outside* a traced loop (to reach a protected buffer
+metatable). The recorder is deliberately different from `getmetatable`:
+
+* for a table it emits a raw `FLOAD ... tab.meta` plus a null guard; for a
+  userdata a raw `FLOAD ... udata.meta` plus the same guard,
+* it does **not** perform the `__metatable` protection lookup that
+  `recff_getmetatable` records, so a protected metatable is returned as-is,
+* for every other value kind the metatable is resolved from the global base
+  metatable table at record time and becomes a GC constant (`basemt_obj`), so a
+  string probe contributes the shared string metatable as a constant and a
+  number probe contributes `nil` with no IR at all.
+
+A regression there (e.g. routing `debug.getmetatable` through the protecting
+`recff_getmetatable`, or dropping the record-time constant fold) changes the
+result for a protected table from its real tag to the lock string, and stops
+the call from disappearing from the trace — neither was observable anywhere in
+the suite.
+
+### Workload
+
+New `M.dbgmt_sum(rounds, n)` in `bench/lib/refl.lua` (benchmark
+`refl/debug_getmetatable`, 4 x 1000000 steps, checksum 21000000) walks a
+four-kind probe in a flat loop:
+
+| probe | recorder path | per-step add |
+| --- | --- | ---: |
+| table with `__metatable = "locked"` | `FLOAD tab.meta` (bypasses the lock) | 7 (tag) |
+| `newproxy(true)` userdata with a tagged metatable | `FLOAD udata.meta` | 11 (tag) |
+| string `"s"` | constant string metatable at record time | 2 (no tag) |
+| number `42` | constant `nil` at record time | 1 |
+
+One full cycle therefore adds `7+11+2+1 = 21`, and the checksum is exactly
+`21 * rounds * n / 4` for multiples of four. A dispatch that respected
+`__metatable` would add 2 instead of 7, and a lost userdata/string/number
+branch changes the cycle sum, so the checksum pins all three recorder branches.
+
+### `-jdump=i` evidence
+
+The table and userdata branches keep the call lowered to a metatable field
+load behind the fast-function identity guard, while the string/number branches
+leave only the `.tag` read:
+
+```
+fun  EQ   debug.getmetatable      ; identity guard of the fast function
+tab  FLOAD 0025 tab.meta          ; table branch: raw metatable load
+int  HREFK ... "tag"
+...
+tab  FLOAD 0025 udata.meta        ; userdata branch (side trace)
+int  HREFK ... "tag"
+...
+tab  FLOAD {string-mt} tab.meta   ; string branch: constant metatable, no call
+p64  HREF  {string-mt} "tag"      ; nil slot guard -> +2
+```
+
+### Trace shape: 16 traces / 4 root loops / 0 aborts in 260 processes
+
+The new driver records one root loop plus three side traces (table metatable
+load, userdata metatable load, and the nil/tag branch split), exactly the shape
+the standalone prototype recorded. `bench/refl.lua` moves from *12 traces / 3
+root loops* to **16 traces / 4 root loops / 0 aborts**, stable in 260 fresh
+`-jv` processes (60 + 200 in two samples), so the gate pins both counts
+exactly; the file's trace ceiling rises 16 -> 20.
+
+### New coverage in `test/regression/tests/test_refl.lua` (70 -> 92 assertions)
+
+* Pinned values and edges: `dbgmt_sum(1,1) = 7` (the protected table adds its
+  real tag, not the lock), `(1,2) = 18`, `(1,3) = 20`, `(1,4) = 21`,
+  `(1,8) = 42`, `(2,6) = 63` (same total for a different grouping), and the
+  zero-round / zero-step edges.
+* A `rounds = 0..3` x `n = 0..40` grid against a model built from the
+  documented cycle, with no `debug.getmetatable` call in the model (the
+  partial-cycle tail `{7, 11, 2, 1}` is added explicitly).
+* The protection contract: `getmetatable(prot)` returns the lock while
+  `debug.getmetatable(prot)` returns the real metatable; numbers return `nil`;
+  a string returns the shared string metatable; a userdata returns its own.
+* JIT/interpreter parity at 4 x 1000 (21000) and `assert_traced`.
+* A wrapper around the `debug.getmetatable` field that observes exactly one
+  call per loop step and keeps the total (12 calls for 3 x 4), which catches the
+  checksum-identical "inline the tag arithmetic" rewrite.
+
+Mutation checks (all reverted): `debug.getmetatable` -> `getmetatable`
+(caught by the 7-vs-2 pin and the grid), dropping the userdata tag (caught by
+the `(1,2) = 18` pin), and replacing the loop body with a literal
+`{7, 11, 1, 1}` tag table (same checksum, caught only by the wrapper count).
+The gate was mutation-checked against a changed benchmark size (checksum) and a
+dropped `b.run` (benchmark inventory).
+
+### Gate hardening: the strfast trace count is 13 or 14, not always 13
+
+While validating this change, `./check.sh` failed once on an unrelated
+pre-existing flake: `strfast.lua` recorded 14 traces instead of the 13 pinned
+by Phase 26. A 400-process capture found the extra trace: the `rep_sep`
+driver's `k = 1` (no-seed) side path is sometimes recorded as one side trace
+returning to its parent (`12/2 -> 12`, 13 traces total) and sometimes as a
+self-looping side trace plus a nested one (`12/0 loop`, then `13/2 -> 12`, 14
+traces). Both are the same compiled code; the split depends on how many
+iterations the side trace records before it closes, and occurred in about
+1/100-1/400 fresh processes (1/40 of full gate runs). The gate now accepts 13
+or 14 traces and still pins the exact seven root loops, so a missing driver or
+a new interpreted fallback still fails. Verified 40/40 clean gate runs after
+the change (previously 1/40 failed); `refl.lua` stayed at exactly 16 traces in
+260 runs.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the `refl/debug_getmetatable`
+checksum, expects **four** `refl.lua` benchmarks, raises the trace ceiling
+16 -> 20, and moves the exact shape from "3 root loops / 12 traces" to "4 root
+loops / 16 traces" (245 -> 246 assertions; the trace-count relaxation for
+`strfast` keeps its assertion count unchanged).
+
+### Host note
+
+This host measures the pre-existing reflection rows differently from the Phase
+19 host (`refl/type` 25.571 -> 31.8 ms, `refl/getmetatable`
+17.438 -> 22.9-25.1 ms, `refl/setmetatable` 16.233 -> 19.6 ms), so the appended
+report is filtered to `refl.lua` to avoid rewriting the other 90 rows. An
+interleaved old/new A/B (5 x 3-sample filtered runs each, same filename) leaves
+the existing rows unchanged within noise (`type` 31.901 -> 31.936 ms,
+`setmetatable` 19.633 -> 19.649 ms, `getmetatable` 23.524 -> 24.450 ms with a
+21.97-25.15 ms spread in both versions). The new row measures 21.317 / 21.336 /
+21.637 ms over three 5-sample filtered reports. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+### Verification
+
+`./check.sh` passes: **34 regression files / 1938 assertions** (was 34 / 1915;
+`test_refl.lua` 70 -> 92, `test_bench_suite.lua` 245 -> 246), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:38:45Z)
+
+LuaJIT: `LuaJIT 2.1.1796951919 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| refl/debug_getmetatable | 21.396 | 21000000 |
+| refl/getmetatable | 24.897 | 70000000 |
+| refl/setmetatable | 19.630 | 72000042000000 |
+| refl/type | 31.830 | 12000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| refl.lua | 16 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 29: I/O Library Fast-Function Coverage (2026-12-11)
+
+`src/lj_ffrecord.c` has a dedicated recorder for the I/O library, but no
+benchmark family had ever called an I/O function inside a traced loop: the
+buffer family writes to memory buffers (`string.buffer`), and every other
+family either stays in the VM or calls library code the recorder handles
+elsewhere. That left the two recorders in the "I/O library fast functions"
+section untimed and trace-unchecked:
+
+* `recff_io_write` lowers `fp:write(...)` (and `io.write(...)`) to one `fputc`
+  call when the argument is a constant one-byte string and one `fwrite` call
+  otherwise, with a result guard (`fputc != -1` / `fwrite == len`) whenever the
+  caller uses the result,
+* `recff_io_flush` lowers `fp:flush()` (and `io.flush()`) to one `fflush` call
+  with an `== 0` result guard.
+
+Both first load the FILE* from the I/O userdata (`IR_FLOAD udata.file`) behind
+a udata type guard and a non-NULL pointer guard; any I/O error aborts recording
+by design (the recorder does not encode the failure case). A recorder that lost
+the one-byte `fputc` special case (the common `fp:write("\n")` shape), or that
+silently fell back to an interpreted C call, was invisible in both the report
+and the health gate.
+
+### Workload
+
+New `bench/io.lua` + `bench/lib/io.lua` write to one handle opened once per
+process (`/dev/null`, with a `tmpfile` fallback): the workload measures the
+recorder's call lowering, not the file system, and every write succeeds
+deterministically.
+
+| Benchmark | loop | checksum | model |
+| --- | --- | ---: | --- |
+| `io/write` | 8 x 400000 (one-byte + eight-byte write per step) | 28800000 | `9 * rounds * n` |
+| `io/flush` | 12 x 600000 | 7200000 | `rounds * n` |
+
+Every call's result is used (`if fp:write("x") then ...`), so the recorder's
+result guards are part of the traces instead of being optimized away.
+
+### `-jdump=i` evidence
+
+The write trace contains both recorder branches plus their guards, and the
+metatable method lookup the recorder guards as well:
+
+```
+u8   FLOAD  0004 udata.udtype
+int  EQ     0006 +1                   ; udata is an I/O file
+p64  HREFK  0010 "write" @1           ; metatable method lookup
+fun  EQ     0012 io.method.write      ; identity guard
+p64  FLOAD  0004 udata.file
+p64  NE     0014 NULL                 ; live FILE* guard
+int  CALLS  fputc (+120 0014)         ; one-byte branch
+int  NE     0017 -1                   ; fputc result guard
+int  CALLS  fwrite ([...] +1 +8 0014) ; eight-byte branch
+int  EQ     0024 +8                   ; fwrite result guard
+```
+
+and the flush trace shows `HREFK "flush"` + `fun EQ io.method.flush` +
+`CALLS fflush` + `int EQ +0`.
+
+### Trace shape: 4 traces / 2 root loops / 0 aborts in 30 processes
+
+Each driver records one root loop trace (the inner loop) plus one side trace
+for its outer rounds loop, so `bench/io.lua` records **4 traces / 2 root loops
+/ 0 aborts** in 30/30 fresh `-jv` processes; a separate 20-process scan
+recorded no aborts either. The gate pins both counts exactly.
+
+### New coverage in `test/regression/tests/test_io.lua` (36 assertions)
+
+* Pinned values and the zero-round/zero-element edges for both drivers
+  (`write_sum(1,1) = 9`, `(1,5) = 45`, `(2,3) = 54`; `flush_sum(1,1) = 1`,
+  `(1,10) = 10`, `(3,2) = 6`).
+* A `rounds = 0..3` x `n = 0..40` grid against the two arithmetic models, which
+  never call an I/O function.
+* The handle contract: `open_sink()` returns an open file (`io.type == "file"`,
+  `"closed file"` after `close`), `file:write`/`file:flush` return `true`, and
+  a tmpfile round trip proves two writes append exactly their bytes.
+* JIT/interpreter parity at 4 x 1000 and `assert_traced` for both drivers.
+* Dispatch assertions with a counting `open_sink()` proxy: 8 `write` calls for
+  `write_sum(1,4)` with the exact `"x"` / `"abcdefgh"` alternation, and 4
+  `flush` calls for `flush_sum(1,4)`; these catch the checksum-identical "drop
+  the calls and add the constants" rewrite.
+
+Mutation checks (all reverted): dropping the one-byte write (caught by the
+`(1,1) = 9` pin), dropping the eight-byte write (grid), replacing both calls
+with `acc = acc + 9` (same checksum, caught only by the proxy count), and
+replacing the flush call with `acc = acc + 1` (same checksum, proxy count).
+The gate was mutation-checked by disabling the JIT inside the flush driver
+(root-loop count 2 -> 1 fails).
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` expects **22** benchmark files,
+pins both new checksums, expects two `io.lua` benchmarks with a trace ceiling of
+8, and pins the exact "2 root loops / 4 traces" shape (246 -> 256 assertions).
+
+### Host note
+
+The appended report is filtered to `io.lua` to avoid rewriting the other rows;
+this host measures the pre-existing families differently from the Phase 13-28
+hosts. Checksums and trace counts are host-independent and are what the gate
+enforces. Medians over three filtered 5-sample reports were `io/write`
+24.968/25.953/27.056 ms and `io/flush` 23.918/23.680/23.559 ms.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 1984 assertions** (was 34 / 1938;
+`test_io.lua` adds 36, `test_bench_suite.lua` 246 -> 256), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:49:21Z)
+
+LuaJIT: `LuaJIT 2.1.1796953227 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| io/flush | 23.744 | 7200000 |
+| io/write | 25.938 | 28800000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| io.lua | 4 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 30: tostring() Metamethod and Primitive Branches (2026-12-11)
+
+### Why the suite had a gap
+
+`recff_tostring` has four branches and the conversion family only timed one of
+them (`tostring(number)` -> `IR_TOSTR`). The other three were untimed and
+trace-unchecked:
+
+* a string argument is **passed through unchanged** (no IR at all, because the
+  string base metatable's `__tostring` is deliberately ignored),
+* `true`/`false`/`nil` are **folded to constant strings at record time**
+  (`lj_strfmt_obj`),
+* a table or userdata with a `__tostring` metamethod is **tailcalled** to it
+  through `recff_metacall` -> `lj_record_tailcall`, then the metamethod body is
+  recorded as its own trace.
+
+The last point matters most: no other benchmark reaches `recff_metacall`. The
+`oop` family exercises metamethod *dispatch* through `__index`/`__add` (index
+and arithmetic recorders), and the reflection family exercises
+`getmetatable`/`setmetatable`, but the "call the metamethod as a function"
+path that `tostring(obj)`, `pairs(obj)` (Lua 5.2) and `ipairs(obj)` share was
+never timed. A recorder that stopped passing the string through, lost the
+primitive constant fold, or fell back to an interpreted C call for `__tostring`
+was invisible to both the checksums and the health gate.
+
+### Workload
+
+New `M.tostring_kinds(rounds, n)` in `bench/lib/conv.lua` walks one flat loop
+over `i = 1 .. n * rounds` and cycles a four-kind probe on `i % 4`:
+
+| `i % 4 + 1` | value | `#tostring(v)` |
+| ---: | --- | ---: |
+| 1 | `"abc"` (string pass-through) | 3 |
+| 2 | `true` (constant fold) | 4 |
+| 3 | `nil` (constant fold) | 3 |
+| 4 | probe table, `__tostring = function(self) return "v" .. self.v end` | 1 + digits(i) |
+
+`probe_obj.v = i` is stored unconditionally each step, so the object branch
+formats the current `i`. The probe table, metatable and values are exposed as
+`M.probe_obj` / `M.probe_mt` / `M.probe_vals` so the regression test can replace
+a value or the metamethod and prove the driver reads them. Benchmark
+`conv/tostring_kinds` (12 x 40000 = 480000 steps) checksums **2012223**, which
+the test also derives with an integer-only model (no `tostring` in the model).
+
+### JIT trace shape
+
+`bench/conv.lua` records **exactly 6 traces / 3 root loops / 3 side traces and
+0 aborts**, identical in 20/20 fresh processes (and 30/30 for an isolated copy
+of the probe); the new driver is trace 3 (`conv.lua:72 loop`) with side traces
+at `conv.lua:75` for the branch paths. `-jdump=i` shows the lowerings: the
+existing number drivers' `HREFK "tostring"` + `fun EQ tostring` + `TOSTR INT`,
+and for the probe `HREFK "tostring"` + `fun EQ tostring` followed by
+`HREFK "__tostring"` + `fun EQ <metamethod>` and the metamethod trace's
+`TOSTR NUM` for `"v" .. self.v`. So the string pass-through and the primitive
+folds really disappear from the trace while the `__tostring` call is still
+recorded (as a tail call) rather than interpreted.
+
+### Regression coverage
+
+`test/regression/tests/test_conv.lua` grows from 35 to **63 assertions**:
+
+* pinned edges and one-step/one-cycle values (`(1,1)=4`, `(1,2)=7`, `(1,3)=9`,
+  `(1,4)=12`, `(1,8)=24`, `(2,6)=37`, zero-round/zero-step = 0),
+* the direct conversion semantics the branches stand for (`tostring("abc")`
+  returns the same string, `tostring(true)=="true"`, `tostring(nil)=="nil"`,
+  `tostring(probe_obj)` calls `__tostring`),
+* a `rounds = 0..3` x `n = 0..40` grid against `tostring_kinds_model`, built
+  from `digit_count` with plain integer arithmetic,
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for all three drivers,
+* dispatch assertions: a wrapped global `tostring` observes exactly one call
+  per loop step (4 for 4 steps) and keeps the result, a wrapped
+  `probe_mt.__tostring` observes exactly one call per four-step cycle, and
+  replacing `probe_vals[1]` with a two-byte word changes `(1,4)` from 12 to 11.
+
+Mutation checks (all reverted): `__tostring` returning a constant `"v"` fails
+the pinned step-3 value and the grid; the model's `true` term changed from 4 to
+5 fails the grid; the gate was mutation-checked against a wrong checksum and a
+dropped `b.run`.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects three `conv.lua`
+benchmarks, the new checksum, a trace ceiling of 10 (was 8), and pins the exact
+"3 root loops / 6 traces" shape (256 -> 257 assertions), so a probe branch
+that stopped being compiled or started needing an extra trace fails even when
+the checksum still passes.
+
+### Host note
+
+The appended report is filtered to `conv.lua` to avoid rewriting the other
+rows; this host measures the pre-existing `conv/tostring` and `conv/tonumber`
+rows higher than the Phase 12 host (26.06 / 30.06 ms vs 18.7 / 20.4 ms).
+Checksums and trace counts are host-independent and are what the gate enforces.
+Three filtered 5-sample reports gave `conv/tostring_kinds`
+16.478/16.548/16.456 ms.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 2013 assertions** (was 35 / 1984;
+`test_conv.lua` 35 -> 63, `test_bench_suite.lua` 256 -> 257), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:56:20Z)
+
+LuaJIT: `LuaJIT 2.1.1796953795 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| conv/tonumber | 30.058 | 450001500000 |
+| conv/tostring | 26.064 | 1688895 |
+| conv/tostring_kinds | 16.483 | 2012223 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| conv.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 31: FFI Library Memory Moves (ffi.copy / ffi.fill) (2026-12-11)
+
+### Why the suite had a gap
+
+The FFI family timed struct field access, `ffi.C.memcpy`, `ffi.cast`, `ffi.new`
+and `ffi.string`, but never called the two `src/lj_crecord.c` library fast
+functions that bulk memory code actually uses: `recff_ffi_copy` and
+`recff_ffi_fill`. Both have two very different recordable shapes:
+
+* a constant length within the recorder's 16-entry unroll limit
+  (`CREC_COPY_MAXUNROLL`, `CREC_COPY_MAXLEN = 128`) is expanded into a fixed
+  sequence of `IR_XLOAD`/`IR_XSTORE` moves inside the trace — 16 `u64` moves
+  for 128 bytes, with no call at all,
+* anything longer (or a non-constant length) falls back to one
+  `IRCALL_memcpy`/`IRCALL_memset` plus an `IR_XBAR` alias barrier.
+
+A lost fast path (a copy that always calls `memcpy`), a wrong unroll limit or a
+missing alias barrier was invisible to both the checksums and the health gate.
+`ffi.copy`'s implicit string length (`#s + 1`, so the NUL terminator is copied)
+was untested as well, even though it is the documented way to copy a Lua string
+into a C buffer.
+
+### Workloads
+
+Five new drivers in `bench/lib/ffi.lua`, each one flat loop (single `n`
+argument, no rounds):
+
+| Benchmark | Call per step | Recorded shape | Checksum |
+| --- | --- | --- | ---: |
+| `ffi/copy` | `ffi.copy(dst, src, 128)` | 16 u64 loads + 16 u64 stores (unroll limit) | 386562440 |
+| `ffi/copy_str` | `ffi.copy(dst, "abcdefghij")` | implicit `#s + 1` = 11 bytes, 3 moves + `XBAR` | 461363675 |
+| `ffi/copy_big` | `ffi.copy(dst, src, 4096)` | `memcpy` fallback + `XBAR` | 49330201 |
+| `ffi/fill` | `ffi.fill(dst, 128, i % 253 + 1)` | 16 u64 stores of a byte-spread value | 571492261 |
+| `ffi/fill_big` | `ffi.fill(dst, 4096, i % 253 + 1)` | `memset` fallback + `XBAR` | 50799146 |
+
+Sizes: `copy_unroll` 5,000,000 steps, `copy_str` 5,000,000, `copy_big` 400,000,
+`fill_unroll` 4,500,000, `fill_big` 400,000. Every checksum is a plain byte sum
+over the copied/filled pattern and is recomputed by an integer-only model in
+the regression test (no ffi call in any model).
+
+`ffi/copy_str` poisons its destination with 255 before the loop, so the zero
+the copy writes at index 10 (the copied NUL) is observable: a copy that wrote
+only `#s` bytes would leave 255 there and raise the checksum by 255 every 11
+steps. `ffi/copy_big` and `ffi/fill_big` read their last byte back, so a
+memset/memcpy with a wrong length cannot silently pass.
+
+### JIT trace shape
+
+`bench/ffi.lua` records **exactly 21 traces / 16 root loops / 5 side traces and
+0 aborts in 25/25** fresh processes. The five new drivers add seven root
+traces and no side traces: the two buffer builders (`ffi.lua:128`,
+`ffi.lua:158`), the three copy loops (`ffi.lua:130`, `146`, `160`) and the two
+fill loops (`ffi.lua:173`, `185`). The pre-existing shape (9 root loops /
+14 traces) is unchanged.
+
+`-jdump=i` confirms the lowerings and both branches of each function:
+
+* `ffi.lua:130` — 16 `u64 XLOAD` + 16 `u64 XSTORE` for the 128-byte copy, no
+  call,
+* `ffi.lua:146` — three loads from the *constant string address*
+  (`u64 XLOAD [0x...258]`, `u16 XLOAD [0x...260]`, `u8 XLOAD [0x...262]`, 11
+  bytes in all) followed by the matching stores and `nil XBAR`, i.e. the NUL is
+  part of the copied range,
+* `ffi.lua:160` — `p64 CALLS memcpy (dst src +4096)` + `nil XBAR`,
+* `ffi.lua:173` — 16 `u64 XSTORE` of `int CONV ... int.u8` fed through
+  `u64 MUL +72340172838076673` (0x0101010101010101), no call,
+* `ffi.lua:185` — `p64 CALLS memset (dst fill +4096)` + `nil XBAR`.
+
+### Medians
+
+Three filtered 5-sample reports on this host:
+
+| Benchmark | Report 1 | Report 2 | Report 3 |
+| --- | ---: | ---: | ---: |
+| `ffi/copy` | 18.693 | 18.844 | 18.676 |
+| `ffi/copy_str` | 18.688 | 18.706 | 18.653 |
+| `ffi/copy_big` | 16.561 | 16.605 | 16.763 |
+| `ffi/fill` | 20.079 | 20.255 | 20.060 |
+| `ffi/fill_big` | 16.882 | 17.025 | 16.819 |
+
+The pre-existing rows did not move (`alloc` 22.38-22.54, `cast` 19.10-19.12,
+`memcpy` 20.24-20.27, `string` 18.72-19.39, `struct_sum` 16.96-17.08 ms).
+
+### Regression coverage
+
+`test/regression/tests/test_ffi.lua` grows from 62 to **132 assertions**:
+
+* pinned values and edges for all five drivers (`copy_unroll(1,1) = 66`,
+  `(26) = 2015`, `(128) = 9896`; `copy_str(10) = 918` — the NUL step adds 0 —
+  `(11) = 1015`, `(22) = 2030`; `copy_big(251) = 31375`, `(4096) = 505160`;
+  `fill_unroll(252) = 32130`, `(253) = 32131`; `fill_big(4096) = 515320`, and
+  `n = 0` = 0 for all five),
+* a `n = 0..40` grid against independent arithmetic models, plus direct checks
+  past each cycle (128-/4096-byte copies, 253-step fills),
+* the byte-level contract: `ffi.copy(buf, "ab")` writes `a`, `b` and the NUL
+  and stops there (poisoned destination), an explicit length copies exactly
+  that many bytes, a zero length copies nothing, `ffi.fill` writes exactly the
+  requested bytes, defaults the fill byte to zero and treats length 0 as a
+  no-op, and a 4096-byte fill really reaches its last byte,
+* JIT/interpreter parity at 5000/20000/500/5000/500 steps and `assert_traced`
+  for all five drivers,
+* counting `ffi.copy`/`ffi.fill` wrappers that keep the result and observe one
+  call per step, which catches the checksum-identical rewrite that replaces the
+  call with plain loads/stores.
+
+Mutation checks (all reverted): shortening the string literal to
+`"abcdefghi"` fails the pinned 918 and the grid; `i % 253` instead of
+`i % 253 + 1` in `fill_big` fails its pinned step value; the source pattern
+`65 + k % 26` -> `66 + k % 26` fails the pinned `copy_unroll` values; the gate
+was mutation-checked against a wrong checksum and against a dropped `b.run`.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects ten `ffi.lua`
+benchmarks, the five new checksums, a trace ceiling of 28 (was 18) and the
+exact "16 root loops / 21 traces" shape (257 -> 262 assertions), so a driver
+whose `ffi.copy`/`ffi.fill` lowered to an interpreted C call, or that stopped
+being compiled, fails even when the checksum still passes. The benchmark file
+count is unchanged (22 files; the new benchmarks live in `bench/ffi.lua`).
+
+### Remaining gap
+
+`ffi.fill`'s *memset* fallback is covered (`ffi/fill_big`), as is `ffi.copy`'s
+memcpy fallback (`ffi/copy_big`). The other `src/lj_crecord.c` library
+recorders (`ffi.sizeof`/`ffi.offsetof`, which fold to constants at record time,
+`ffi.istype`/`ffi.abi`, `ffi.typeof`, `ffi.gc`, `ffi.errno`) are still untimed
+and are a candidate for a later phase.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 2088 assertions** (was 35 / 2013;
+`test_ffi.lua` 62 -> 132, `test_bench_suite.lua` 257 -> 262), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T02:09:01Z)
+
+LuaJIT: `LuaJIT 2.1.1796954237 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| ffi/alloc | 22.378 | 2400024000000 |
+| ffi/cast | 19.149 | 2000980000000 |
+| ffi/copy | 18.713 | 386562440 |
+| ffi/copy_big | 16.727 | 49330201 |
+| ffi/copy_str | 18.654 | 461363675 |
+| ffi/fill | 20.076 | 571492261 |
+| ffi/fill_big | 16.836 | 50799146 |
+| ffi/memcpy | 20.226 | 120 |
+| ffi/string | 18.742 | 335750000 |
+| ffi/struct_sum | 16.936 | 1200000000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| ffi.lua | 21 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 32: FFI Reflection & Constant-Fold Recorders (2026-12-11)
+
+The FFI family timed struct access, `ffi.C` calls, `ffi.cast`/`ffi.new`/
+`ffi.string` and the `ffi.copy`/`ffi.fill` memory moves, so the remaining
+`src/lj_crecord.c` library recorders — `ffi.sizeof`/`ffi.alignof`/
+`ffi.offsetof` (`recff_ffi_xof`, `LJ_POST_FIXCONST`), `ffi.istype`/`ffi.abi`
+(`LJ_POST_FIXBOOL`) and `ffi.typeof` (`IR_CNEWI` ctype cdata) — were untimed
+and trace-unchecked. Those are the calls reflection/serialization code makes
+in a loop, and each has a distinct shape: a complete record-time constant fold
+with no IR for the arguments, a boolean fold behind an `EQ` guard on the
+string argument, and a runtime ctype cdata that another recorder consumes.
+
+**Added** (in `bench/lib/ffi.lua`, used by `bench/ffi.lua`):
+
+* `M.xof_sum(rounds, n)` — `ffi.sizeof("bench_pair") + ffi.alignof("bench_pair")
+  + ffi.offsetof("bench_pair", "y") + ffi.sizeof("bench_point")` per step. The
+  struct layout is pinned in the test (size 8, alignment 4, offset 4, point 16),
+  so one step adds 32; `ffi/xof` is 300 x 20000 and checksums **192000000**.
+* `M.kind_sum(rounds, n)` — `ffi.istype("bench_pair", pair)` (true),
+  `ffi.istype("bench_pair", {})` (false), `ffi.abi("bogus")` (false) and
+  `ffi.sizeof(ffi.typeof(pair))` (8) per step, i.e. 9 per step; `ffi/typeof`
+  is 300 x 20000 and checksums **54000000**. The two probes are exposed as
+  `M.kind_pair`/`M.kind_tab`, so the test can prove the drivers read them.
+
+`-jdump=i` confirms the recorders rather than an interpreted call:
+`HREFK "sizeof"`/`fun EQ ffi.sizeof`, `HREFK "alignof"`/`fun EQ
+ffi.alignof` and `HREFK "offsetof"`/`fun EQ ffi.offsetof` for `xof_sum`;
+`HREFK "istype"`/`fun EQ ffi.istype` (twice), `HREFK "abi"`/`fun EQ
+ffi.abi`, and `HREFK "typeof"`/`fun EQ ffi.typeof` + `fun EQ ffi.sizeof` for
+`kind_sum`. The `ffi.typeof` `IR_CNEWI` is consumed by the `ffi.sizeof` fold,
+so it is dead-code-eliminated from the final IR — the recorder still ran and
+the two function guards prove it.
+
+`-jv` records **exactly 25 traces / 18 root loops / 7 side traces and 0
+unretried aborts in 25/25** fresh processes (the two new drivers are one root
+inner loop plus one side trace each for their outer rounds loop). The gate now
+pins 18 root loops and the exact 25-trace total for `ffi.lua` (was 16 / 21),
+so a recorder that fell back to an interpreted C call changes a count even when
+the constant checksum still passes.
+
+**Regression coverage** (`test/regression/tests/test_ffi.lua`, 132 -> 174
+assertions): pinned struct-layout values and small/zero-edge results
+(`xof_sum(1,1) = 32`, `(3,7) = 672`; `kind_sum(1,1) = 9`, `(3,7) = 189`), a
+`rounds = 0..3` x `n = 0..40` grid against plain-arithmetic models that never
+call the functions, direct semantics (`istype` true/false for matching cdata,
+plain table and another cdata type; `ffi.abi("bogus")` false; typeof size 8),
+probe-mutation assertions (a point cdata gives 16, a matching cdata in the
+second slot gives 10), JIT/interpreter parity at 100 x 400 and `assert_traced`
+for both drivers, and counting `ffi.sizeof`/`ffi.alignof`/`ffi.offsetof`/
+`ffi.istype`/`ffi.abi`/`ffi.typeof` wrappers that keep the result and observe
+the per-step call counts (2/1/1 and 2/1/1), catching the checksum-identical
+"replace the call with a literal" rewrite. Mutation-checked: swapping
+`offsetof(..., "y")` for `"x"` fails the pinned 32/672 values, and replacing
+`ffi.abi("bogus")` with `false` (same checksum) fails the wrapper count 3 -> 0.
+
+**Documented gaps**: `ffi.errno` is not benchmarked — its value is
+process-wide state (a deterministic checksum cannot assume 0 after unrelated
+libc calls), and the argument form (`ffi.errno(0)`) is an intentional
+`NYICALL` abort (`recff_ffi_errno`). `ffi.gc` is not benchmarked either: its
+recorder attaches a finalizer through `lj_cdata_setfin` with a snapshot, and
+the finalizers themselves run during GC, which aborts an in-progress recording
+(by design); a deterministic loop would need a fresh allocation per step for no
+additional recorder coverage. `ffi.metatype` (defines a ctype metatable) and
+`ffi.typeinfo` (returns a type-info table) are likewise left out because the
+former is setup code, not a loop primitive.
+
+Medians over three filtered 5-sample reports (this host): `ffi/xof`
+22.394-22.404 ms, `ffi/typeof` 22.377-22.386 ms; the ten pre-existing rows are
+unchanged within noise.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 2132 assertions** (was 35 / 2088;
+`test_ffi.lua` 132 -> 174, `test_bench_suite.lua` 262 -> 264), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T02:14:59Z)
+
+LuaJIT: `LuaJIT 2.1.1796954237 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| ffi/alloc | 22.406 | 2400024000000 |
+| ffi/cast | 19.158 | 2000980000000 |
+| ffi/copy | 18.675 | 386562440 |
+| ffi/copy_big | 16.677 | 49330201 |
+| ffi/copy_str | 18.704 | 461363675 |
+| ffi/fill | 20.158 | 571492261 |
+| ffi/fill_big | 16.257 | 50799146 |
+| ffi/memcpy | 20.566 | 120 |
+| ffi/string | 19.564 | 335750000 |
+| ffi/struct_sum | 16.985 | 1200000000000 |
+| ffi/typeof | 22.383 | 54000000 |
+| ffi/xof | 22.391 | 192000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| ffi.lua | 25 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
+
+## Phase 33: 64-bit bit.* Library Coverage (2026-12-11)
+
+The 32-bit `bit` family (`bench/lib/bit.lua`) passes plain numbers to the bit
+functions, which take the scalar `IR_BAND`/`IR_BSHL`/... fast functions in
+`src/lj_ffrecord.c`. An integer or `uint64` **cdata** argument instead takes the
+separate "64 bit bit.* library functions" section of `src/lj_crecord.c`:
+`recff_bit64_nary` (band/bor/bxor with a type-rank promotion to uint64),
+`recff_bit64_unary` (bnot/bswap), `recff_bit64_shift` (lshift/rshift/arshift/
+rol/ror, including a cdata shift amount), `recff_bit64_tobit` and
+`recff_bit64_tohex`. Those paths were untimed and trace-unchecked.
+
+The workload (`bench/lib/bit64.lua` + `bench/bit64.lua`) builds every operand
+as `bor(lshift(bor(i, 0LL), 32), i)`, so the high word and the low word are
+both `i`. That makes each observed value a closed form of `i` while every
+sampled digit reads the **high** word: a recorder that silently narrowed to 32
+bits would zero those terms and change the checksums.
+
+* `bit64/mix` (5 x 1,000,000) — `band`/`bor`/`bxor`/`bnot`/`bswap`/`tobit` and
+  the uint64 promotion. Per step `3i + (i & 0xffff) + 0xff - (i & 0x0f) +
+  ((i >> 8) & 0xff)`; checksum 37665272586475.
+* `bit64/shift` (5 x 1,000,000) — `rshift`, sign-extending `arshift`,
+  `rol`/`ror` across the half-word boundary, a cdata shift amount and a
+  non-constant amount masked to six bits. Per step `i + -(i+1) + 16i + i + i +
+  (2i >> (i % 64))`; checksum 225781289535667.
+* `bit64/tohex` (2 x 40,000) — the default 16-digit width, an explicit width of
+  8 (`& 0xffffffff`), a negative width of 4 (uppercase) and a *cdata* width of
+  4. Four lengths (32 bytes) plus six sampled hex digits per step; checksum
+  31621301.
+
+This lane was left half-wired by the checkpoint commit: the workloads and
+`test/regression/tests/test_bit64.lua` were committed, but `bench/bit64.lua`
+still pinned two stale draft checksums (`mix` 37664636827360, `tohex`
+22156836) and the health gate did not know the file existed, so `./check.sh`
+failed at its first assertion (23 `bench/*.lua` files vs an expected 22).
+Finishing it meant correcting the two pins to the values the workload really
+returns, resizing `bit64/shift` from 4 to 5 rounds (12.5 -> 15.5 ms, into the
+suite's 15-30 ms band; checksum 144500031632188 -> 225781289535667), and wiring
+`bit64.lua` into `test/regression/tests/test_bench_suite.lua`: file inventory
+22 -> 23, `benchmarks = 3`, trace ceiling 8, and the exact "3 root loops /
+3 traces" shape.
+
+`test_bit64.lua` (52 assertions) already agreed with the real values and is
+unchanged: pinned edges, a `rounds x n` 0..3 x 0..40 grid against models built
+from plain integer arithmetic (no `bit` call in a model), sensitivity
+assertions (a 32-bit-only lowering loses `3i + (i & 0xffff) + ((i >> 8) &
+0xff)`; a five-bit shift mask gives 639 instead of 575 at `i = 32`), direct
+cdata semantics, and JIT/interpreter parity plus `assert_traced` for all three
+drivers.
+
+`-jdump=i` confirms the 64-bit lowering is inside the traces: `i64 CONV int`,
+`i64 BSHL +32`, `i64/u64 BOR/BAND/BNOT/BSWAP`, `i64 BSHR +32`, `+40` and `+48`,
+`i64/u64 BAND +4294967295`/`+65535` for the `tohex` widths, `i64 CONV int.i64`
+for `bit.tobit`, and `CALLL lj_strfmt_putfxint` + `BUFSTR`/`STRREF` for the four
+hex forms.
+
+`-jv` records **exactly 3 traces / 3 root loop traces / 0 aborts in 6/6** fresh
+processes: each driver is a single flat loop with no side traces, so a cdata
+fast function that fell back to an interpreted call, or a lowering that started
+needing a side trace, changes one of the two pinned counts.
+
+Medians over three filtered 5-sample reports (this host): `bit64/mix`
+15.592/15.600/15.691 ms, `bit64/shift` 15.571/15.672/15.757 ms, `bit64/tohex`
+24.737/24.803/24.952 ms.
+
+### Verification
+
+`./check.sh` passes: **36 regression files / 2215 assertions**, unit suite 101,
+external corpus 505/508 (3 known failures). `test_bench_suite.lua` 264 -> 276
+assertions; `test_bit64.lua` unchanged at 52.
+
+## Phase 34: getfenv() Thread-Environment Recorder (2026-12-11)
+
+`recff_getfenv` is the last base-library fast function that can be recorded
+deterministically but was untimed. It supports exactly one argument form,
+`getfenv(0)`, which it lowers to a thread reference plus the environment field
+load (`thr LREF` + `tab FLOAD thread.env`), so reading a field through
+`getfenv(0)` compiles like a global read: `FLOAD tab.hmask`/`tab.node`, the
+guarded `HREFK "refl_env_marker"`, `HLOAD`, and no CALL. `getfenv(1)`,
+`getfenv(f)` and a non-constant argument are `recff_nyiu` (NYI) and abort
+recording; `setfenv` has no recorder entry at all. Neither is benchmarked.
+
+The new driver `M.getfenv_sum` in `bench/lib/refl.lua` reads one numeric field
+of the thread environment (installed in the globals table at module load and
+exposed as `M.env_marker = 5`) and adds the step counter, so a full run is
+`rounds * (n * 5 + n * (n + 1) / 2)`. Benchmark `refl/getfenv` (20 x 1,000,000)
+checksums 10000110000000, an exact integer below 2^53.
+
+The checksum alone cannot tell `getfenv(0).x` from a plain `_G.x` read, so the
+regression test pins the call as well:
+
+* `test/regression/tests/test_refl.lua` grew from 92 to 111 assertions. New:
+  pinned values and edges (`getfenv_sum(1,1) = 6`, `(1,2) = 13`, `(1,10) =
+  105`, `(3,4) = 90`), a `rounds x n` 0..3 x 0..40 grid against a model that
+  never calls `getfenv`, the semantic contract (`getfenv(0)` is the caller's
+  environment at top level and carries the installed field), JIT/interpreter
+  parity at 4 x 1000 plus `assert_traced`, a wrapped-global assertion that
+  observes one call per step with the thread argument exactly 0 (catching both
+  the direct-global-read rewrite and an accidental `getfenv(1)`), and an
+  environment mutation (field 5 -> 9 makes `getfenv_sum(1, 4)` 46 instead of
+  30) that is restored afterwards.
+* `test/regression/tests/test_bench_suite.lua` now expects five `refl.lua`
+  benchmarks, the new checksum, 5 root loop traces and the exact 18-trace
+  total (was 4 / 16); the per-file ceiling stays 20.
+
+`-jv` records **exactly 18 traces / 5 root loop traces / 13 side traces /
+0 aborts in 10/10** fresh processes. The new driver is one root loop plus one
+side trace for its outer rounds loop; the other 12 side traces belong to the
+existing `type` and `debug.getmetatable` probes.
+
+The filtered 5-sample medians (this host): `refl/getfenv` 20.681-20.936 ms;
+the four pre-existing reflection rows are unchanged within noise (`type`
+28.014-28.347, `getmetatable` 17.842-20.182, `setmetatable` 12.433-12.606,
+`debug.getmetatable` 20.295-20.557 ms).
+
+### Verification
+
+`./check.sh` passes: **36 regression files / 2215 assertions**, unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T02:39:57Z)
+
+LuaJIT: `LuaJIT 2.1.1796956120 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| bit64/mix | 15.592 | 37665272586475 |
+| bit64/shift | 15.672 | 225781289535667 |
+| bit64/tohex | 24.803 | 31621301 |
+| refl/debug_getmetatable | 20.339 | 21000000 |
+| refl/getfenv | 20.681 | 10000110000000 |
+| refl/getmetatable | 17.842 | 70000000 |
+| refl/setmetatable | 12.433 | 72000042000000 |
+| refl/type | 28.014 | 12000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| bit64.lua | 3 | 0 |
+| refl.lua | 18 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
