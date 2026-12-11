@@ -69,10 +69,10 @@
 --     getmetatable/setmetatable lowering that needed a side trace, changes
 --     the total,
 --   * the string-buffer family records one root loop trace per driver (put,
---     chunked get, formatted putf) plus one side trace per driver for the
---     reset/fill call, and pins the exact total of six, so a buffer method
---     that fell back to an interpreted C call cannot hide behind the file
---     total,
+--     chunked get, formatted putf, skip, set/tostring, reserve/commit) plus
+--     one side trace per driver for the reset/fill call, and pins the exact
+--     total of twelve, so a buffer method that fell back to an interpreted C
+--     call cannot hide behind the file total,
 --   * the format-conversion family records one root loop trace per driver
 --     (zero-padded/hex integers, field-width/left-aligned/quoted strings, and
 --     the character conversions) plus one side trace per driver for the outer
@@ -119,6 +119,9 @@ local EXPECTED = {
   ["buffer/get"] = "412000000",
   ["buffer/put"] = "26178776000",
   ["buffer/putf"] = "3608759000",
+  ["buffer/reserve"] = "7200012000000",
+  ["buffer/set"] = "285525000",
+  ["buffer/skip"] = "31992000000",
   ["call/assert"] = "6480032400000",
   ["call/pcall"] = "23520016800000",
   ["call/tailcall"] = "8640007200000",
@@ -187,7 +190,7 @@ local EXPECTED = {
 local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["bit.lua"] = { benchmarks = 3, trace_limit = 8 },
-  ["buffer.lua"] = { benchmarks = 3, trace_limit = 8 },
+  ["buffer.lua"] = { benchmarks = 6, trace_limit = 16 },
   ["call.lua"] = { benchmarks = 5, trace_limit = 14 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
@@ -399,18 +402,19 @@ for _, path in ipairs(files) do
         base .. ": the reflection drivers record three root loops and nine side traces")
     end
     if base == "buffer.lua" then
-      -- One root loop trace per driver (put, chunked get, formatted putf) plus
-      -- one side trace each: the put and putf drivers' buf:reset() call and the
-      -- get driver's constant-payload buf:put(fill) call run once per round and
-      -- exit the round loop, so they record as side traces. The exact total of
-      -- six is pinned: a buffer method that stopped being recorded (an
-      -- interpreted C call, e.g. a putf that fell back to string.format) or a
-      -- get that stopped lowering to IR_XSNEW changes the count even when the
-      -- checksum still passes.
-      h.eq(jv.loop_roots(out, "buffer.lua:"), 3,
+      -- One root loop trace per driver (put, chunked get, formatted putf,
+      -- byte-at-a-time skip, set/tostring, reserve/commit) plus one side trace
+      -- each: the reset/fill call that runs once per round exits the round
+      -- loop, so it records as a side trace. The exact total of twelve is
+      -- pinned: a buffer method that stopped being recorded (an interpreted C
+      -- call, e.g. a putf that fell back to string.format, a skip that became
+      -- a plain length subtraction, or a commit that became an unconditional
+      -- add) or a get that stopped lowering to IR_XSNEW changes the count even
+      -- when the checksum still passes.
+      h.eq(jv.loop_roots(out, "buffer.lua:"), 6,
         base .. ": each string-buffer driver records one root loop trace")
-      h.eq(traces, 6,
-        base .. ": the string-buffer drivers record three root loops and three side traces")
+      h.eq(traces, 12,
+        base .. ": the string-buffer drivers record six root loops and six side traces")
     end
     if base == "fmt.lua" then
       -- One root loop trace per driver (integer, string and character

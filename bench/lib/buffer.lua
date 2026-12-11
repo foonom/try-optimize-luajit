@@ -17,6 +17,14 @@
 --             i.e. the buffer's own format path (IR_BUFPUT of the literal
 --             pieces plus a CALLL lj_strfmt_putfnum for the number) rather
 --             than string.format's allocating IR_BUFSTR path
+--   skip_sum  recff_buffer_method_skip (IR_MIN over the unread length, the
+--             pointer ADD that advances sbuf.r and the pointer store)
+--   set_sum   recff_buffer_method_set's string branch (CALLL lj_bufx_set) and
+--             recff_buffer_method___tostring (IR_XSNEW of the whole buffer)
+--   reserve_sum  recff_buffer_method_reserve (CALLL lj_bufx_more plus the
+--             uint8_t * write pointer) and recff_buffer_method_commit
+--             (IR_ULE against the remaining capacity plus the sbuf.w store),
+--             with the reserved bytes written through the raw pointer
 --
 -- Every loop returns a value the regression test can model with plain integer
 -- arithmetic (no buffer and no string-library calls), so the models do not
@@ -85,6 +93,72 @@ function M.putf_sum(rounds, n)
     buf:reset()
     for i = 1, n do
       buf:putf("%d,%s,%.1f;", i, "x", i * 0.5)
+      s = s + #buf
+    end
+  end
+  return s
+end
+
+-- Eight words with distinct lengths and first bytes, rotated by the set
+-- driver so the argument is neither constant nor loop-invariant.
+local words = { "alpha", "bravo", "charlie", "delta",
+                "echo", "foxtrot", "golf", "hotel" }
+M.words = words
+
+-- Refills the 4000-byte payload and then consumes one byte at a time, summing
+-- the unread length after every skip. Per round the unread length after step i
+-- is 4000 - i, so one round adds n*4000 - n*(n+1)/2; `n` must stay at or below
+-- the payload length so the buffer is never skipped past its end (a skip past
+-- the end resets the buffer instead of leaving a readable length).
+function M.skip_sum(rounds, n)
+  local buf = buffer.new(#fill)
+  local s = 0
+  for _ = 1, rounds do
+    buf:reset()
+    buf:put(fill)
+    for _ = 1, n do
+      buf:skip(1)
+      s = s + #buf
+    end
+  end
+  return s
+end
+
+-- Replaces the buffer contents with a rotating word and reads it back with the
+-- buffer's own tostring fast function (not string.find/format), summing the
+-- length and the first byte. One step therefore adds #w + byte(w, 1), which is
+-- determined entirely by the word table above.
+function M.set_sum(rounds, n)
+  local buf = buffer.new(64)
+  local s = 0
+  for _ = 1, rounds do
+    for i = 1, n do
+      local w = words[(i - 1) % 8 + 1]
+      buf:set(w)
+      local t = buf:tostring()
+      s = s + #t + string.byte(t, 1)
+    end
+  end
+  return s
+end
+
+-- Reserves four bytes per step, writes them through the returned uint8_t *
+-- pointer and commits them, summing the committed length. Per round the length
+-- after step i is 4*i, so one round adds 2*n*(n+1). The written bytes are only
+-- inspected by the regression test; the checksum pins the reserve/commit pair,
+-- whose capacity check would otherwise be invisible.
+function M.reserve_sum(rounds, n)
+  local buf = buffer.new(64)
+  local s = 0
+  for _ = 1, rounds do
+    buf:reset()
+    for i = 1, n do
+      local p = buf:reserve(4)
+      p[0] = 65 + i % 26
+      p[1] = 97 + i % 26
+      p[2] = 48 + i % 10
+      p[3] = 10
+      buf:commit(4)
       s = s + #buf
     end
   end

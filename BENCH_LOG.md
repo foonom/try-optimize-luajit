@@ -4917,3 +4917,161 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 24: String Buffer Direct-Access Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+Phase 20 added the `string.buffer` family, but only four of the module's
+recorded methods: `put`, `get`, `putf` and `__len` (plus `reset`, which has no
+dedicated benchmark). `src/lib_buffer.c` marks five more methods `LJLIB_REC(.)`
+and `src/lj_ffrecord.c` lowers each one with very different IR:
+
+* `recff_buffer_method_skip`: `IR_MIN` over the unread length, a pointer
+  `IR_ADD` that advances `sbuf.r`, then the pointer `FSTORE`;
+* `recff_buffer_method_set` (string branch): a `BUFHDR` plus
+  `CALLL lj_bufx_set`, which frees the old contents and aliases the argument
+  (copy-on-write);
+* `recff_buffer_method___tostring` (reachable as both `tostring(buf)` and
+  `buf:tostring()`): `IR_XSNEW` of the whole readable region;
+* `recff_buffer_method_reserve`: `CALLL lj_bufx_more` plus the `uint8_t *`
+  write pointer returned as cdata;
+* `recff_buffer_method_commit`: `IR_ULE` against `sbuf.e - sbuf.w` (the only
+  capacity check in this section) plus the `sbuf.w` store.
+
+Without a workload, a skip that forgot to advance `sbuf.r`, a set that copied
+instead of aliasing, or a commit that skipped the capacity guard would change
+no benchmark and no trace count.
+
+### New workloads in `bench/lib/buffer.lua` and `bench/buffer.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `buffer/skip` | 4000 rounds of the 4000-byte payload, one `buf:skip(1)` + `#buf` per step | 31992000000 |
+| `buffer/set` | 10 x 270000 rotating `buf:set(w)` + `buf:tostring()`, summing `#t + byte(t, 1)` | 285525000 |
+| `buffer/reserve` | 10 x 600000 `buf:reserve(4)`, four bytes written through the pointer, `buf:commit(4)`, `#buf` summed | 7200012000000 |
+
+The skip driver refills the payload per round and consumes one byte at a time,
+so one round adds `n*4000 - n*(n+1)/2` (the unread length after step `i` is
+`4000 - i`; `n` stays at 4000, exactly the payload length). The set driver
+rotates eight words with distinct lengths and first bytes, so one step adds
+`#w + byte(w, 1)` and a full cycle adds 42 length bytes plus the bytes
+`97..104` = 846. The reserve driver commits four bytes per step, so one round
+adds `4 + 8 + ... + 4n = 2*n*(n+1)`; the written bytes are verified by the
+regression test, while the checksum pins the reserve/commit pair (whose
+capacity check has no other observable effect).
+
+### `-jdump=i` evidence
+
+The lowerings really are compiled (colors stripped):
+
+```
+skip      0018    int MIN    0017  +1
+          0019  + p64 ADD    0018  0014
+          0021    p64 FSTORE 0020  0019
+
+set       0028    p64 STRREF 0015  +0
+          0033    nil CALLS  lj_bufx_set  (0027 0028 0029 0015)
+          0041    str XSNEW  0037  0040
+
+reserve   0017 >  int CALLS  lj_bufx_more  (0015 +4)
+          0023    u8 XSTORE 0018  0022
+          0027    u8 XSTORE 0025  0026
+          0032    u8 XSTORE 0030  0031
+          0034    u8 XSTORE 0033  +10
+          0044    p64 FSTORE 0043  0042
+```
+
+`skip` is `MIN` + `ADD` + `FSTORE sbuf.r` with no call; `set` is the
+`lj_bufx_set` call and the `XSNEW` of the read-back; `reserve` calls
+`lj_bufx_more` and the four byte stores land as `u8 XSTORE`s before the
+`FSTORE sbuf.w` that `commit` emits.
+
+### Trace shape: 12 traces / 6 root loops / zero aborts
+
+`bench/buffer.lua` records exactly **12 traces, 6 root loop traces, 6 side
+traces and 0 aborts** in every fresh `-jv` process. Each driver is one root loop
+plus one side trace: the reset/fill call that runs once per round exits the
+round loop. The gate pins both the root count and the exact total, so a method
+that fell back to an interpreted C call changes the count even when the
+checksum still passes.
+
+An early sample recorded one abort in twelve runs (`error thrown or hook called
+during recording` at the skip loop). 460 further fresh processes recorded zero
+aborts, so it is treated as a transient environment event rather than a
+property of the workload; the gate keeps the family at the zero-abort budget
+like the other non-`algorithms` files.
+
+### New coverage in `test/regression/tests/test_buffer.lua` (80 -> 155 assertions)
+
+* Pinned small values and zero-round / zero-element edges for the three new
+  drivers (`skip_sum(1, 1) = 3999`, `skip_sum(1, 4) = 15990`,
+  `set_sum(1, 8) = 846`, `set_sum(1, 9) = 948`, `reserve_sum(1, 5) = 60`,
+  ...).
+* A `rounds = 0..3` x `n = 0..40` grid for all five grid-based drivers, against
+  models built from the exposed payload length and word table using `#`,
+  `string.byte` and integer arithmetic only, so a model never re-runs the
+  buffer.
+* Direct semantics the drivers rely on: `skip` chaining and consumption,
+  skipping past the end and reusing the buffer, `set` replacing/growing the
+  contents and its copy-on-write behaviour before an append, `commit(4)` after
+  writing through the `reserve` pointer reproducing exactly those bytes,
+  `commit(0)` as a no-op, a too-large commit raising, and `reserve(0)`.
+* JIT/interpreter parity at 3 x 300 / 3 x 200 and `assert_traced` for all six
+  drivers.
+* Dispatch assertions through `debug.getmetatable(buf)`: wrapping `skip`, `set`,
+  `tostring`, `reserve` and `commit` observes one call per loop step (plus the
+  existing put/reset/`__len` counts), which catches the checksum-identical
+  rewrites (e.g. a plain arithmetic counter in place of `skip`).
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `buf:skip(1)` -> no-op | `skip_sum(1, 1)` / grid / "calls skip once per loop step" |
+| `buf:set(w)` -> `buf:put(w)` | set grid / "calls set once per loop step" |
+| `commit(4)` without `reserve` | `reserve_sum(1, 1)` / "calls reserve once per loop step" |
+| dropped `s = s + #buf` from `reserve_sum` | `reserve_sum(1, 1) = 4` (got 0) |
+| dropped first-byte term from `set_sum` | `set_sum(1, 1) = 102` (got 5) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three new checksums,
+expects **six** `buffer.lua` benchmarks (21 benchmark files / 76 benchmarks),
+raises the `buffer.lua` trace ceiling from 8 to 16 and pins the exact
+"6 root loops / 12 traces" shape (233 -> 236 assertions). `./check.sh` passes:
+34 regression files / 1722 assertions, unit suite 101, external corpus
+505/508.
+
+### Host note
+
+This host reproduces the Phase 20 buffer timings, so the new rows are directly
+comparable: three filtered 5-sample reports measured `buffer/skip`
+16.72/16.71/16.71 ms, `buffer/set` 17.66/17.75/18.79 ms and `buffer/reserve`
+18.13/18.20/18.44 ms. The appended report is still filtered to `buffer.lua` so
+it does not rewrite the other 70 rows with this host's numbers.
+
+## Benchmark results (2026-12-11T00:33:47Z)
+
+LuaJIT: `LuaJIT 2.1.1796948785 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| buffer/get | 19.395 | 412000000 |
+| buffer/put | 15.299 | 26178776000 |
+| buffer/putf | 15.632 | 3608759000 |
+| buffer/reserve | 18.130 | 7200012000000 |
+| buffer/set | 17.546 | 285525000 |
+| buffer/skip | 16.713 | 31992000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| buffer.lua | 12 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
