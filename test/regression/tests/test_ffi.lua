@@ -215,4 +215,191 @@ local done_string = counted("string")
 h.eq(ffi_bench.string_rounds(1, 10), 1720, "string_rounds with a counting ffi.string keeps its result")
 h.eq(done_string(), 10, "string_rounds calls ffi.string once per step")
 
+-- ffi.copy / ffi.fill: the recorder inlines a constant length below its
+-- 16-entry unroll limit and falls back to one memcpy/memset call (plus an alias
+-- barrier) above it. The models below are plain arithmetic over the documented
+-- byte patterns and never call ffi.copy or ffi.fill.
+--
+-- copy_unroll: byte k of the source is 65 + (k % 26), so step i adds
+-- 65 + ((i % 128) % 26).
+local function copy_unroll_ref(n)
+  local s = 0
+  for i = 1, n do s = s + 65 + ((i % 128) % 26) end
+  return s
+end
+
+-- copy_str: the 10-byte literal is copied with the implicit #s + 1, so byte k
+-- of the destination is 97 + k for k = 0..9 and 0 for k = 10.
+local function copy_str_ref(n)
+  local s = 0
+  for i = 1, n do
+    local k = i % 11
+    if k < 10 then s = s + 97 + k end
+  end
+  return s
+end
+
+-- copy_big: byte k of the source is k % 251, so step i adds (i % 4096) % 251.
+local function copy_big_ref(n)
+  local s = 0
+  for i = 1, n do s = s + (i % 4096) % 251 end
+  return s
+end
+
+-- fill_unroll / fill_big: every destination byte becomes the fill value
+-- i % 253 + 1, so step i adds exactly that byte.
+local function fill_ref(n)
+  local s = 0
+  for i = 1, n do s = s + i % 253 + 1 end
+  return s
+end
+
+-- Pinned small values, including the zero-step and cycle-boundary edges.
+h.eq(ffi_bench.copy_unroll(0), 0, "copy_unroll with no steps is 0")
+h.eq(ffi_bench.copy_unroll(1), 66, "copy_unroll of one step copies byte 1 (65 + 1)")
+h.eq(ffi_bench.copy_unroll(26), 2015, "copy_unroll of 26 steps wraps the alphabet")
+h.eq(ffi_bench.copy_unroll(128), 9896, "copy_unroll of one full 128-byte cycle is 9896")
+
+h.eq(ffi_bench.copy_str(0), 0, "copy_str with no steps is 0")
+h.eq(ffi_bench.copy_str(1), 98, "copy_str of one step reads the second byte")
+h.eq(ffi_bench.copy_str(10), 918, "copy_str's tenth step reads the copied NUL and adds 0")
+h.eq(ffi_bench.copy_str(11), 1015, "copy_str of one 11-byte copy cycle is 1015")
+h.eq(ffi_bench.copy_str(22), 2030, "copy_str of two 11-byte copy cycles is 2030")
+
+h.eq(ffi_bench.copy_big(0), 0, "copy_big with no steps is 0")
+h.eq(ffi_bench.copy_big(1), 1, "copy_big of one step reads source byte 1")
+h.eq(ffi_bench.copy_big(251), 31375, "copy_big of 251 steps wraps the 251-byte pattern")
+h.eq(ffi_bench.copy_big(4096), 505160, "copy_big of one 4096-byte cycle is 505160")
+
+h.eq(ffi_bench.fill_unroll(0), 0, "fill_unroll with no steps is 0")
+h.eq(ffi_bench.fill_unroll(1), 2, "fill_unroll of one step fills with byte 2")
+h.eq(ffi_bench.fill_unroll(252), 32130, "fill_unroll of 252 steps sums fill bytes 2..253")
+h.eq(ffi_bench.fill_unroll(253), 32131, "fill_unroll wraps back to fill byte 1 on step 253")
+
+h.eq(ffi_bench.fill_big(0), 0, "fill_big with no steps is 0")
+h.eq(ffi_bench.fill_big(1), 2, "fill_big of one step fills with byte 2")
+h.eq(ffi_bench.fill_big(4096), 515320, "fill_big of one 4096-byte fill cycle is 515320")
+
+-- Cross-check whole grids against the models above instead of another copy of
+-- the loops. Every model is integer arithmetic, so the comparisons are exact.
+local copy_unroll_mismatches, copy_str_mismatches, copy_big_mismatches = 0, 0, 0
+local fill_unroll_mismatches, fill_big_mismatches = 0, 0
+for n = 0, 40 do
+  if ffi_bench.copy_unroll(n) ~= copy_unroll_ref(n) then
+    copy_unroll_mismatches = copy_unroll_mismatches + 1
+  end
+  if ffi_bench.copy_str(n) ~= copy_str_ref(n) then
+    copy_str_mismatches = copy_str_mismatches + 1
+  end
+  if ffi_bench.copy_big(n) ~= copy_big_ref(n) then
+    copy_big_mismatches = copy_big_mismatches + 1
+  end
+  if ffi_bench.fill_unroll(n) ~= fill_ref(n) then
+    fill_unroll_mismatches = fill_unroll_mismatches + 1
+  end
+  if ffi_bench.fill_big(n) ~= fill_ref(n) then
+    fill_big_mismatches = fill_big_mismatches + 1
+  end
+end
+h.eq(copy_unroll_mismatches, 0, "copy_unroll matches 65 + ((i % 128) % 26) for n = 0..40")
+h.eq(copy_str_mismatches, 0, "copy_str matches the 11-byte copied pattern for n = 0..40")
+h.eq(copy_big_mismatches, 0, "copy_big matches (i % 4096) % 251 for n = 0..40")
+h.eq(fill_unroll_mismatches, 0, "fill_unroll matches i % 253 + 1 for n = 0..40")
+h.eq(fill_big_mismatches, 0, "fill_big matches i % 253 + 1 for n = 0..40")
+
+-- The cycle boundaries above are outside the 0..40 grid, so check them
+-- directly against the same models.
+h.ok(ffi_bench.copy_unroll(300) == copy_unroll_ref(300),
+  "copy_unroll matches its model past two 128-byte cycles")
+h.ok(ffi_bench.copy_str(1000) == copy_str_ref(1000),
+  "copy_str matches its model over 90 full copy cycles")
+h.ok(ffi_bench.copy_big(5000) == copy_big_ref(5000),
+  "copy_big matches its model past one 4096-byte cycle")
+h.ok(ffi_bench.fill_unroll(300) == fill_ref(300),
+  "fill_unroll matches its model past one 253-step fill cycle")
+h.ok(ffi_bench.fill_big(5000) == fill_ref(5000),
+  "fill_big matches its model past one 253-step fill cycle")
+
+-- The implicit string length includes the NUL terminator, and only that far:
+-- the destination is poisoned first so the zero at index 2 must come from the
+-- copy itself.
+local sbuf = ffi.new("uint8_t[8]")
+ffi.fill(sbuf, 8, 255)
+ffi.copy(sbuf, "ab")
+h.eq(sbuf[0], 97, "ffi.copy of \"ab\" writes the first byte")
+h.eq(sbuf[1], 98, "ffi.copy of \"ab\" writes the second byte")
+h.eq(sbuf[2], 0, "ffi.copy of a string copies the NUL terminator")
+h.eq(sbuf[3], 255, "ffi.copy of a string stops after the NUL")
+
+-- An explicit length copies exactly that many bytes, including zero.
+local csrc = ffi.new("uint8_t[4]", 1, 2, 3, 4)
+local cdst = ffi.new("uint8_t[4]", 9, 9, 9, 9)
+ffi.copy(cdst, csrc, 2)
+h.eq(cdst[0], 1, "ffi.copy with an explicit length writes the first byte")
+h.eq(cdst[1], 2, "ffi.copy with an explicit length writes the second byte")
+h.eq(cdst[2], 9, "ffi.copy with an explicit length writes no further bytes")
+ffi.copy(cdst, csrc, 0)
+h.eq(cdst[0], 1, "ffi.copy with a zero length copies nothing")
+
+-- ffi.fill writes exactly the requested number of bytes and defaults the fill
+-- byte to zero.
+local fbuf = ffi.new("uint8_t[8]", 9, 9, 9, 9, 9, 9, 9, 9)
+ffi.fill(fbuf, 2, 7)
+h.eq(fbuf[0], 7, "ffi.fill writes the fill byte")
+h.eq(fbuf[1], 7, "ffi.fill writes every requested byte")
+h.eq(fbuf[2], 9, "ffi.fill writes no further bytes")
+ffi.fill(fbuf, 2)
+h.eq(fbuf[0], 0, "ffi.fill without a fill byte writes zero")
+ffi.fill(fbuf, 0, 7)
+h.eq(fbuf[0], 0, "ffi.fill with a zero length writes nothing")
+
+-- The large workload really fills its whole 4096-byte buffer.
+local big = ffi.new("uint8_t[4096]")
+ffi.fill(big, 4096, 5)
+h.eq(big[0], 5, "ffi.fill of 4096 bytes writes the first byte")
+h.eq(big[4095], 5, "ffi.fill of 4096 bytes writes the last byte")
+
+-- JIT/interpreter parity at sizes large enough to be fully traced, with the
+-- expected values from the models above.
+h.eq(h.jit_consistent(ffi_bench.copy_unroll, "copy_unroll", 5000), 386500,
+  "copy_unroll of 5000 steps: JIT result matches the interpreter")
+h.eq(h.jit_consistent(ffi_bench.copy_str, "copy_str", 20000), 1845467,
+  "copy_str of 20000 steps: JIT result matches the interpreter")
+h.eq(h.jit_consistent(ffi_bench.copy_big, "copy_big", 500), 62500,
+  "copy_big of 500 steps: JIT result matches the interpreter")
+h.eq(h.jit_consistent(ffi_bench.fill_unroll, "fill_unroll", 5000), 629403,
+  "fill_unroll of 5000 steps: JIT result matches the interpreter")
+h.eq(h.jit_consistent(ffi_bench.fill_big, "fill_big", 500), 63006,
+  "fill_big of 500 steps: JIT result matches the interpreter")
+
+-- Each driver must be compiled; otherwise the parity checks above only
+-- exercised the interpreter.
+h.assert_traced(function() return ffi_bench.copy_unroll(200000) end, "copy_unroll")
+h.assert_traced(function() return ffi_bench.copy_str(200000) end, "copy_str")
+h.assert_traced(function() return ffi_bench.copy_big(5000) end, "copy_big")
+h.assert_traced(function() return ffi_bench.fill_unroll(200000) end, "fill_unroll")
+h.assert_traced(function() return ffi_bench.fill_big(5000) end, "fill_big")
+
+-- The five drivers only pin the recorder if they really call ffi.copy/ffi.fill
+-- once per step: the checksums are reproducible with plain stores as well.
+local done_copy = counted("copy")
+h.eq(ffi_bench.copy_unroll(10), 705, "copy_unroll with a counting ffi.copy keeps its result")
+h.eq(done_copy(), 10, "copy_unroll calls ffi.copy once per step")
+
+done_copy = counted("copy")
+h.eq(ffi_bench.copy_str(10), 918, "copy_str with a counting ffi.copy keeps its result")
+h.eq(done_copy(), 10, "copy_str calls ffi.copy once per step")
+
+done_copy = counted("copy")
+h.eq(ffi_bench.copy_big(10), 55, "copy_big with a counting ffi.copy keeps its result")
+h.eq(done_copy(), 10, "copy_big calls ffi.copy once per step")
+
+local done_fill = counted("fill")
+h.eq(ffi_bench.fill_unroll(10), 65, "fill_unroll with a counting ffi.fill keeps its result")
+h.eq(done_fill(), 10, "fill_unroll calls ffi.fill once per step")
+
+done_fill = counted("fill")
+h.eq(ffi_bench.fill_big(10), 65, "fill_big with a counting ffi.fill keeps its result")
+h.eq(done_fill(), 10, "fill_big calls ffi.fill once per step")
+
 h.done()

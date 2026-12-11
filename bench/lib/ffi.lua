@@ -16,7 +16,18 @@
 --     per-call cdata allocation path, not an array element),
 --   * string_rounds copies a 16-byte window out of a char buffer with
 --     ffi.string (C buffer -> Lua string) and reads the window's first and
---     last byte.
+--     last byte,
+--   * copy_unroll copies 128 bytes (the recorder's 16-entry unroll limit) from
+--     a byte pattern and sums the copied byte at i % 128,
+--   * copy_str copies a 10-byte string literal with the implicit length, so the
+--     NUL terminator is copied too; the destination is poisoned with 255
+--     first, so a copy that dropped the NUL would add 255 at i % 11 == 10,
+--   * copy_big copies 4096 bytes, past the unroll limit, so the recorder emits
+--     one memcpy call plus a barrier, and sums dst[i % 4096],
+--   * fill_unroll fills 128 bytes (again the unroll limit) with i % 253 + 1 and
+--     reads a byte back,
+--   * fill_big fills 4096 bytes (one memset call, past the unroll limit) and
+--     reads a byte back.
 --
 -- The cdef lives here as well, so the test gets the same struct layout and the
 -- same C symbol declaration as the benchmark.
@@ -104,6 +115,76 @@ function M.string_rounds(rounds, n)
       local t = ffi.string(buf + (i % 16), 16)
       s = s + #t + t:byte(1) + t:byte(-1)
     end
+  end
+  return s
+end
+
+-- ffi.copy with a constant length inside the unroll limit: the recorder emits
+-- 16 u64 loads and stores instead of a memcpy call. Byte k of the source is
+-- 65 + (k % 26), so step i adds 65 + ((i % 128) % 26).
+function M.copy_unroll(n)
+  local src = ffi.new("uint8_t[128]")
+  local dst = ffi.new("uint8_t[128]")
+  for k = 0, 127 do src[k] = 65 + (k % 26) end
+  local s = 0
+  for i = 1, n do
+    ffi.copy(dst, src, 128)
+    s = s + dst[i % 128]
+  end
+  return s
+end
+
+-- ffi.copy with the implicit string length. "abcdefghij" is 10 bytes, so the
+-- recorder passes #s + 1 and the NUL is copied as well: byte k of the
+-- destination is 97 + k for k = 0..9 and 0 for k = 10. The destination starts
+-- out as 255, so it is the copy (not the fresh allocation) that supplies the
+-- zero at index 10 — a copy that dropped the NUL would sum 255 every 11 steps.
+function M.copy_str(n)
+  local dst = ffi.new("uint8_t[64]")
+  ffi.fill(dst, 64, 255)
+  local s = 0
+  for i = 1, n do
+    ffi.copy(dst, "abcdefghij")
+    s = s + dst[i % 11]
+  end
+  return s
+end
+
+-- ffi.copy past the unroll limit: one memcpy call plus an alias barrier. Byte
+-- k of the source is k % 251, so step i adds (i % 4096) % 251.
+function M.copy_big(n)
+  local src = ffi.new("uint8_t[4096]")
+  local dst = ffi.new("uint8_t[4096]")
+  for k = 0, 4095 do src[k] = k % 251 end
+  local s = 0
+  for i = 1, n do
+    ffi.copy(dst, src, 4096)
+    s = s + dst[i % 4096]
+  end
+  return s
+end
+
+-- ffi.fill with a constant length inside the unroll limit: the recorder emits
+-- 16 u64 stores of a byte-spread fill value instead of a memset call. Every
+-- destination byte is the fill value, so step i adds i % 253 + 1.
+function M.fill_unroll(n)
+  local dst = ffi.new("uint8_t[128]")
+  local s = 0
+  for i = 1, n do
+    ffi.fill(dst, 128, i % 253 + 1)
+    s = s + dst[i % 128]
+  end
+  return s
+end
+
+-- ffi.fill past the unroll limit: one memset call plus an alias barrier. Every
+-- destination byte is the fill value, so step i adds i % 253 + 1.
+function M.fill_big(n)
+  local dst = ffi.new("uint8_t[4096]")
+  local s = 0
+  for i = 1, n do
+    ffi.fill(dst, 4096, i % 253 + 1)
+    s = s + dst[i % 4096]
   end
   return s
 end

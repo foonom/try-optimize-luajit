@@ -5950,3 +5950,166 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 31: FFI Library Memory Moves (ffi.copy / ffi.fill) (2026-12-11)
+
+### Why the suite had a gap
+
+The FFI family timed struct field access, `ffi.C.memcpy`, `ffi.cast`, `ffi.new`
+and `ffi.string`, but never called the two `src/lj_crecord.c` library fast
+functions that bulk memory code actually uses: `recff_ffi_copy` and
+`recff_ffi_fill`. Both have two very different recordable shapes:
+
+* a constant length within the recorder's 16-entry unroll limit
+  (`CREC_COPY_MAXUNROLL`, `CREC_COPY_MAXLEN = 128`) is expanded into a fixed
+  sequence of `IR_XLOAD`/`IR_XSTORE` moves inside the trace — 16 `u64` moves
+  for 128 bytes, with no call at all,
+* anything longer (or a non-constant length) falls back to one
+  `IRCALL_memcpy`/`IRCALL_memset` plus an `IR_XBAR` alias barrier.
+
+A lost fast path (a copy that always calls `memcpy`), a wrong unroll limit or a
+missing alias barrier was invisible to both the checksums and the health gate.
+`ffi.copy`'s implicit string length (`#s + 1`, so the NUL terminator is copied)
+was untested as well, even though it is the documented way to copy a Lua string
+into a C buffer.
+
+### Workloads
+
+Five new drivers in `bench/lib/ffi.lua`, each one flat loop (single `n`
+argument, no rounds):
+
+| Benchmark | Call per step | Recorded shape | Checksum |
+| --- | --- | --- | ---: |
+| `ffi/copy` | `ffi.copy(dst, src, 128)` | 16 u64 loads + 16 u64 stores (unroll limit) | 386562440 |
+| `ffi/copy_str` | `ffi.copy(dst, "abcdefghij")` | implicit `#s + 1` = 11 bytes, 3 moves + `XBAR` | 461363675 |
+| `ffi/copy_big` | `ffi.copy(dst, src, 4096)` | `memcpy` fallback + `XBAR` | 49330201 |
+| `ffi/fill` | `ffi.fill(dst, 128, i % 253 + 1)` | 16 u64 stores of a byte-spread value | 571492261 |
+| `ffi/fill_big` | `ffi.fill(dst, 4096, i % 253 + 1)` | `memset` fallback + `XBAR` | 50799146 |
+
+Sizes: `copy_unroll` 5,000,000 steps, `copy_str` 5,000,000, `copy_big` 400,000,
+`fill_unroll` 4,500,000, `fill_big` 400,000. Every checksum is a plain byte sum
+over the copied/filled pattern and is recomputed by an integer-only model in
+the regression test (no ffi call in any model).
+
+`ffi/copy_str` poisons its destination with 255 before the loop, so the zero
+the copy writes at index 10 (the copied NUL) is observable: a copy that wrote
+only `#s` bytes would leave 255 there and raise the checksum by 255 every 11
+steps. `ffi/copy_big` and `ffi/fill_big` read their last byte back, so a
+memset/memcpy with a wrong length cannot silently pass.
+
+### JIT trace shape
+
+`bench/ffi.lua` records **exactly 21 traces / 16 root loops / 5 side traces and
+0 aborts in 25/25** fresh processes. The five new drivers add seven root
+traces and no side traces: the two buffer builders (`ffi.lua:128`,
+`ffi.lua:158`), the three copy loops (`ffi.lua:130`, `146`, `160`) and the two
+fill loops (`ffi.lua:173`, `185`). The pre-existing shape (9 root loops /
+14 traces) is unchanged.
+
+`-jdump=i` confirms the lowerings and both branches of each function:
+
+* `ffi.lua:130` — 16 `u64 XLOAD` + 16 `u64 XSTORE` for the 128-byte copy, no
+  call,
+* `ffi.lua:146` — three loads from the *constant string address*
+  (`u64 XLOAD [0x...258]`, `u16 XLOAD [0x...260]`, `u8 XLOAD [0x...262]`, 11
+  bytes in all) followed by the matching stores and `nil XBAR`, i.e. the NUL is
+  part of the copied range,
+* `ffi.lua:160` — `p64 CALLS memcpy (dst src +4096)` + `nil XBAR`,
+* `ffi.lua:173` — 16 `u64 XSTORE` of `int CONV ... int.u8` fed through
+  `u64 MUL +72340172838076673` (0x0101010101010101), no call,
+* `ffi.lua:185` — `p64 CALLS memset (dst fill +4096)` + `nil XBAR`.
+
+### Medians
+
+Three filtered 5-sample reports on this host:
+
+| Benchmark | Report 1 | Report 2 | Report 3 |
+| --- | ---: | ---: | ---: |
+| `ffi/copy` | 18.693 | 18.844 | 18.676 |
+| `ffi/copy_str` | 18.688 | 18.706 | 18.653 |
+| `ffi/copy_big` | 16.561 | 16.605 | 16.763 |
+| `ffi/fill` | 20.079 | 20.255 | 20.060 |
+| `ffi/fill_big` | 16.882 | 17.025 | 16.819 |
+
+The pre-existing rows did not move (`alloc` 22.38-22.54, `cast` 19.10-19.12,
+`memcpy` 20.24-20.27, `string` 18.72-19.39, `struct_sum` 16.96-17.08 ms).
+
+### Regression coverage
+
+`test/regression/tests/test_ffi.lua` grows from 62 to **132 assertions**:
+
+* pinned values and edges for all five drivers (`copy_unroll(1,1) = 66`,
+  `(26) = 2015`, `(128) = 9896`; `copy_str(10) = 918` — the NUL step adds 0 —
+  `(11) = 1015`, `(22) = 2030`; `copy_big(251) = 31375`, `(4096) = 505160`;
+  `fill_unroll(252) = 32130`, `(253) = 32131`; `fill_big(4096) = 515320`, and
+  `n = 0` = 0 for all five),
+* a `n = 0..40` grid against independent arithmetic models, plus direct checks
+  past each cycle (128-/4096-byte copies, 253-step fills),
+* the byte-level contract: `ffi.copy(buf, "ab")` writes `a`, `b` and the NUL
+  and stops there (poisoned destination), an explicit length copies exactly
+  that many bytes, a zero length copies nothing, `ffi.fill` writes exactly the
+  requested bytes, defaults the fill byte to zero and treats length 0 as a
+  no-op, and a 4096-byte fill really reaches its last byte,
+* JIT/interpreter parity at 5000/20000/500/5000/500 steps and `assert_traced`
+  for all five drivers,
+* counting `ffi.copy`/`ffi.fill` wrappers that keep the result and observe one
+  call per step, which catches the checksum-identical rewrite that replaces the
+  call with plain loads/stores.
+
+Mutation checks (all reverted): shortening the string literal to
+`"abcdefghi"` fails the pinned 918 and the grid; `i % 253` instead of
+`i % 253 + 1` in `fill_big` fails its pinned step value; the source pattern
+`65 + k % 26` -> `66 + k % 26` fails the pinned `copy_unroll` values; the gate
+was mutation-checked against a wrong checksum and against a dropped `b.run`.
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` now expects ten `ffi.lua`
+benchmarks, the five new checksums, a trace ceiling of 28 (was 18) and the
+exact "16 root loops / 21 traces" shape (257 -> 262 assertions), so a driver
+whose `ffi.copy`/`ffi.fill` lowered to an interpreted C call, or that stopped
+being compiled, fails even when the checksum still passes. The benchmark file
+count is unchanged (22 files; the new benchmarks live in `bench/ffi.lua`).
+
+### Remaining gap
+
+`ffi.fill`'s *memset* fallback is covered (`ffi/fill_big`), as is `ffi.copy`'s
+memcpy fallback (`ffi/copy_big`). The other `src/lj_crecord.c` library
+recorders (`ffi.sizeof`/`ffi.offsetof`, which fold to constants at record time,
+`ffi.istype`/`ffi.abi`, `ffi.typeof`, `ffi.gc`, `ffi.errno`) are still untimed
+and are a candidate for a later phase.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 2088 assertions** (was 35 / 2013;
+`test_ffi.lua` 62 -> 132, `test_bench_suite.lua` 257 -> 262), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T02:09:01Z)
+
+LuaJIT: `LuaJIT 2.1.1796954237 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| ffi/alloc | 22.378 | 2400024000000 |
+| ffi/cast | 19.149 | 2000980000000 |
+| ffi/copy | 18.713 | 386562440 |
+| ffi/copy_big | 16.727 | 49330201 |
+| ffi/copy_str | 18.654 | 461363675 |
+| ffi/fill | 20.076 | 571492261 |
+| ffi/fill_big | 16.836 | 50799146 |
+| ffi/memcpy | 20.226 | 120 |
+| ffi/string | 18.742 | 335750000 |
+| ffi/struct_sum | 16.936 | 1200000000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| ffi.lua | 21 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
