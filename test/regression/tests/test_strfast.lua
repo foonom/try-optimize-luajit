@@ -199,6 +199,49 @@ h.assert_traced(function() return sf.sub_sum(3, 1000) end, "sub_sum")
 h.assert_traced(function() return sf.rep_sum(5, 1000) end, "rep_sum")
 h.assert_traced(function() return sf.rep_sep_sum(5, 1000) end, "rep_sep_sum")
 
+-- Focused edge cases for string.rep's buffer fill (lj_buf_putstr_rep): the
+-- optimized path copies the pattern into exponentially growing chunks
+-- (len, 2*len, 4*len, ...), so chunk boundaries must not duplicate or drop a
+-- byte. Compare plain and separator repetitions against a table.concat model
+-- for empty/one-byte/long patterns, every prefix length, zero/negative reps,
+-- and reps on both sides of a power of two. The model never calls string.rep.
+local function rep_expected(s, k, sep)
+  if k <= 0 then return "" end
+  local parts = {}
+  for i = 1, k do parts[i] = s end
+  return sep and table.concat(parts, sep) or table.concat(parts)
+end
+
+local rep_patterns = {
+  "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg",
+  "abcdefgh", "abcdefghi", "abcdefghij", "abcdefghijklmnopqrstuvwxyz"
+}
+do
+  local chars = {}
+  for i = 1, 257 do chars[i] = string.char(65 + (i * 37) % 26) end
+  rep_patterns[#rep_patterns + 1] = table.concat(chars)
+end
+
+local rep_edge_bad, rep_edge_cases = 0, 0
+local function check_rep(s, k, sep)
+  rep_edge_cases = rep_edge_cases + 1
+  if string.rep(s, k, sep) ~= rep_expected(s, k, sep) then
+    rep_edge_bad = rep_edge_bad + 1
+  end
+end
+for _, s in ipairs(rep_patterns) do
+  for k = 0, 40 do
+    check_rep(s, k)
+    check_rep(s, k, "-")
+  end
+  for _, k in ipairs({64, 127, 128, 129, 500}) do
+    check_rep(s, k)
+  end
+end
+h.eq(rep_edge_bad, 0,
+  "string.rep matches table.concat across chunked-copy edge cases")
+h.ok(rep_edge_cases > 1000, "the string.rep edge-case grid actually ran")
+
 -- Dispatch assertions: a rewrite that calls the library differently but still
 -- returns the same checksum must not pass. Wrapping the global tables also
 -- pins the argument shapes the recorder branches on.

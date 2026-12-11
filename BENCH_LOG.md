@@ -6796,3 +6796,221 @@ by `bench/run_bench.sh` in this tree.
 | table/reuse | 27.152 | 27.094 | +0.2% | 0.1% | 0.1% | 14403600000 |
 | unpack/spread | 25.313 | 25.318 | -0.0% | 0.1% | 0.1% | 1500057000000 |
 | unpack/window | 26.581 | 26.573 | +0.0% | 0.1% | 0.1% | 2941096200000 |
+
+## Phase 36: Chunked string.rep Buffer Fill (2026-12-11)
+
+`src/lj_buf.c:lj_buf_putstr_rep` copied the source pattern once per repetition
+with a byte-at-a-time loop. `string.rep("abcde", 200000)`, which the
+`strfast.lua` byte/bytes/byte_neg/sub drivers run to build their 1 MB input
+string, therefore executed a million five-byte copies. The fast path now
+writes the first pattern with `memcpy` and then doubles the already-written
+data (`len`, `2*len`, `4*len`, ...) until the requested length is reached,
+i.e. O(log rep) copies instead of O(rep). The `len == 1` fill and the
+empty/zero/negative-repetition behavior are unchanged.
+
+### Verification
+
+`test/regression/tests/test_strfast.lua` grows from 73 to 74 assertions: a
+focused grid compares plain and `'-'`-separated `string.rep` against a
+`table.concat` model for empty, one-byte, every prefix length through 26
+bytes and a 257-byte pattern, with reps 0..40 plus 64, 127, 128, 129 and 500
+(the power-of-two boundaries of the doubling copy), 1,131 cases total.
+
+`./check.sh` passes: **38 regression files / 2323 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+Same-runner A/B, baseline HEAD vs this build, both installed at equal-length
+paths and run interleaved (3 full-suite reports each, `RUNS=5`; medians of
+the three report medians):
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| strfast/byte | 24.210 | 22.508 | -7.0% |
+| strfast/bytes | 17.959 | 16.245 | -9.5% |
+| strfast/byte_neg | 28.259 | 25.220 | -10.8% |
+| strfast/sub | 31.606 | 29.607 | -6.3% |
+| strfast/rep | 47.165 | 43.003 | -8.8% |
+| strfast/rep_sep | 25.892 | 15.994 | -38.2% |
+
+The byte/bytes/byte_neg/sub drivers benefit because their timed call builds
+the input with `string.rep`; `rep`/`rep_sep` time the helper directly. All
+103 checksums are identical, the suite geometric mean is 0.993 (-0.7%), and
+`-jv` still reports exactly 13 traces / 0 aborts for `strfast.lua`, and
+`-jdump=i` emits the same 699 IR instruction lines before and after (only
+hash-slot annotations and the timing lines differ). The change is inside a C
+helper, so the IR and trace shape are unchanged.
+
+## Phase 37: Inline Short-String Interning Compare (2026-12-11)
+
+`src/lj_str.c:lj_str_new` probes the intern table, and on a hash+length match
+it called `memcmp()` to confirm the bytes. That is the dominant path for the
+`table/hash_sum` keys (`"k"..i`), `string/concat` items (`"item"..i`),
+`string.lower/upper/reverse` results, `tostring()` numbers and
+`string.char`/`fmt.char` strings: all are 1-12 bytes, so nearly every intern
+lookup was a libc call for at most three words. For `len <= 12` the compare
+is now fully inline: two (or, for 9..12 bytes, three) overlapping 32-bit
+loads, a 16-bit pair for 2-3 bytes and a byte compare for 0-1 bytes. The loads
+stay inside `[0, len)`, so this is also safe for non-interned input buffers;
+longer strings keep `memcmp`.
+
+### Verification
+
+New `test/regression/tests/test_strintern.lua` (2,647 assertions) builds
+fresh strings for every length 0..40, checks equal content built through a
+different buffer interns to one table key, flips every single byte of every
+length and asserts it stays a distinct key, covers embedded/trailing NUL
+bytes, and stops the GC to prove 20,000 repeated internships of an equal
+1/2/3/4/8/9/12/13-byte string allocate nothing (a compare that returned false
+would grow the heap). It also checks a hot interning loop against a model and
+JIT/interpreter parity. An offline ASan/UBSan harness compared the inline
+compare against `memcmp` on 3.25M random and single-byte-difference cases plus
+exhaustive 1- and 2-byte values; no mismatch and no out-of-bounds read.
+Mutation check: making the `len >= 4` path always return 0 breaks keyword
+interning immediately (the parser can no longer recognize `local`).
+
+`./check.sh` passes: **39 regression files / 4970 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+Same-runner A/B, baseline HEAD vs this build, both installed at equal-length
+paths and run interleaved (5 rounds of `run_bench.sh` with `RUNS=9`; medians
+of the five report medians):
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| string/concat | 25.255 | 23.030 | -8.8% |
+| table/hash_sum | 47.901 | 45.435 | -5.2% |
+| strops/reverse | 26.884 | 25.115 | -6.6% |
+| strops/lower | 27.882 | 26.846 | -3.7% |
+| strops/upper | 27.931 | 26.896 | -3.7% |
+| fmt/char | 27.769 | 26.850 | -3.3% |
+
+A 3-round full-suite run (`RUNS=5`) also measured `strfast/char` -3.3%,
+`strfast/rep` -2.1%, `strfast/rep_sep` -1.5%, `pattern/gsub` -4.5% and
+`buffer/set` -5.2%; all 103 checksums are identical, and no benchmark was
+slower than the ±2% run-to-run spread measured between two copies of the
+unmodified binary (largest: `table/new_var` +1.9%). `-jv` still reports
+32/0 traces/aborts for `table.lua`, 8/0 for `string.lua` and 3/0 for
+`strops.lua`, and `-jdump=i` emits the same 278 IR lines for `string.lua`
+before and after: the change is a C-helper fast path, so trace shape is
+unchanged.
+
+## Phase 38: Fold `#` of Buffer Constructors (2026-12-11)
+
+`src/lj_opt_fold.c` had folds for `FLOAD str.len` of `KGC`, `SNEW` and
+`TOSTR CHAR`, but none for `IR_BUFSTR`. So `#string.rep(...)`,
+`#string.char(...)` and `#"a"..x` still built the complete string (buffer
+header, `lj_buf_putstr_rep`/`memcpy`, intern) in the interpreter/helper and in
+the trace, even when the only observation was its length. The new
+`FLOAD BUFSTR IRFL_STR_LEN` rule walks the construction chain backwards and,
+when every part has a known length, replaces the load with arithmetic:
+constant strings and single-`char` puts contribute a constant, `SNEW`
+contributes its length operand, nested `BUFSTR` recurses, and
+`lj_buf_putstr_rep` with a constant pattern contributes
+`max(rep, 0) * #pat`. A `rep <= LJ_MAX_STR / #pat` guard preserves the
+out-of-memory error for oversized repetitions. Anything with a
+runtime-dependent length (numeric formatting, `tostring`, non-constant
+patterns, user buffers) bails out via `NEXTFOLD`. Because the buffer ops are
+weak-mode IR, DCE then removes the whole allocation chain when the string is
+not otherwise used.
+
+### Verification
+
+New `test/regression/tests/test_buflen.lua` (40 assertions) checks content and
+length of `string.rep`/`string.char`/concat results against independent
+`table.concat` models over an exhaustive pattern/separator/repeat grid
+(including embedded NUL/0xff, empty patterns, zero/negative counts), pinned
+edge lengths, buffer reuse through the APPEND header, a content-observed loop
+that must keep the buffer, `tostring` chains that must not fold, JIT/
+interpreter parity, and that oversized repeats still raise from a compiled
+trace.
+
+`./check.sh` passes: **40 regression files / 5,010 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+Same-runner A/B, baseline HEAD vs this build, interleaved three rounds of
+`bench/run_bench.sh strfast.lua` with `RUNS=5` (medians of the three report
+medians):
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| strfast/rep | 41.17 | 1.12 | -97.3% |
+| strfast/rep_sep | 16.79 | 0.77 | -95.4% |
+| strfast/char | 29.45 | 28.56 | -3.0% |
+| strfast/sub | 32.80 | 32.23 | -1.7% (noise) |
+
+A full-suite `RUNS=9` run with `--baseline` reports `strfast/char` -4.6%,
+`strfast/rep` -97.3%, `strfast/rep_sep` -95.3% and `strfast/sub` +1.2%
+(inside the ±2% run-to-run spread); every other benchmark is within ±2.4% and
+all 103 checksums are identical. `-jv` still reports 13 traces / 0 aborts for
+`strfast.lua`. `-jdump=i` drops the `BUFHDR`/`CALLL`/`BUFSTR`/`FLOAD` chain
+from the `rep` and `rep_sep` loop traces (replaced by `MAX`/`MUL`/`ADD`
+arithmetic plus the overflow guard), shrinking trace 11 from 40 to 38 IR
+lines and trace 12 from 44 to 42; the `char` trace shrinks from 121 to 109
+lines because the now-constant length also constant-folds four `string.byte`
+bounds guards.
+
+## Phase 39: Sinkable Variable-Size `table.new()` (2026-12-11)
+
+### Problem
+
+`recff_table_new` only emitted a sinkable `IR_TNEW` when both sizes were
+compile-time constants. A computed size such as `table.new(step % 8 + 1, 0)`
+fell back to `CALLA lj_tab_new_ah`, an opaque C call that the sink pass cannot
+eliminate, even though every iteration allocates a small short-lived table.
+`bench/table.lua`'s `new_var` driver exists specifically to time that fallback:
+one allocation plus one store per step, with no closed form to hide behind.
+
+### Change
+
+`src/lj_ffrecord.c` adds `recff_tnew_bound`, a small range analysis for the
+`x & mask` / `(x & mask) + ofs` idiom (a power-of-two modulo narrows to
+`IR_BAND`; the adds are range-checked in 64 bits). When the second argument is
+the constant 0 and the first is an integer IR with a non-negative upper bound
+<= 8, `recff_table_new` emits `ULE size, bound` followed by
+`IR_TNEW(bound + 1, 0)` instead of the call. `IR_TNEW` needs a constant size,
+so it allocates the bound rather than the exact size; `table.new()` is
+documented as a pre-sizing hint ("just like the C API equivalent
+`lua_createtable()`"), so over-allocation is allowed. The guard exits to the
+interpreter for anything larger or negative, which keeps the fallback exact.
+Anything else (unbounded, non-integer, string, or `nhash ~= 0`) still uses
+`lj_tab_new_ah` exactly as before.
+
+### Verification
+
+New `test/regression/tests/test_table_new_bound.lua` (22 assertions):
+
+* pinned slot/length/field digests for 16 escaped tables, plus parity with a
+  plain-table reference over 200 escaped tables (the tables escape, so the
+  over-allocated `TNEW` template is actually materialized);
+* JIT/interpreter parity at trace-worthy sizes, including a zero size;
+* JIT/interpreter parity of results *and errors* for size shapes the analysis
+  must reject (bound > 8, unbounded loop counter, fractional, string and
+  negative sizes);
+* `jit.util.traceir` pins an `IR_TNEW` with the bound size + 1 in the compiled
+  bounded loop and pins that a too-large bound still goes through
+  `lj_tab_new_ah`. Against the baseline binary the structural assertion fails
+  (no `TNEW`), while every correctness assertion passes.
+
+Same-runner A/B, baseline HEAD vs this build, `bench/run_bench.sh table.lua`
+with `RUNS=7`, baseline report then modified report in the same session:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| table/new_var | 17.675 | 0.509 | -97.1% |
+| table/new | 16.362 | 16.368 | +0.0% |
+| table/hash_sum | 32.608 | 32.381 | -0.7% |
+
+`table/new_var`'s checksum is unchanged (`180000300000`). A full-suite
+`RUNS=5` run with `--baseline` passes: 103 benchmarks, all checksums
+identical, all deltas inside the tolerance (largest positive +2.4% on
+`algorithms/sieve`, noise), `table/new_var` -97.1%, `table/new` -0.1%.
+`-jv` reports 32 traces / 0 aborts for `table.lua` before and after
+(`buffer.lua`'s intermittent "error thrown ... during recording" abort
+reproduces on the baseline as well). `-jdump=i` shows the `new_var` loop trace
+shrinking from 44 to 38 IR instructions: `CALLA lj_tab_new_ah` plus its
+`asize` bounds check and metatable guard become one sinkable `TNEW #9`
+allocation and one `ULE` range guard, so the whole table disappears when it
+does not escape.
+
+`./check.sh` passes: **42 regression files / 5,102 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).

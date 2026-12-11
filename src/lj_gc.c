@@ -33,6 +33,7 @@
 #define GCSWEEPMAX	40
 #define GCSWEEPCOST	10
 #define GCFINALIZECOST	100
+#define GCSWEEPSTRMAX	16  /* String hash chains swept per step. */
 
 /* Macros to set GCobj colors and flags. */
 #define white2gray(x)		((x)->gch.marked &= (uint8_t)~LJ_GC_WHITES)
@@ -679,12 +680,24 @@ static size_t gc_onestep(lua_State *L)
     return 0;
   case GCSsweepstring: {
     GCSize old = g->gc.total;
-    gc_sweepstr(g, &g->str.tab[g->gc.sweepstr++]);  /* Sweep one chain. */
-    if (g->gc.sweepstr > g->str.mask)
+    MSize i = g->gc.sweepstr, e = g->str.mask;
+    size_t cost = 0;
+    /* Sweep a batch of chains, skipping the many empty ones without a call
+    ** into gc_sweepstr(). Charging the same cost per chain keeps the step
+    ** accounting unchanged; batching only lowers the per-chain overhead.
+    */
+    do {
+      GCRef *chain = &g->str.tab[i++];
+      if (LJ_UNLIKELY(gcrefu(*chain) != 0))
+	gc_sweepstr(g, chain);  /* Sweep a non-empty chain. */
+      cost += GCSWEEPCOST;
+    } while (i <= e && cost < GCSWEEPSTRMAX*GCSWEEPCOST);
+    g->gc.sweepstr = i;
+    if (i > e)
       g->gc.state = GCSsweep;  /* All string hash chains sweeped. */
     lj_assertG(old >= g->gc.total, "sweep increased memory");
     g->gc.estimate -= old - g->gc.total;
-    return GCSWEEPCOST;
+    return cost;
     }
   case GCSsweep: {
     GCSize old = g->gc.total;
@@ -692,7 +705,13 @@ static size_t gc_onestep(lua_State *L)
     lj_assertG(old >= g->gc.total, "sweep increased memory");
     g->gc.estimate -= old - g->gc.total;
     if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
-      if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
+      /* Shrink only when the table is quite sparse (1/8 load). With the old
+      ** 1/4 threshold a workload that keeps re-growing the table after each
+      ** sweep oscillated between two sizes, rehashing every string twice per
+      ** GC cycle. The extra hysteresis leaves the table at its current size
+      ** when the live set is between 1/8 and 1/4 full.
+      */
+      if (g->str.num <= (g->str.mask >> 3) && g->str.mask > LJ_MIN_STRTAB*2-1)
 	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
       if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
 	g->gc.state = GCSfinalize;
