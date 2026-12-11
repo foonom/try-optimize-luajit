@@ -63,6 +63,11 @@
 --     arguments, which take the separate lj_crecord.c section: one root loop
 --     trace per driver (n-ary/unary folds, cross-half shifts/rotates,
 --     tohex) and no side traces,
+--   * the cdata arithmetic family records one root loop trace per driver
+--     (int64 add/sub/mul with a comparison, int64 div/mod, and
+--     tonumber(cdata)) plus one side trace per driver for the outer rounds
+--     loop, and pins the exact total of six, so a numeric cdata operation
+--     that fell back to an interpreted call cannot hide behind the checksum,
 --   * the string case/order family records one root loop trace per driver
 --     (lower, upper, reverse) and no side traces, so a whole-string
 --     transformation that fell back to an interpreted call is caught,
@@ -162,6 +167,9 @@ local EXPECTED = {
   ["call/tailcall"] = "8640007200000",
   ["call/vararg"] = "46080144000000",
   ["call/xpcall"] = "84000000",
+  ["cdata/arith"] = "256467208000000",
+  ["cdata/divmod"] = "23497125644211",
+  ["cdata/tonumber"] = "38388128",
   ["closure/iterator"] = "17280014400000",
   ["closure/upvalue"] = "24000000",
   ["conv/tonumber"] = "450001500000",
@@ -246,6 +254,7 @@ local FILES = {
   ["bit64.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["buffer.lua"] = { benchmarks = 9, trace_limit = 32 },
   ["call.lua"] = { benchmarks = 5, trace_limit = 14 },
+  ["cdata.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["conv.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
@@ -313,7 +322,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 23, "bench/ contains the expected twenty-three benchmark files")
+h.eq(#files, 24, "bench/ contains the expected twenty-four benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -444,6 +453,17 @@ for _, path in ipairs(files) do
         base .. ": each 64 bit bit.* driver records one root loop trace")
       h.eq(traces, 3,
         base .. ": the 64 bit bit.* drivers record exactly three traces")
+    end
+    if base == "cdata.lua" then
+      -- One root loop trace per driver (int64 add/sub/mul with its comparison
+      -- guard, int64 div/mod, and tonumber(cdata)) plus one side trace for each
+      -- driver's outer rounds loop. A driver that fell back to an interpreted
+      -- cdata operation, or a lowering that needed another trace, changes one
+      -- of the exact counts even when the checksum still passes.
+      h.eq(jv.loop_roots(out, "cdata.lua:"), 3,
+        base .. ": each cdata arithmetic driver records one root loop trace")
+      h.eq(traces, 6,
+        base .. ": the cdata drivers record three root loops and three side traces")
     end
     if base == "conv.lua" then
       -- One root loop trace per driver. The number/string conversions are flat

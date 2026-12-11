@@ -10,16 +10,24 @@ on:
       max_runtime_seconds:
         description: "Soft runtime budget in seconds before handoff (default 18000 = 5h)"
         required: false
-        default: "7200"
+        default: "18000"
       state_branch:
         description: "Git branch used to persist autonomous progress and AI docs"
         required: false
         default: "opencode-ralph-state"
+      max_chains:
+        description: "Max runner handoffs in a single autonomous chain"
+        required: false
+        default: "25"
   repository_dispatch:
     types: [continue_luajit_loop]
 
 permissions:
   contents: write
+
+concurrency:
+  group: opencode-luajit-${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'opencode-ralph-state' }}
+  cancel-in-progress: false
 
 jobs:
   run-loop:
@@ -27,28 +35,39 @@ jobs:
     timeout-minutes: 360
 
     env:
-      MAX_ITERATIONS: ${{ github.event.inputs.max_iterations || '25' }}
-      MAX_RUNTIME_SECONDS: ${{ github.event.inputs.max_runtime_seconds || '18000' }}
-      STATE_BRANCH: ${{ github.event.inputs.state_branch || 'opencode-ralph-state' }}
+      MAX_ITERATIONS: ${{ github.event.inputs.max_iterations || github.event.client_payload.max_iterations || '50' }}
+      MAX_RUNTIME_SECONDS: ${{ github.event.inputs.max_runtime_seconds || github.event.client_payload.max_runtime_seconds || '18000' }}
+      STATE_BRANCH: ${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'opencode-ralph-state' }}
+      MAX_CHAINS: ${{ github.event.inputs.max_chains || github.event.client_payload.max_chains || '25' }}
+      CHAIN_DEPTH: ${{ github.event.client_payload.chain_depth || '0' }}
+      QUICK_QUOTA_STREAK: ${{ github.event.client_payload.quick_quota_streak || '0' }}
 
     steps:
-      - name: Checkout Repository & State Branch
-        uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v5
         with:
-          fetch-depth: 0
+          fetch-depth: 50
+          persist-credentials: false
 
       - name: Prepare State Branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git_auth() {
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" "$@"
+          }
+
           git config user.name "opencode-bot[bot]"
           git config user.email "opencode-bot[bot]@users.noreply.github.com"
 
-          if git ls-remote --exit-code --heads origin "$STATE_BRANCH" >/dev/null 2>&1; then
-            git fetch origin "$STATE_BRANCH":"$STATE_BRANCH"
-            git checkout "$STATE_BRANCH"
+          if git_auth ls-remote --exit-code --heads origin "$STATE_BRANCH" >/dev/null 2>&1; then
+            git_auth fetch origin "$STATE_BRANCH"
+            git checkout -B "$STATE_BRANCH" "origin/$STATE_BRANCH"
           else
             git checkout -b "$STATE_BRANCH"
-            git push -u origin "$STATE_BRANCH"
+            git_auth push -u origin "$STATE_BRANCH"
           fi
 
           mkdir -p test/regression bench
@@ -58,22 +77,44 @@ jobs:
       - name: Install Dependencies & OpenCode
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y build-essential curl git ca-certificates
+          if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y build-essential curl git ca-certificates
+          fi
           curl -fsSL https://opencode.ai/v2/install | bash
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Run Autonomous OpenCode Loop
         id: loop
+        working-directory: ${{ github.workspace }}
         run: |
           set -u
+          for val in "$MAX_ITERATIONS" "$MAX_RUNTIME_SECONDS" "$MAX_CHAINS" "$CHAIN_DEPTH" "$QUICK_QUOTA_STREAK"; do
+            if ! [[ "$val" =~ ^[0-9]+$ ]]; then
+              echo "Invalid numeric parameter: '$val'"
+              exit 1
+            fi
+          done
+
           START_TIME=$(date +%s)
+          START_HEAD=$(git rev-parse HEAD)
           export PATH="$HOME/.opencode/bin:$PATH"
 
           REASON="max_iterations"
           ITER=0
+          CONSECUTIVE_FAILURES=0
+          ITER_TIMEOUT="25m"
+
+          #PROMPT="Read AGENTS.md (if present), TASKS.md, BENCH_LOG.md (if present), and recent git log (-n 5 --oneline). Pick the next unchecked task in TASKS.md. Make one small, well-scoped change for LuaJIT optimization, unit tests, or regression tests. Run ./check.sh before finishing; do not mark a task [x] unless ./check.sh exits 0. Update TASKS.md and BENCH_LOG.md/notes as needed, then commit your changes with a clear message."
+          PROMPT="Follow AGENTS.md strictly. Read TASKS.md, the tail of BENCH_LOG.md, and git log -n 5 --oneline. Pick ONE unchecked optimization task in TASKS.md and implement a real, measurable speedup in src/ (plus a single regression test in test/regression/ if needed). Do NOT do test-only, benchmark-only, or planning-only commits, and do NOT modify AGENTS.md. Verify improvement via same-runner A/B benchmarking against baseline HEAD and deterministic -jv/-jdump metrics, run ./check.sh (must exit 0), update TASKS.md and BENCH_LOG.md concisely, and git commit locally."
 
           while [ "$ITER" -lt "$MAX_ITERATIONS" ]; do
+            if [ -f TASKS.md ] && ! grep -qE '^\s*[-*]\s*\[ \]' TASKS.md; then
+              echo "All tasks in TASKS.md are checked. Stopping loop."
+              REASON="completed"
+              break
+            fi
+
             NOW=$(date +%s)
             ELAPSED=$((NOW - START_TIME))
             if [ "$ELAPSED" -ge "$MAX_RUNTIME_SECONDS" ]; then
@@ -84,74 +125,147 @@ jobs:
 
             ITER=$((ITER + 1))
             echo "=========================================="
-            echo "Iteration ${ITER}/${MAX_ITERATIONS} (elapsed: ${ELAPSED}s)"
+            echo "Iteration ${ITER}/${MAX_ITERATIONS} (elapsed: ${ELAPSED}s, chain: ${CHAIN_DEPTH}/${MAX_CHAINS})"
             echo "=========================================="
 
             LOG_FILE="/tmp/opencode_iter_${ITER}.log"
+            MARKER_FILE="/tmp/opencode_iter_marker"
             : > "$LOG_FILE"
-
-            PROMPT="Read TASKS.md, BENCH_LOG.md (if present), and recent git log (-n 5 --oneline). Pick the next unchecked task in TASKS.md. Make one small, well-scoped change for LuaJIT optimization, unit tests, or regression tests. Run ./check.sh before finishing; do not mark a task [x] unless ./check.sh exits 0. Update TASKS.md and BENCH_LOG.md/notes as needed, then commit your changes with a clear message."
+            touch "$MARKER_FILE"
 
             set +e
-            opencode run "$PROMPT" 2>&1 | tee "$LOG_FILE"
+            timeout --signal=TERM --kill-after=30s "$ITER_TIMEOUT" \
+              opencode run --standalone --auto --archived --print-logs "$PROMPT" </dev/null 2>&1 | tee "$LOG_FILE"
             RC=${PIPESTATUS[0]}
             set -e
 
             COMBINED_LOG="$LOG_FILE"
             if [ -d "$HOME/.local/share/opencode/log" ]; then
-              cat "$LOG_FILE" "$HOME/.local/share/opencode/log"/*.log 2>/dev/null > /tmp/opencode_combined.log || true
-              COMBINED_LOG="/tmp/opencode_combined.log"
+              mapfile -t NEW_LOGS < <(find "$HOME/.local/share/opencode/log" -type f -name "*.log" -newer "$MARKER_FILE" 2>/dev/null || true)
+              if [ "${#NEW_LOGS[@]}" -gt 0 ]; then
+                cat "$LOG_FILE" "${NEW_LOGS[@]}" > /tmp/opencode_combined.log 2>/dev/null || true
+                COMBINED_LOG="/tmp/opencode_combined.log"
+              fi
             fi
 
-            if grep -qiE "Free usage limit reached|Rate limit exceeded|rate_limit|429" "$COMBINED_LOG"; then
-              echo "Detected OpenCode rate/quota limit. Stopping loop to hand off."
+            if grep -qiE "Free usage limit reached|FreeUsageLimitError|Rate limit exceeded|rate_limit_exceeded|HTTP[^0-9]*429|status[: ]+429|Too Many Requests" "$COMBINED_LOG"; then
+              echo "Detected OpenCode rate/quota limit. Stopping loop to hand off to a fresh runner."
               REASON="quota_exceeded"
               break
             fi
 
-            if [ "$RC" -ne 0 ]; then
+            if [ "$RC" -eq 124 ]; then
+              echo "opencode timed out after ${ITER_TIMEOUT} on iteration $ITER."
+            elif [ "$RC" -ne 0 ]; then
               echo "opencode exited with status $RC on iteration $ITER."
+            fi
+
+            if [ "$RC" -ne 0 ]; then
+              CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
+              if [ "$CONSECUTIVE_FAILURES" -ge 3 ]; then
+                echo "Hit $CONSECUTIVE_FAILURES consecutive non-quota failures. Stopping loop."
+                REASON="repeated_failures"
+                break
+              fi
               sleep 5
+            else
+              CONSECUTIVE_FAILURES=0
             fi
           done
 
+          END_HEAD=$(git rev-parse HEAD)
+          NEXT_QUICK_QUOTA_STREAK=0
+          if [ "$REASON" = "quota_exceeded" ] && [ "$ITER" -le 1 ] && [ "$START_HEAD" = "$END_HEAD" ]; then
+            NEXT_QUICK_QUOTA_STREAK=$((QUICK_QUOTA_STREAK + 1))
+          fi
+
+          SHOULD_CONTINUE="false"
+          if [ "$REASON" = "time_limit" ] || [ "$REASON" = "max_iterations" ] || [ "$REASON" = "quota_exceeded" ]; then
+            if [ "$CHAIN_DEPTH" -lt "$MAX_CHAINS" ] && [ "$NEXT_QUICK_QUOTA_STREAK" -lt 5 ]; then
+              SHOULD_CONTINUE="true"
+            else
+              echo "Handoff stopped by safety cap (chain_depth=${CHAIN_DEPTH}/${MAX_CHAINS}, quick_quota_streak=${NEXT_QUICK_QUOTA_STREAK}/5)."
+            fi
+          fi
+
           echo "reason=$REASON" >> "$GITHUB_OUTPUT"
           echo "iterations_run=$ITER" >> "$GITHUB_OUTPUT"
+          echo "next_quick_quota_streak=$NEXT_QUICK_QUOTA_STREAK" >> "$GITHUB_OUTPUT"
+          echo "should_continue=$SHOULD_CONTINUE" >> "$GITHUB_OUTPUT"
 
       - name: Commit & Push State to Git Branch
         if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOOP_REASON: ${{ steps.loop.outputs.reason }}
         run: |
           set -euo pipefail
-          # Preserve key AI docs/notes even if ignored by broad rules
+          # Always preserve task/benchmark tracking docs
           git add -f TASKS.md BENCH_LOG.md 2>/dev/null || true
-          git add -A
+
+          # Only commit leftover uncommitted code changes if the workspace passes ./check.sh
+          OTHER_CHANGES=$(git status --porcelain | grep -vE '^.. (TASKS\.md|BENCH_LOG\.md)$' || true)
+          if [ -n "$OTHER_CHANGES" ]; then
+            if [ ! -x ./check.sh ] || ./check.sh; then
+              git add -A
+            else
+              echo "Skipping uncommitted code changes because ./check.sh failed (partial/interrupted edit)."
+            fi
+          fi
 
           if ! git diff --cached --quiet; then
             git commit -m "chore(ralph): persist loop state (${LOOP_REASON:-checkpoint})"
           fi
 
-          git pull --rebase origin "$STATE_BRANCH" || true
-          git push origin "HEAD:${STATE_BRANCH}"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" pull --rebase origin "$STATE_BRANCH"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:${STATE_BRANCH}"
 
       - name: Trigger Next Runner
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.loop.outputs.should_continue == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOOP_REASON: ${{ steps.loop.outputs.reason }}
           ITERATIONS_RUN: ${{ steps.loop.outputs.iterations_run }}
+          NEXT_QUICK_QUOTA_STREAK: ${{ steps.loop.outputs.next_quick_quota_streak }}
         run: |
           set -euo pipefail
+          PAYLOAD=$(jq -nc \
+            --arg reason "${LOOP_REASON:-unknown}" \
+            --argjson iterations "${ITERATIONS_RUN:-0}" \
+            --arg max_iterations "$MAX_ITERATIONS" \
+            --arg max_runtime_seconds "$MAX_RUNTIME_SECONDS" \
+            --arg state_branch "$STATE_BRANCH" \
+            --arg max_chains "$MAX_CHAINS" \
+            --argjson chain_depth "$((CHAIN_DEPTH + 1))" \
+            --argjson quick_quota_streak "${NEXT_QUICK_QUOTA_STREAK:-0}" \
+            '{
+              event_type: "continue_luajit_loop",
+              client_payload: {
+                reason: $reason,
+                iterations: $iterations,
+                max_iterations: $max_iterations,
+                max_runtime_seconds: $max_runtime_seconds,
+                state_branch: $state_branch,
+                max_chains: $max_chains,
+                chain_depth: $chain_depth,
+                quick_quota_streak: $quick_quota_streak
+              }
+            }')
+
           curl -fsSL -X POST \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${{ github.repository }}/dispatches" \
-            -d "{\"event_type\":\"continue_luajit_loop\",\"client_payload\":{\"reason\":\"${LOOP_REASON:-unknown}\",\"iterations\":${ITERATIONS_RUN:-0}}}"
+            -d "$PAYLOAD"
 
       - name: Upload Loop Logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: opencode-loop-logs-${{ github.run_id }}
-          path: /tmp/opencode_iter_*.log
+          path: |
+            /tmp/opencode_iter_*.log
+            ~/.local/share/opencode/log/*.log
           if-no-files-found: ignore
