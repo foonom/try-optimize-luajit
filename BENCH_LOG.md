@@ -5696,3 +5696,133 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 29: I/O Library Fast-Function Coverage (2026-12-11)
+
+`src/lj_ffrecord.c` has a dedicated recorder for the I/O library, but no
+benchmark family had ever called an I/O function inside a traced loop: the
+buffer family writes to memory buffers (`string.buffer`), and every other
+family either stays in the VM or calls library code the recorder handles
+elsewhere. That left the two recorders in the "I/O library fast functions"
+section untimed and trace-unchecked:
+
+* `recff_io_write` lowers `fp:write(...)` (and `io.write(...)`) to one `fputc`
+  call when the argument is a constant one-byte string and one `fwrite` call
+  otherwise, with a result guard (`fputc != -1` / `fwrite == len`) whenever the
+  caller uses the result,
+* `recff_io_flush` lowers `fp:flush()` (and `io.flush()`) to one `fflush` call
+  with an `== 0` result guard.
+
+Both first load the FILE* from the I/O userdata (`IR_FLOAD udata.file`) behind
+a udata type guard and a non-NULL pointer guard; any I/O error aborts recording
+by design (the recorder does not encode the failure case). A recorder that lost
+the one-byte `fputc` special case (the common `fp:write("\n")` shape), or that
+silently fell back to an interpreted C call, was invisible in both the report
+and the health gate.
+
+### Workload
+
+New `bench/io.lua` + `bench/lib/io.lua` write to one handle opened once per
+process (`/dev/null`, with a `tmpfile` fallback): the workload measures the
+recorder's call lowering, not the file system, and every write succeeds
+deterministically.
+
+| Benchmark | loop | checksum | model |
+| --- | --- | ---: | --- |
+| `io/write` | 8 x 400000 (one-byte + eight-byte write per step) | 28800000 | `9 * rounds * n` |
+| `io/flush` | 12 x 600000 | 7200000 | `rounds * n` |
+
+Every call's result is used (`if fp:write("x") then ...`), so the recorder's
+result guards are part of the traces instead of being optimized away.
+
+### `-jdump=i` evidence
+
+The write trace contains both recorder branches plus their guards, and the
+metatable method lookup the recorder guards as well:
+
+```
+u8   FLOAD  0004 udata.udtype
+int  EQ     0006 +1                   ; udata is an I/O file
+p64  HREFK  0010 "write" @1           ; metatable method lookup
+fun  EQ     0012 io.method.write      ; identity guard
+p64  FLOAD  0004 udata.file
+p64  NE     0014 NULL                 ; live FILE* guard
+int  CALLS  fputc (+120 0014)         ; one-byte branch
+int  NE     0017 -1                   ; fputc result guard
+int  CALLS  fwrite ([...] +1 +8 0014) ; eight-byte branch
+int  EQ     0024 +8                   ; fwrite result guard
+```
+
+and the flush trace shows `HREFK "flush"` + `fun EQ io.method.flush` +
+`CALLS fflush` + `int EQ +0`.
+
+### Trace shape: 4 traces / 2 root loops / 0 aborts in 30 processes
+
+Each driver records one root loop trace (the inner loop) plus one side trace
+for its outer rounds loop, so `bench/io.lua` records **4 traces / 2 root loops
+/ 0 aborts** in 30/30 fresh `-jv` processes; a separate 20-process scan
+recorded no aborts either. The gate pins both counts exactly.
+
+### New coverage in `test/regression/tests/test_io.lua` (36 assertions)
+
+* Pinned values and the zero-round/zero-element edges for both drivers
+  (`write_sum(1,1) = 9`, `(1,5) = 45`, `(2,3) = 54`; `flush_sum(1,1) = 1`,
+  `(1,10) = 10`, `(3,2) = 6`).
+* A `rounds = 0..3` x `n = 0..40` grid against the two arithmetic models, which
+  never call an I/O function.
+* The handle contract: `open_sink()` returns an open file (`io.type == "file"`,
+  `"closed file"` after `close`), `file:write`/`file:flush` return `true`, and
+  a tmpfile round trip proves two writes append exactly their bytes.
+* JIT/interpreter parity at 4 x 1000 and `assert_traced` for both drivers.
+* Dispatch assertions with a counting `open_sink()` proxy: 8 `write` calls for
+  `write_sum(1,4)` with the exact `"x"` / `"abcdefgh"` alternation, and 4
+  `flush` calls for `flush_sum(1,4)`; these catch the checksum-identical "drop
+  the calls and add the constants" rewrite.
+
+Mutation checks (all reverted): dropping the one-byte write (caught by the
+`(1,1) = 9` pin), dropping the eight-byte write (grid), replacing both calls
+with `acc = acc + 9` (same checksum, caught only by the proxy count), and
+replacing the flush call with `acc = acc + 1` (same checksum, proxy count).
+The gate was mutation-checked by disabling the JIT inside the flush driver
+(root-loop count 2 -> 1 fails).
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` expects **22** benchmark files,
+pins both new checksums, expects two `io.lua` benchmarks with a trace ceiling of
+8, and pins the exact "2 root loops / 4 traces" shape (246 -> 256 assertions).
+
+### Host note
+
+The appended report is filtered to `io.lua` to avoid rewriting the other rows;
+this host measures the pre-existing families differently from the Phase 13-28
+hosts. Checksums and trace counts are host-independent and are what the gate
+enforces. Medians over three filtered 5-sample reports were `io/write`
+24.968/25.953/27.056 ms and `io/flush` 23.918/23.680/23.559 ms.
+
+### Verification
+
+`./check.sh` passes: **35 regression files / 1984 assertions** (was 34 / 1938;
+`test_io.lua` adds 36, `test_bench_suite.lua` 246 -> 256), unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T01:49:21Z)
+
+LuaJIT: `LuaJIT 2.1.1796953227 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| io/flush | 23.744 | 7200000 |
+| io/write | 25.938 | 28800000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| io.lua | 4 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

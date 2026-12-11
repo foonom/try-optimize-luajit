@@ -97,6 +97,11 @@
 --     per driver for the outer rounds loop, and pins the exact total of four,
 --     so a driver that stopped going through the unpack fast function cannot
 --     hide behind the file total,
+--   * the I/O family records one root loop trace per driver (mixed
+--     one-byte/eight-byte fp:write, and fp:flush) plus one side trace per
+--     driver for the outer rounds loop, and pins the exact total of four, so a
+--     write/flush call that stopped being lowered (or fell back to an
+--     interpreted C call) cannot hide behind the file total,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -158,6 +163,8 @@ local EXPECTED = {
   ["fmt/char"] = "133997300",
   ["fmt/int"] = "4215240",
   ["fmt/str"] = "18125000",
+  ["io/flush"] = "7200000",
+  ["io/write"] = "28800000",
   ["iter/ipairs"] = "12500012500000",
   ["iter/next"] = "64000800000",
   ["iter/pairs"] = "400002000000",
@@ -221,6 +228,7 @@ local FILES = {
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 5, trace_limit = 18 },
   ["fmt.lua"] = { benchmarks = 3, trace_limit = 8 },
+  ["io.lua"] = { benchmarks = 2, trace_limit = 8 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["math.lua"] = { benchmarks = 6, trace_limit = 12 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
@@ -282,7 +290,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 21, "bench/ contains the expected twenty-one benchmark files")
+h.eq(#files, 22, "bench/ contains the expected twenty-two benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -484,6 +492,19 @@ for _, path in ipairs(files) do
         base .. ": both unpack drivers record a root loop trace")
       h.eq(traces, 4,
         base .. ": the unpack drivers record two root loops and two side traces")
+    end
+    if base == "io.lua" then
+      -- One root loop trace per driver (the mixed one-byte/eight-byte write and
+      -- the flush) plus one side trace per driver for the outer rounds loop, so
+      -- the trace total is four. A driver whose I/O call stopped being recorded
+      -- (an interpreted C call, e.g. a write that fell back to fwrite for the
+      -- one-byte argument, or a flush that stopped lowering to fflush) or that
+      -- stopped being traced changes one of the two counts even when the
+      -- byte-count checksum still passes.
+      h.eq(jv.loop_roots(out, "io.lua:"), 2,
+        base .. ": both I/O drivers record a root loop trace")
+      h.eq(traces, 4,
+        base .. ": the I/O drivers record two root loops and two side traces")
     end
     if base == "ffi.lua" then
       -- struct_sum records a store and a load loop, memcpy a fill and a copy
