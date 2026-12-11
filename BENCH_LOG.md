@@ -6220,3 +6220,150 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 33: 64-bit bit.* Library Coverage (2026-12-11)
+
+The 32-bit `bit` family (`bench/lib/bit.lua`) passes plain numbers to the bit
+functions, which take the scalar `IR_BAND`/`IR_BSHL`/... fast functions in
+`src/lj_ffrecord.c`. An integer or `uint64` **cdata** argument instead takes the
+separate "64 bit bit.* library functions" section of `src/lj_crecord.c`:
+`recff_bit64_nary` (band/bor/bxor with a type-rank promotion to uint64),
+`recff_bit64_unary` (bnot/bswap), `recff_bit64_shift` (lshift/rshift/arshift/
+rol/ror, including a cdata shift amount), `recff_bit64_tobit` and
+`recff_bit64_tohex`. Those paths were untimed and trace-unchecked.
+
+The workload (`bench/lib/bit64.lua` + `bench/bit64.lua`) builds every operand
+as `bor(lshift(bor(i, 0LL), 32), i)`, so the high word and the low word are
+both `i`. That makes each observed value a closed form of `i` while every
+sampled digit reads the **high** word: a recorder that silently narrowed to 32
+bits would zero those terms and change the checksums.
+
+* `bit64/mix` (5 x 1,000,000) — `band`/`bor`/`bxor`/`bnot`/`bswap`/`tobit` and
+  the uint64 promotion. Per step `3i + (i & 0xffff) + 0xff - (i & 0x0f) +
+  ((i >> 8) & 0xff)`; checksum 37665272586475.
+* `bit64/shift` (5 x 1,000,000) — `rshift`, sign-extending `arshift`,
+  `rol`/`ror` across the half-word boundary, a cdata shift amount and a
+  non-constant amount masked to six bits. Per step `i + -(i+1) + 16i + i + i +
+  (2i >> (i % 64))`; checksum 225781289535667.
+* `bit64/tohex` (2 x 40,000) — the default 16-digit width, an explicit width of
+  8 (`& 0xffffffff`), a negative width of 4 (uppercase) and a *cdata* width of
+  4. Four lengths (32 bytes) plus six sampled hex digits per step; checksum
+  31621301.
+
+This lane was left half-wired by the checkpoint commit: the workloads and
+`test/regression/tests/test_bit64.lua` were committed, but `bench/bit64.lua`
+still pinned two stale draft checksums (`mix` 37664636827360, `tohex`
+22156836) and the health gate did not know the file existed, so `./check.sh`
+failed at its first assertion (23 `bench/*.lua` files vs an expected 22).
+Finishing it meant correcting the two pins to the values the workload really
+returns, resizing `bit64/shift` from 4 to 5 rounds (12.5 -> 15.5 ms, into the
+suite's 15-30 ms band; checksum 144500031632188 -> 225781289535667), and wiring
+`bit64.lua` into `test/regression/tests/test_bench_suite.lua`: file inventory
+22 -> 23, `benchmarks = 3`, trace ceiling 8, and the exact "3 root loops /
+3 traces" shape.
+
+`test_bit64.lua` (52 assertions) already agreed with the real values and is
+unchanged: pinned edges, a `rounds x n` 0..3 x 0..40 grid against models built
+from plain integer arithmetic (no `bit` call in a model), sensitivity
+assertions (a 32-bit-only lowering loses `3i + (i & 0xffff) + ((i >> 8) &
+0xff)`; a five-bit shift mask gives 639 instead of 575 at `i = 32`), direct
+cdata semantics, and JIT/interpreter parity plus `assert_traced` for all three
+drivers.
+
+`-jdump=i` confirms the 64-bit lowering is inside the traces: `i64 CONV int`,
+`i64 BSHL +32`, `i64/u64 BOR/BAND/BNOT/BSWAP`, `i64 BSHR +32`, `+40` and `+48`,
+`i64/u64 BAND +4294967295`/`+65535` for the `tohex` widths, `i64 CONV int.i64`
+for `bit.tobit`, and `CALLL lj_strfmt_putfxint` + `BUFSTR`/`STRREF` for the four
+hex forms.
+
+`-jv` records **exactly 3 traces / 3 root loop traces / 0 aborts in 6/6** fresh
+processes: each driver is a single flat loop with no side traces, so a cdata
+fast function that fell back to an interpreted call, or a lowering that started
+needing a side trace, changes one of the two pinned counts.
+
+Medians over three filtered 5-sample reports (this host): `bit64/mix`
+15.592/15.600/15.691 ms, `bit64/shift` 15.571/15.672/15.757 ms, `bit64/tohex`
+24.737/24.803/24.952 ms.
+
+### Verification
+
+`./check.sh` passes: **36 regression files / 2215 assertions**, unit suite 101,
+external corpus 505/508 (3 known failures). `test_bench_suite.lua` 264 -> 276
+assertions; `test_bit64.lua` unchanged at 52.
+
+## Phase 34: getfenv() Thread-Environment Recorder (2026-12-11)
+
+`recff_getfenv` is the last base-library fast function that can be recorded
+deterministically but was untimed. It supports exactly one argument form,
+`getfenv(0)`, which it lowers to a thread reference plus the environment field
+load (`thr LREF` + `tab FLOAD thread.env`), so reading a field through
+`getfenv(0)` compiles like a global read: `FLOAD tab.hmask`/`tab.node`, the
+guarded `HREFK "refl_env_marker"`, `HLOAD`, and no CALL. `getfenv(1)`,
+`getfenv(f)` and a non-constant argument are `recff_nyiu` (NYI) and abort
+recording; `setfenv` has no recorder entry at all. Neither is benchmarked.
+
+The new driver `M.getfenv_sum` in `bench/lib/refl.lua` reads one numeric field
+of the thread environment (installed in the globals table at module load and
+exposed as `M.env_marker = 5`) and adds the step counter, so a full run is
+`rounds * (n * 5 + n * (n + 1) / 2)`. Benchmark `refl/getfenv` (20 x 1,000,000)
+checksums 10000110000000, an exact integer below 2^53.
+
+The checksum alone cannot tell `getfenv(0).x` from a plain `_G.x` read, so the
+regression test pins the call as well:
+
+* `test/regression/tests/test_refl.lua` grew from 92 to 111 assertions. New:
+  pinned values and edges (`getfenv_sum(1,1) = 6`, `(1,2) = 13`, `(1,10) =
+  105`, `(3,4) = 90`), a `rounds x n` 0..3 x 0..40 grid against a model that
+  never calls `getfenv`, the semantic contract (`getfenv(0)` is the caller's
+  environment at top level and carries the installed field), JIT/interpreter
+  parity at 4 x 1000 plus `assert_traced`, a wrapped-global assertion that
+  observes one call per step with the thread argument exactly 0 (catching both
+  the direct-global-read rewrite and an accidental `getfenv(1)`), and an
+  environment mutation (field 5 -> 9 makes `getfenv_sum(1, 4)` 46 instead of
+  30) that is restored afterwards.
+* `test/regression/tests/test_bench_suite.lua` now expects five `refl.lua`
+  benchmarks, the new checksum, 5 root loop traces and the exact 18-trace
+  total (was 4 / 16); the per-file ceiling stays 20.
+
+`-jv` records **exactly 18 traces / 5 root loop traces / 13 side traces /
+0 aborts in 10/10** fresh processes. The new driver is one root loop plus one
+side trace for its outer rounds loop; the other 12 side traces belong to the
+existing `type` and `debug.getmetatable` probes.
+
+The filtered 5-sample medians (this host): `refl/getfenv` 20.681-20.936 ms;
+the four pre-existing reflection rows are unchanged within noise (`type`
+28.014-28.347, `getmetatable` 17.842-20.182, `setmetatable` 12.433-12.606,
+`debug.getmetatable` 20.295-20.557 ms).
+
+### Verification
+
+`./check.sh` passes: **36 regression files / 2215 assertions**, unit suite 101,
+external corpus 505/508 (3 known failures).
+
+## Benchmark results (2026-12-11T02:39:57Z)
+
+LuaJIT: `LuaJIT 2.1.1796956120 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| bit64/mix | 15.592 | 37665272586475 |
+| bit64/shift | 15.672 | 225781289535667 |
+| bit64/tohex | 24.803 | 31621301 |
+| refl/debug_getmetatable | 20.339 | 21000000 |
+| refl/getfenv | 20.681 | 10000110000000 |
+| refl/getmetatable | 17.842 | 70000000 |
+| refl/setmetatable | 12.433 | 72000042000000 |
+| refl/type | 28.014 | 12000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| bit64.lua | 3 | 0 |
+| refl.lua | 18 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

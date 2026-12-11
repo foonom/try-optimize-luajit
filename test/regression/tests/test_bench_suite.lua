@@ -59,6 +59,10 @@
 --     band/bor/bxor + bnot, variable shifts/rotates, tobit/bswap/tohex) and no
 --     side traces, so a bit fast function that stopped being recorded cannot
 --     hide behind the file total,
+--   * the 64 bit bit family does the same for integer/uint64 *cdata*
+--     arguments, which take the separate lj_crecord.c section: one root loop
+--     trace per driver (n-ary/unary folds, cross-half shifts/rotates,
+--     tohex) and no side traces,
 --   * the string case/order family records one root loop trace per driver
 --     (lower, upper, reverse) and no side traces, so a whole-string
 --     transformation that fell back to an interpreted call is caught,
@@ -81,11 +85,11 @@
 --     raw* fast function that fell back to an interpreted C call cannot hide
 --     behind the file total,
 --   * the reflection family records one root loop trace per driver (type,
---     getmetatable, setmetatable) and pins the exact trace total: the
---     five-kind type probe produces one side path per value kind (nine in
---     all), so a type() that stopped being folded to a constant, or a
---     getmetatable/setmetatable lowering that needed a side trace, changes
---     the total,
+--     getmetatable, setmetatable, debug.getmetatable, getfenv) and pins the
+--     exact trace total: the five-kind type probe produces one side path per
+--     value kind (nine in all), so a type() that stopped being folded to a
+--     constant, or a getmetatable/setmetatable/debug.getmetatable/getfenv
+--     lowering that needed a side trace, changes the total,
 --   * the string-buffer family records one root loop trace per driver (put,
 --     chunked get, formatted putf, skip, set/tostring, reserve/commit, the
 --     module-level encode/decode codec, the buffer encode/decode methods and
@@ -142,7 +146,7 @@ local EXPECTED = {
   ["bit/mix"] = "343364547264",
   ["bit/shift"] = "126242226395",
   ["bit64/mix"] = "37665272586475",
-  ["bit64/shift"] = "144500031632188",
+  ["bit64/shift"] = "225781289535667",
   ["bit64/tohex"] = "31621301",
   ["buffer/codec"] = "2565920000",
   ["buffer/encbuf"] = "5002000000",
@@ -203,6 +207,7 @@ local EXPECTED = {
   ["raw/access"] = "156000000",
   ["raw/equal"] = "1500000",
   ["refl/debug_getmetatable"] = "21000000",
+  ["refl/getfenv"] = "10000110000000",
   ["refl/getmetatable"] = "70000000",
   ["refl/setmetatable"] = "72000042000000",
   ["refl/type"] = "12000000",
@@ -238,6 +243,7 @@ local EXPECTED = {
 local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["bit.lua"] = { benchmarks = 3, trace_limit = 8 },
+  ["bit64.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["buffer.lua"] = { benchmarks = 9, trace_limit = 32 },
   ["call.lua"] = { benchmarks = 5, trace_limit = 14 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
@@ -252,7 +258,7 @@ local FILES = {
   ["oop.lua"] = { benchmarks = 3, trace_limit = 10 },
   ["pattern.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["raw.lua"] = { benchmarks = 2, trace_limit = 20 },
-  ["refl.lua"] = { benchmarks = 4, trace_limit = 20 },
+  ["refl.lua"] = { benchmarks = 5, trace_limit = 20 },
   ["strfast.lua"] = { benchmarks = 7, trace_limit = 18 },
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
@@ -307,7 +313,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 22, "bench/ contains the expected twenty-two benchmark files")
+h.eq(#files, 23, "bench/ contains the expected twenty-three benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -426,6 +432,19 @@ for _, path in ipairs(files) do
       h.eq(traces, 3,
         base .. ": the bit fast-function drivers record exactly three traces")
     end
+    if base == "bit64.lua" then
+      -- One root loop trace per driver (n-ary/unary cdata folds, cross-half
+      -- shifts/rotates, tohex formatting) and nothing else: every driver is a
+      -- single flat loop, so a cdata fast function that fell back to an
+      -- interpreted call, or a lowering that needed a side trace, changes one
+      -- of the exact counts. The `bit.tobit` narrowing and the cdata shift
+      -- amount are invisible in the checksums, so this pin proves the 64 bit
+      -- paths are compiled rather than stub-called.
+      h.eq(jv.loop_roots(out, "bit64.lua:"), 3,
+        base .. ": each 64 bit bit.* driver records one root loop trace")
+      h.eq(traces, 3,
+        base .. ": the 64 bit bit.* drivers record exactly three traces")
+    end
     if base == "conv.lua" then
       -- One root loop trace per driver. The number/string conversions are flat
       -- loops with no side traces; the four-kind tostring probe branches on
@@ -455,20 +474,22 @@ for _, path in ipairs(files) do
     end
     if base == "refl.lua" then
       -- One root loop trace per driver (type, getmetatable, setmetatable,
-      -- debug.getmetatable). The type probe holds five kinds, and the recorder
-      -- folds type() to a constant string per kind, so that driver records one
-      -- root loop plus nine side traces (one path per value kind, some of which
-      -- fork again); the debug.getmetatable probe holds four kinds and its
-      -- recorder folds the string and number branches to constants, so it adds
-      -- one root plus three side traces (table metatable load, userdata
-      -- metatable load, and the nil/tag branch). The exact total of 16 is
-      -- pinned, so a type() that stopped being folded (or a getmetatable/
-      -- setmetatable/debug.getmetatable lowering that started needing a side
-      -- trace or an interpreted call) comes in under or over the count.
-      h.eq(jv.loop_roots(out, "refl.lua:"), 4,
+      -- debug.getmetatable, getfenv). The type probe holds five kinds, and the
+      -- recorder folds type() to a constant string per kind, so that driver
+      -- records one root loop plus nine side traces (one path per value kind,
+      -- some of which fork again); the debug.getmetatable probe holds four
+      -- kinds and its recorder folds the string and number branches to
+      -- constants, so it adds one root plus three side traces (table metatable
+      -- load, userdata metatable load, and the nil/tag branch); getfenv adds
+      -- one root loop plus one side trace for its outer rounds loop. The exact
+      -- total of 18 is pinned, so a type() that stopped being folded (or a
+      -- getmetatable/setmetatable/debug.getmetatable/getfenv lowering that
+      -- started needing a side trace or an interpreted call) comes in under or
+      -- over the count.
+      h.eq(jv.loop_roots(out, "refl.lua:"), 5,
         base .. ": each reflection driver records one root loop trace")
-      h.eq(traces, 16,
-        base .. ": the reflection drivers record four root loops and twelve side traces")
+      h.eq(traces, 18,
+        base .. ": the reflection drivers record five root loops and thirteen side traces")
     end
     if base == "buffer.lua" then
       -- One root loop trace per driver (put, chunked get, formatted putf,

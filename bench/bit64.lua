@@ -6,6 +6,6 @@ local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local b = dofile(dir .. "/lib/bench.lua")
 local bit64 = dofile(dir .. "/lib/bit64.lua")
 
-b.run("bit64/mix", 37664636827360, function() return bit64.mix_sum(5, 1000000) end)
-b.run("bit64/shift", 144500031632188, function() return bit64.shift_sum(4, 1000000) end)
-b.run("bit64/tohex", 22156836, function() return bit64.tohex_sum(2, 40000) end)
+b.run("bit64/mix", 37665272586475, function() return bit64.mix_sum(5, 1000000) end)
+b.run("bit64/shift", 225781289535667, function() return bit64.shift_sum(5, 1000000) end)
+b.run("bit64/tohex", 31621301, function() return bit64.tohex_sum(2, 40000) end)

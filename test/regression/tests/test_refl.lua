@@ -1,5 +1,5 @@
 -- Regression: the base-library reflection workloads used by bench/refl.lua must
--- keep their results against independent models, must keep calling the four
+-- keep their results against independent models, must keep calling the five
 -- base-library functions they are named after, and must produce identical
 -- results when JIT compiled and when interpreted.
 --
@@ -7,14 +7,15 @@
 -- exact code. Small sizes are used here; the benchmark checksums themselves are
 -- pinned by test/regression/tests/test_bench_suite.lua.
 --
--- src/lj_ffrecord.c records all four: type() as a constant string chosen from
+-- src/lj_ffrecord.c records all five: type() as a constant string chosen from
 -- the argument's IR type at record time, getmetatable() as a metatable field
 -- load plus the __metatable protection guard, setmetatable() as a metatable
--- field store plus the write barrier, and debug.getmetatable() as the raw
+-- field store plus the write barrier, debug.getmetatable() as the raw
 -- metatable field load that bypasses __metatable protection (with strings and
--- numbers resolved to a constant at record time). The models below never call
--- any of the four, so a workload that stopped calling them (or a dispatch that
--- silently became a constant) cannot hide behind its own model.
+-- numbers resolved to a constant at record time), and getfenv(0) as a thread
+-- environment reference plus the environment field load. The models below
+-- never call any of the five, so a workload that stopped calling them (or a
+-- dispatch that silently became a constant) cannot hide behind its own model.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 local refl = dofile(dir .. "/../../../bench/lib/refl.lua")
@@ -32,6 +33,8 @@ local refl = dofile(dir .. "/../../../bench/lib/refl.lua")
 --     metatable tag (7), the userdata's metatable tag (11), 2 for the string
 --     metatable (it has no tag) and 1 for a number (no metatable), i.e. 21 per
 --     full cycle.
+--   * getfenv: every step adds the environment field value (5) plus the step
+--     counter, so the total is rounds * (n * 5 + n * (n + 1) / 2).
 local function type_model(rounds, n)
   local s = 0
   for step = 1, rounds * n do
@@ -57,6 +60,15 @@ local function dbgmt_model(rounds, n)
     s = s + tail[i]
   end
   return s
+end
+
+-- The environment field the getfenv driver reads. bench/lib/refl.lua installs
+-- it as a global at load time (getfenv(0) returns the globals table), so the
+-- model does not depend on the module's own bookkeeping.
+local ENV_MARKER = 5
+
+local function getfenv_model(rounds, n)
+  return rounds * (n * ENV_MARKER + n * (n + 1) / 2)
 end
 
 -- Pinned small values, including the zero-round and zero-element edges.
@@ -93,9 +105,24 @@ h.eq(refl.dbgmt_sum(1, 4), 21, "the number adds 1 for having no metatable")
 h.eq(refl.dbgmt_sum(1, 8), 42, "two cycles over the four probes add 42")
 h.eq(refl.dbgmt_sum(2, 6), 63, "three cycles is the same total regardless of grouping")
 
+h.eq(refl.getfenv_sum(0, 10), 0, "getfenv with no rounds is 0")
+h.eq(refl.getfenv_sum(10, 0), 0, "getfenv with no steps is 0")
+h.eq(refl.getfenv_sum(1, 1), 6, "one step adds the environment field (5) plus the counter (1)")
+h.eq(refl.getfenv_sum(1, 2), 13, "two steps add 2 * 5 plus 1 + 2")
+h.eq(refl.getfenv_sum(1, 10), 105, "ten steps add 10 * 5 plus 55")
+h.eq(refl.getfenv_sum(3, 4), 90, "three cycles of four steps is 3 * (20 + 10)")
+
+-- The driver reads a field of the thread environment, so the field must really
+-- be installed in it (and be the value the model assumes).
+h.ok(getfenv(0) == getfenv(1),
+  "getfenv(0) is the environment of the calling function at top level")
+h.eq(getfenv(0).refl_env_marker, ENV_MARKER,
+  "the getfenv probe installed its field in the thread environment")
+h.eq(refl.env_marker, ENV_MARKER, "the driver exposes the installed marker value")
+
 -- Cross-check whole grids against the models rather than another copy of the
 -- workload loop.
-local type_bad, mt_bad, setmt_bad, dbgmt_bad = 0, 0, 0, 0
+local type_bad, mt_bad, setmt_bad, dbgmt_bad, getfenv_bad = 0, 0, 0, 0, 0
 for rounds = 0, 3 do
   for n = 0, 40 do
     if refl.type_sum(rounds, n) ~= type_model(rounds, n) then
@@ -110,12 +137,16 @@ for rounds = 0, 3 do
     if refl.dbgmt_sum(rounds, n) ~= dbgmt_model(rounds, n) then
       dbgmt_bad = dbgmt_bad + 1
     end
+    if refl.getfenv_sum(rounds, n) ~= getfenv_model(rounds, n) then
+      getfenv_bad = getfenv_bad + 1
+    end
   end
 end
 h.eq(type_bad, 0, "type matches its model on a 0..3 x 0..40 grid")
 h.eq(mt_bad, 0, "getmetatable matches its model on a 0..3 x 0..40 grid")
 h.eq(setmt_bad, 0, "setmetatable matches its model on a 0..3 x 0..40 grid")
 h.eq(dbgmt_bad, 0, "debug.getmetatable matches its model on a 0..3 x 0..40 grid")
+h.eq(getfenv_bad, 0, "getfenv matches its model on a 0..3 x 0..40 grid")
 
 -- The semantic contract the four lowerings depend on. type() must report the
 -- kind the trace folds to, getmetatable() must return the attached table and
@@ -179,13 +210,16 @@ h.eq(h.jit_consistent(refl.setmt_sum, "setmt_sum", 4, 1000),
   setmt_model(4, 1000), "setmt_sum 4 x 1000: JIT result matches the interpreter")
 h.eq(h.jit_consistent(refl.dbgmt_sum, "dbgmt_sum", 4, 1000),
   dbgmt_model(4, 1000), "dbgmt_sum 4 x 1000: JIT result matches the interpreter")
+h.eq(h.jit_consistent(refl.getfenv_sum, "getfenv_sum", 4, 1000),
+  getfenv_model(4, 1000), "getfenv_sum 4 x 1000: JIT result matches the interpreter")
 
--- All four loops must actually be compiled; otherwise the parity checks above
+-- All five loops must actually be compiled; otherwise the parity checks above
 -- only exercised the interpreter.
 h.assert_traced(function() return refl.type_sum(4, 1000) end, "type_sum")
 h.assert_traced(function() return refl.mt_sum(4, 1000) end, "mt_sum")
 h.assert_traced(function() return refl.setmt_sum(4, 1000) end, "setmt_sum")
 h.assert_traced(function() return refl.dbgmt_sum(4, 1000) end, "dbgmt_sum")
+h.assert_traced(function() return refl.getfenv_sum(4, 1000) end, "getfenv_sum")
 
 -- Dispatch assertions: the checksums alone cannot prove type()/getmetatable()/
 -- setmetatable() are still called (a dispatch table indexed by a constant, a
@@ -236,5 +270,35 @@ h.eq(refl.type_sum(2, 5), 30, "type is unchanged after the wrappers are removed"
 h.eq(refl.mt_sum(1, 8), 56, "getmetatable is unchanged after the wrappers are removed")
 h.eq(refl.setmt_sum(1, 4), 22, "setmetatable is unchanged after the wrappers are removed")
 h.eq(refl.dbgmt_sum(1, 4), 21, "debug.getmetatable is unchanged after its wrapper is removed")
+
+-- getfenv is a global as well, and its checksum is not self-evident either:
+-- reading the same field straight from the globals table reproduces every
+-- value above. Wrapping it must keep the results and observe one call per loop
+-- step, always with the thread argument 0 (getfenv(1)/getfenv(f) are NYI in the
+-- recorder, so the workload must not use them).
+local gf_calls, gf_badarg = 0, 0
+local real_getfenv = getfenv
+getfenv = function(lvl)
+  gf_calls = gf_calls + 1
+  if lvl ~= 0 then gf_badarg = gf_badarg + 1 end
+  return real_getfenv(lvl)
+end
+local ok5, gv = pcall(function() return refl.getfenv_sum(2, 5) end)
+getfenv = real_getfenv
+h.ok(ok5, "getfenv_sum still runs with a wrapped getfenv")
+h.eq(gv, getfenv_model(2, 5), "getfenv of 2 x 5 with a wrapped getfenv keeps the total")
+h.eq(gf_calls, 10, "getfenv_sum calls getfenv once per loop step")
+h.eq(gf_badarg, 0, "getfenv_sum always asks for the thread environment (getfenv(0))")
+
+-- The driver must read the environment field instead of a baked constant
+-- (the checksum alone cannot tell getfenv(0).x from a plain global read).
+local thread_env = getfenv(0)
+local saved_marker = thread_env.refl_env_marker
+thread_env.refl_env_marker = 9
+local muted = refl.getfenv_sum(1, 4)
+thread_env.refl_env_marker = saved_marker
+h.eq(muted, 4 * 9 + 10, "changing the environment field changes the getfenv total")
+h.eq(refl.getfenv_sum(1, 4), getfenv_model(1, 4),
+  "restoring the environment field restores the getfenv total")
 
 h.done()
