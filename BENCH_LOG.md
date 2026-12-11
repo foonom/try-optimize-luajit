@@ -4617,3 +4617,140 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 22: unpack() Multi-Result Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+`unpack` is the recorder's multi-result fast function (`recff_unpack` in
+`src/lj_ffrecord.c`): it records one table load per requested index, computes
+the result count at record time and hands that many results back to the
+caller. No `bench/*.lua` workload called it. The only use in the repository is
+`test/regression/lib/harness.lua`, which unpacks a callsite's argument table
+with a *variable* `args.n` in subprocesses that never run under `-jv`.
+
+Two distinct bounds paths were untimed:
+
+* default bounds (`unpack(t)`): the recorder computes the end from `#t`,
+  emits `IR_ALEN` plus a length guard, and records `#t` results;
+* explicit constant bounds (`unpack(t, 6, 8)`): the recorder narrows both
+  arguments and records a fixed three-result window without reading the
+  length.
+
+A regression in either path (wrong result count, missing length guard, a
+fallback to an interpreted C call) was invisible to the suite and to the
+trace gate.
+
+### New workloads in `bench/lib/unpack.lua` and `bench/unpack.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `unpack/spread` | 12 x 500000 `f(unpack(t))`, four-element array, `f(a,b,c,d) = a+b+c+d` | 1500057000000 |
+| `unpack/window` | 12 x 700000 `local a,b,c = unpack(t, 6, 8)`, eight-element array | 2941096200000 |
+
+Both drivers are flat loops sized for the usual 19-21 ms band on this host.
+They mutate one element before unpacking it (`t[1] = i`, `t[8] = i`), so the
+loads cannot be folded to constants and the checksum depends on every
+iteration. `spread` exercises the default-bounds path *and* the
+multi-result-into-a-call shape; `window` exercises the explicit-bound path
+*and* result assignment into locals.
+
+Checksums are exact closed forms from plain numeric loops:
+
+* `spread`: per step `i + 2 + 3 + 4 = i + 9`, i.e. `rounds * n * (n + 19) / 2`;
+* `window`: per step `60 + 70 + i = i + 130`, i.e. `rounds * n * (n + 261) / 2`.
+
+### `-jdump=i` evidence
+
+Both bounds paths really are recorded through the fast function (colors
+stripped, one excerpt per driver):
+
+```
+spread  p64 HREFK  "unpack" @36
+        fun EQ     unpack
+        int ALEN   nil           <- default end = #t
+        fun EQ     unpack.lua:30 <- the inlined add4 helper
+
+window  p64 HREFK  "unpack" @36
+        fun EQ     unpack
+        (no ALEN)                <- constant start/end
+```
+
+The `fun EQ unpack` guard is the fast-function identity check; a driver that
+was rewritten to index the table directly would lose it, and the regression
+test catches the rewrite through a counting `unpack` wrapper even though the
+checksum stays the same.
+
+### Trace shape: 4 traces / 2 root loops / zero aborts in 25/25 processes
+
+Each driver records one root loop trace (the inner `1..n` loop) plus one side
+trace for the outer `rounds` loop, i.e. exactly four traces per process, in
+25/25 fresh `-jv` processes. No aborted recordings in those 25 processes, so
+no allowlist entry is needed and the gate can pin the exact shape.
+
+### New coverage in `test/regression/tests/test_unpack.lua` (34 assertions)
+
+* Zero-round and zero-iteration edges for both drivers, and pinned small
+  values (`spread(1, 1) = 10`, `window(1, 1) = 131`).
+* A `rounds = 0..5` x `n = 0..40` grid against the two closed forms.
+* Direct `unpack` semantics the lowering must reproduce: inclusive bounds,
+  the three-result count of `unpack(t, 6, 8)`, an inverted window returning no
+  values, and default bounds returning `#t` values (including the
+  four-element array the workload uses).
+* Spread-shape assertions that swap `M.add4`: a `select('#', ...)` helper
+  proves exactly four results are passed (40 not 120), a one-argument helper
+  proves the first result is `t[1] = i` (30 not 120), and a constant helper
+  proves the call's return value is used.
+* A global `unpack` wrapper proves both drivers call it once per iteration
+  (7 calls for 7 steps) while keeping the result, which catches the
+  direct-indexing rewrite the checksum cannot.
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for both drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `f(unpack(t))` -> `f(t[1], t[2], t[3], t[4])` | "spread calls unpack once per iteration" (0 calls) |
+| `unpack(t, 6, 8)` -> `unpack(t, 6, 7)` | arithmetic on the missing third result, grid |
+| dropped `t[1] = i` in `spread` | `spread(2, 5) = 120` (got 100), grid |
+| `unpack(t, 6, 8)` -> `unpack(t)` in `window` | `window(2, 5) = 1330` (got 600), grid |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the two checksums, expects
+**two** `unpack.lua` benchmarks and twenty-one benchmark files, adds an
+`unpack.lua` trace ceiling of 8 and an exact "2 root loops / 4 traces"
+assertion (220 -> 230 assertions). Both gate mutations were checked: a wrong
+`unpack/spread` checksum fails "every benchmark checksum passed", and dropping
+the `unpack/window` call fails "reports every expected benchmark". `./check.sh`
+passes: 34 regression files / 1617 assertions, unit suite 101, external corpus
+505/508.
+
+### Host note
+
+This host still reproduces the Phase 13-21 hardware mismatch relative to the
+old baseline machine, so the appended report is filtered to `unpack.lua`.
+Three filtered 5-sample reports: `unpack/spread` 19.659/19.660/19.628 ms and
+`unpack/window` 20.615/20.602/20.616 ms. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-11T00:11:31Z)
+
+LuaJIT: `LuaJIT 2.1.1796947630 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| unpack/spread | 19.635 | 1500057000000 |
+| unpack/window | 20.612 | 2941096200000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| unpack.lua | 4 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

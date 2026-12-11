@@ -76,6 +76,11 @@
 --     the character conversions) plus one side trace per driver for the outer
 --     rounds loop, and pins the exact total of six, so a specifier that fell
 --     back to an interpreted call cannot hide behind the file total,
+--   * the unpack family records one root loop trace per driver (default bounds
+--     spread into a call, and an explicit constant window) plus one side trace
+--     per driver for the outer rounds loop, and pins the exact total of four,
+--     so a driver that stopped going through the unpack fast function cannot
+--     hide behind the file total,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -169,6 +174,8 @@ local EXPECTED = {
   ["table/new"] = "200000010000000",
   ["table/new_var"] = "180000300000",
   ["table/reuse"] = "14403600000",
+  ["unpack/spread"] = "1500057000000",
+  ["unpack/window"] = "2941096200000",
 }
 
 -- Expected benchmark count and trace ceiling per file. Trace ceilings are
@@ -194,6 +201,7 @@ local FILES = {
   ["strops.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["string.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["table.lua"] = { benchmarks = 7, trace_limit = 30 },
+  ["unpack.lua"] = { benchmarks = 2, trace_limit = 8 },
 }
 
 local function sh_quote(s)
@@ -243,7 +251,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 20, "bench/ contains the expected twenty benchmark files")
+h.eq(#files, 21, "bench/ contains the expected twenty-one benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -402,6 +410,18 @@ for _, path in ipairs(files) do
         base .. ": each string.format conversion driver records one root loop trace")
       h.eq(traces, 6,
         base .. ": the format conversion drivers record three root loops and three side traces")
+    end
+    if base == "unpack.lua" then
+      -- One root loop trace per driver (default-bound spread, constant window)
+      -- plus one side trace per driver for the outer rounds loop, so the trace
+      -- total is four. A driver that stopped going through the unpack fast
+      -- function (e.g. a rewrite that indexed the table directly) or that
+      -- stopped being traced changes one of the two counts even when the
+      -- checksum still passes.
+      h.eq(jv.loop_roots(out, "unpack.lua:"), 2,
+        base .. ": both unpack drivers record a root loop trace")
+      h.eq(traces, 4,
+        base .. ": the unpack drivers record two root loops and two side traces")
     end
     if base == "ffi.lua" then
       -- struct_sum records a store and a load loop, memcpy a fill and a copy
