@@ -4445,3 +4445,175 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Phase 21: Format Conversion Coverage (2026-12-11)
+
+### Why the suite had a gap
+
+`recff_format` in `src/lj_ffrecord.c` specializes to the format string at
+record time, but it only shortcuts two specifiers:
+
+* plain `%d` lowers to `IR_TOSTR` + `IR_BUFPUT` (no call at all), and
+* plain `%s` lowers to a bare `IR_BUFPUT` of the argument.
+
+Every other integer, string and character conversion becomes a runtime call:
+
+* `%08d`, `%x`, `%X` -> `IR_CONV` + `IRCALL_lj_strfmt_putfxint` (`%d` with a
+  width/flag other than zero pads the same way),
+* `%10s`, `%-12s` -> `IRCALL_lj_strfmt_putfstr`,
+* `%q` -> `IRCALL_lj_strfmt_putquoted`,
+* `%c` -> the `TOSTR CHAR` shortcut, `%3c` -> `IRCALL_lj_strfmt_putfchar`.
+
+The string family (`bench/string.lua`) times `%d`/`%s`/`%.2f`, i.e. the two
+shortcuts plus the float path, and the conversion family times
+`tostring`/`tonumber`. Nothing in the suite entered the four calls above, so a
+recorder regression in them (or in the `%q`/`%c` handling) was invisible.
+
+### New workloads in `bench/lib/fmt.lua` and `bench/fmt.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `fmt/int` | 12 rounds x 20000 `#string.format("%08d:%x:%X", i, i, i)` | 4215240 |
+| `fmt/str` | 25 rounds x 20000 `#string.format("[%10s][%-12s][%q]", ...)` | 18125000 |
+| `fmt/char` | 50 rounds x 20000 `%c%3c`, first and last result byte summed | 133997300 |
+
+Sizes are chosen for the usual 18-21 ms band on this host. The rotating
+argument tables are exposed (`M.words`, `M.qwords`) so the regression test can
+pin and mutate them, but the loops index the locals.
+
+`fmt/str` deliberately mixes words shorter than both field widths, a word
+exactly the left-aligned width and a word longer than both, so a right-aligned
+field has to pad *and* print a long word in full. `fmt/char` accumulates the
+first and last byte of the formatted string, so the checksum depends on the
+characters, not only on the 1 + 3 byte layout.
+
+Checksums are exact closed forms:
+
+* `int`: per step `8 + 1 + hex_digits(i) + 1 + hex_digits(i)`, i.e.
+  `10 + 2 * hex_digits(i)` (the `%08d` field is always 8 bytes for the sizes
+  used here);
+* `str`: per step `6` bracket bytes + `max(10, #word)` + `max(12, #word)` + the
+  quoted length of the rotating qword (`2` quote bytes + `1` per printable
+  byte + `2` per escaped byte);
+* `char`: per step `4 + (65 + i % 26) + (48 + i % 10)`.
+
+Two format quirks the workload and its models had to match:
+
+* `%q` of a tab is `\9`, not `\t`, and `%q` of a newline is a backslash
+  followed by a *real* newline, so both are two bytes (pinned directly in the
+  test);
+* `%X` has exactly the same length as `%x`, so uppercase hex is
+  checksum-invisible. The test pins `string.format("%X", 171) == "AB"` and the
+  workload's format string through a wrapper instead.
+
+`%08d` of a value wider than 8 bytes is not truncated (pinned too), and the
+`%3c` field is right-aligned, which is why the last result byte is the
+character.
+
+### `-jdump=i` evidence
+
+All four call lowerings really are compiled (colors stripped, one excerpt per
+driver):
+
+```
+int   0020 >  p64 CALLL  lj_strfmt_putfxint  (0017 +525315 0003)
+      0024 >  p64 CALLL  lj_strfmt_putfxint  (0021 +20     0003)
+      0028 >  p64 CALLL  lj_strfmt_putfxint  (0025 +8212   0003)
+
+str   0045 >  p64 CALLL  lj_strfmt_putfstr   (0042 +655366 0025)
+      0049 >  p64 CALLL  lj_strfmt_putfstr   (0046 +786694 0032)
+      0052 >  p64 CALLL  lj_strfmt_putquoted (0050 0039)
+
+char  0023    str TOSTR  0022  CHAR
+      0028 >  p64 CALLL  lj_strfmt_putfchar  (0024 +196615 0025)
+```
+
+The three `putfxint` constants are the three SFormats (`%08d`, `%x`, `%X`);
+the two `putfstr` constants are the right-aligned and left-aligned fields; the
+`TOSTR CHAR` is the plain `%c` shortcut and `putfchar` is `%3c`. A plain `%d`
+or `%s` would leave no call in the trace at all, so this family is the only one
+that pins these four calls.
+
+### Trace shape: 6 traces / 3 root loops / zero aborts in 25/25 processes
+
+`bench/fmt.lua` records **exactly 6 traces, 3 root loop traces and 0 aborts in
+25/25** fresh `-jv` processes, identical in every process, so no allowlist
+entry is needed. Each driver is one root loop (the inner `1..n` loop) plus one
+side trace for the outer `rounds` loop, which is the same shape as
+`strfast/byte`'s nested rounds loop.
+
+### New coverage in `test/regression/tests/test_fmt.lua` (91 assertions)
+
+* Argument-table pins: four words and four qwords, including that `words[2]` is
+  exactly 12 bytes (the left-aligned width) and `words[4]` is longer than both
+  widths, plus the tab / embedded quote / newline / plain qwords.
+* Helper pins: `hex_digits` at 1/15/16/255/256 and `quoted_len` on all four
+  qwords, cross-checked against the actual `%q` output (`"a\\9b"`,
+  `"q\\"x"`, a backslash plus a newline, `"plain"`).
+* Direct `string.format` pins for every specifier: `%08d` zero-padding and
+  no-truncation, `%x`/`%X` case, `%3c`/`%c` alignment, `%10s`/`%-12s`
+  padding and long-word handling.
+* Pinned small values and the zero-round/zero-step edges for all three drivers
+  (`int_sum(1, 16) = 194`, `str_sum(1, 1) = 36`, `char_sum(1, 26) = 3478`, ...),
+  including the point where the hex field grows a digit and the `%3c` padding
+  byte.
+* A `rounds = 0..3` x `n = 0..40` grid against models built from byte lengths
+  and integer division (no `string.format` in a model), plus a word-table
+  mutation assertion that changes `str_sum` and restores it.
+* JIT/interpreter parity at 5 x 2000 and `assert_traced` for all three drivers.
+* Dispatch assertions: a `string.format` wrapper observes exactly one call per
+  step, the exact format string (`"%08d:%x:%X"`, `"[%10s][%-12s][%q]"`,
+  `"%c%3c"`) and the live arguments (the same integer three times for `int`,
+  the rotating words for `str`, `65 + i % 26` / `48 + i % 10` for `char`). The
+  wrapper is removed before every assertion so a failure cannot break the TAP
+  helper's own `string.format` use; a replacement formatter that returns `"Z"`
+  proves `char_sum` reads the produced bytes.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `%08d` -> `%d` | `int_sum(1, 1) = 12` (got 5), grid |
+| `%-12s` -> `%12s` (same length) | "str_sum formats with the documented specifier string" |
+| `%q` -> `%s` | `str_sum(1, 1) = 36` (got 33), grid |
+| `%3c` -> `%c` | `char_sum(1, 1) = 119` (got 117), grid |
+| `byte(out, -1)` -> `byte(out, 2)` | `char_sum(1, 1) = 119` (got 102), grid |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the three checksums, expects
+**three** `fmt.lua` benchmarks and twenty benchmark files, adds a `fmt.lua`
+trace ceiling of 8 and an exact "3 root loops / 6 traces" assertion (209 ->
+220 assertions). The checksum pin was mutation-checked (a wrong `fmt/int`
+checksum fails "every benchmark checksum passed"). `./check.sh` passes:
+33 regression files / 1573 assertions, unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host still reproduces the Phase 13-20 hardware mismatch relative to the
+old baseline machine, so the appended report is filtered to `fmt.lua`. Three
+filtered 5-sample reports: `fmt/int` 20.854/20.874/20.987 ms, `fmt/str`
+18.938/18.865/18.897 ms, `fmt/char` 19.827/20.199/19.834 ms. Checksums and
+trace counts are host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-11T00:06:56Z)
+
+LuaJIT: `LuaJIT 2.1.1796947175 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| fmt/char | 19.920 | 133997300 |
+| fmt/int | 20.887 | 4215240 |
+| fmt/str | 18.892 | 18125000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| fmt.lua | 6 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.

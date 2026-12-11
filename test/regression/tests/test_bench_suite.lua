@@ -71,6 +71,11 @@
 --     reset/fill call, and pins the exact total of six, so a buffer method
 --     that fell back to an interpreted C call cannot hide behind the file
 --     total,
+--   * the format-conversion family records one root loop trace per driver
+--     (zero-padded/hex integers, field-width/left-aligned/quoted strings, and
+--     the character conversions) plus one side trace per driver for the outer
+--     rounds loop, and pins the exact total of six, so a specifier that fell
+--     back to an interpreted call cannot hide behind the file total,
 --   * the trace count stays under a generous ceiling, so a return of the
 --     trace churn that Phase 2 eliminated (163-1009 traces for
 --     bench/algorithms.lua) is noticed.
@@ -121,6 +126,9 @@ local EXPECTED = {
   ["ffi/memcpy"] = "120",
   ["ffi/string"] = "335750000",
   ["ffi/struct_sum"] = "1200000000000",
+  ["fmt/char"] = "133997300",
+  ["fmt/int"] = "4215240",
+  ["fmt/str"] = "18125000",
   ["iter/ipairs"] = "12500012500000",
   ["iter/next"] = "64000800000",
   ["iter/pairs"] = "400002000000",
@@ -174,6 +182,7 @@ local FILES = {
   ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
   ["ffi.lua"] = { benchmarks = 5, trace_limit = 18 },
+  ["fmt.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["iter.lua"] = { benchmarks = 3, trace_limit = 20 },
   ["math.lua"] = { benchmarks = 6, trace_limit = 12 },
   ["numeric.lua"] = { benchmarks = 3, trace_limit = 12 },
@@ -234,7 +243,7 @@ local function list_bench_files()
 end
 
 local files = list_bench_files()
-h.eq(#files, 19, "bench/ contains the expected nineteen benchmark files")
+h.eq(#files, 20, "bench/ contains the expected twenty benchmark files")
 
 for _, path in ipairs(files) do
   local base = path:match("([^/\\]+)$") or path
@@ -381,6 +390,18 @@ for _, path in ipairs(files) do
         base .. ": each string-buffer driver records one root loop trace")
       h.eq(traces, 6,
         base .. ": the string-buffer drivers record three root loops and three side traces")
+    end
+    if base == "fmt.lua" then
+      -- One root loop trace per driver (integer, string and character
+      -- conversions) plus one side trace per driver for the outer rounds loop,
+      -- so the trace total is six. A specifier that stopped being recorded
+      -- (e.g. `%08d`/`%x` falling back to an interpreted call, or `%q` becoming
+      -- a plain IR_BUFPUT of a constant) or a driver that stopped being traced
+      -- changes one of the two counts even when the checksum still passes.
+      h.eq(jv.loop_roots(out, "fmt.lua:"), 3,
+        base .. ": each string.format conversion driver records one root loop trace")
+      h.eq(traces, 6,
+        base .. ": the format conversion drivers record three root loops and three side traces")
     end
     if base == "ffi.lua" then
       -- struct_sum records a store and a load loop, memcpy a fill and a copy
