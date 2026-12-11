@@ -105,7 +105,8 @@ jobs:
           CONSECUTIVE_FAILURES=0
           ITER_TIMEOUT="25m"
 
-          PROMPT="Read AGENTS.md (if present), TASKS.md, BENCH_LOG.md (if present), and recent git log (-n 5 --oneline). Pick the next unchecked task in TASKS.md. Make one small, well-scoped change for LuaJIT optimization, unit tests, or regression tests. Run ./check.sh before finishing; do not mark a task [x] unless ./check.sh exits 0. Update TASKS.md and BENCH_LOG.md/notes as needed, then commit your changes with a clear message."
+          #PROMPT="Read AGENTS.md (if present), TASKS.md, BENCH_LOG.md (if present), and recent git log (-n 5 --oneline). Pick the next unchecked task in TASKS.md. Make one small, well-scoped change for LuaJIT optimization, unit tests, or regression tests. Run ./check.sh before finishing; do not mark a task [x] unless ./check.sh exits 0. Update TASKS.md and BENCH_LOG.md/notes as needed, then commit your changes with a clear message."
+          PROMPT="Follow AGENTS.md strictly. Read TASKS.md, the tail of BENCH_LOG.md, and git log -n 5 --oneline. Pick ONE unchecked optimization task in TASKS.md and implement a real, measurable speedup in src/ (plus a single regression test in test/regression/ if needed). Do NOT do test-only, benchmark-only, or planning-only commits, and do NOT modify AGENTS.md. Verify improvement via same-runner A/B benchmarking against baseline HEAD and deterministic -jv/-jdump metrics, run ./check.sh (must exit 0), update TASKS.md and BENCH_LOG.md concisely, and git commit locally."
 
           while [ "$ITER" -lt "$MAX_ITERATIONS" ]; do
             if [ -f TASKS.md ] && ! grep -qE '^\s*[-*]\s*\[ \]' TASKS.md; then
