@@ -24,9 +24,11 @@
 --   * the iteration family records two build-loop traces plus one root loop
 --     trace per driver (pairs/ipairs/next), so a driver that stopped being
 --     traced cannot hide behind a side trace,
---   * the call family records one root loop trace each for its vararg and
---     pcall drivers and one tail-recursion root trace for its tail-call
---     driver, so none of the three call paths can silently become interpreted,
+--   * the call family records one root loop trace each for its vararg, pcall,
+--     assert and xpcall drivers and one tail-recursion root trace for its
+--     tail-call driver, plus a side trace for each nested driver's outer
+--     rounds loop, so none of the five call paths can silently become
+--     interpreted,
 --   * the closure family records a root loop trace for its upvalue counter,
 --     for the array builder and for its Lua-iterator for-in, so the closure
 --     body and the generic-for call path cannot silently become interpreted,
@@ -117,9 +119,11 @@ local EXPECTED = {
   ["buffer/get"] = "412000000",
   ["buffer/put"] = "26178776000",
   ["buffer/putf"] = "3608759000",
+  ["call/assert"] = "6480032400000",
   ["call/pcall"] = "23520016800000",
   ["call/tailcall"] = "8640007200000",
   ["call/vararg"] = "46080144000000",
+  ["call/xpcall"] = "84000000",
   ["closure/iterator"] = "17280014400000",
   ["closure/upvalue"] = "24000000",
   ["conv/tonumber"] = "450001500000",
@@ -184,7 +188,7 @@ local FILES = {
   ["algorithms.lua"] = { benchmarks = 6, trace_limit = 92 },
   ["bit.lua"] = { benchmarks = 3, trace_limit = 8 },
   ["buffer.lua"] = { benchmarks = 3, trace_limit = 8 },
-  ["call.lua"] = { benchmarks = 3, trace_limit = 12 },
+  ["call.lua"] = { benchmarks = 5, trace_limit = 14 },
   ["closure.lua"] = { benchmarks = 2, trace_limit = 12 },
   ["conv.lua"] = { benchmarks = 2, trace_limit = 8 },
   ["coroutine.lua"] = { benchmarks = 2, trace_limit = 20 },
@@ -329,14 +333,23 @@ for _, path in ipairs(files) do
         base .. ": the string case/order drivers record exactly three traces")
     end
     if base == "call.lua" then
-      -- The vararg and pcall drivers record one root loop trace each; the
-      -- tail-call driver has no loop at all and records a tail-recursion root
-      -- trace instead (BC_CALLT). Counting both kinds pins that all three call
-      -- paths are still compiled rather than interpreted.
-      h.eq(jv.loop_roots(out, "call.lua:"), 2,
-        base .. ": the vararg and pcall drivers record root loop traces")
+      -- The vararg, pcall, assert and xpcall drivers record one root loop
+      -- trace each; the tail-call driver has no loop at all and records a
+      -- tail-recursion root trace instead (BC_CALLT). Counting both kinds
+      -- pins that all five call paths are still compiled rather than
+      -- interpreted. Each driver's outer rounds loop exits once per round and
+      -- records as a side trace, so the exact total of ten catches a driver
+      -- that stopped being traced or started needing another trace even when
+      -- the checksum still passes. The xpcall driver calls a C fast function
+      -- (bit.band) on purpose: a Lua callee called this often can itself
+      -- become a trace start inside xpcall's cpcall frame and abort with
+      -- "NYI: return to lower frame" (see BENCH_LOG.md).
+      h.eq(jv.loop_roots(out, "call.lua:"), 4,
+        base .. ": the vararg, pcall, assert and xpcall drivers record root loop traces")
       h.eq(jv.tail_roots(out, "call.lua:"), 1,
         base .. ": the tail-call driver records a tail-recursion root trace")
+      h.eq(traces, 10,
+        base .. ": the call drivers record four root loops, one tail root and five side traces")
     end
     if base == "bit.lua" then
       -- One root loop trace per driver (n-ary folds, shifts/rotates,

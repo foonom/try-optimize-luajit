@@ -4754,3 +4754,166 @@ Timed runs per benchmark: 5 (median).
 ### Abort reasons (`-jv`, one run per file)
 
 No aborted trace recordings.
+
+## Call-boundary extension: assert pass-through and xpcall (Phase 23)
+
+The call family (Phase 7) already timed vararg forwarding (`recff_select`),
+`pcall` (`recff_pcall`) and a tail call (`BC_CALLT`), but two recorded
+call-boundary fast functions in `src/lj_ffrecord.c` were still untimed and
+trace-unchecked:
+
+* `recff_assert` is the one recorded call whose result is pure argument
+  pass-through: it keeps every argument (`rd->nres = J->maxslot`), so a
+  compiled loop holds only the upstream value guards and the call itself
+  disappears. A lowering that dropped arguments, or a rewrite that stopped
+  calling `assert` at all, could not be seen by any existing benchmark.
+* `recff_xpcall` is a second protected-call recorder. Unlike `recff_pcall` it
+  swaps the function and traceback handler on the stack and records the
+  pending call through `lj_vm_cpcall`, so a pcall-only benchmark says nothing
+  about it.
+
+### New workloads in `bench/lib/call.lua` and `bench/call.lua`
+
+| Benchmark | Shape | Checksum |
+| --- | --- | ---: |
+| `call/assert` | 12 x 600000 `local a,b,c = assert(i, i + 1, i + 2)`, all three summed | 6480032400000 |
+| `call/xpcall` | 12 x 2000000 `xpcall(bit.band, handler, i, 7)`, result summed | 84000000 |
+
+Both are flat `rounds` x `n` loops like the rest of the family and sit in the
+usual 15-21 ms band on this host. Checksums are exact closed forms:
+
+* `assert`: each step adds `i + (i + 1) + (i + 2) = 3i + 3`, so the total is
+  `rounds * (3 * n(n + 1) / 2 + 3n) = rounds * 3 * n * (n + 3) / 2`.
+* `xpcall`: each step adds `i & 7`. Eight consecutive values sum to 28, so
+  with `q, r = n // 8, n % 8` a round is `28q + r(r + 1)/2`. The benchmark's
+  `n = 2000000` is a multiple of eight, giving `12 * 250000 * 28 = 84000000`.
+
+Neither driver can be constant-folded: `assert_sum` sums three distinct
+values, and `xpcall_sum` accumulates `bit.band` results. The regression test
+also swaps the exposed `M.xpcall_work` / `M.xpcall_handler` and the global
+`assert`, which proves the calls really happen even where the checksum is
+rewrite-invariant.
+
+### `-jdump=i` evidence
+
+`assert` (colors stripped):
+
+```
+> p64 HREFK  "assert" @21
+> fun EQ     assert
+  int ADDOV  ... +1
+  int ADDOV  ... +2
+  num ADD    ...           <- no CALL: the three arguments pass through
+```
+
+`xpcall`:
+
+```
+> p64 HREFK  "xpcall" @63
+> fun EQ     xpcall
+> p64 HREFK  "bit" @40
+> tab HLOAD  ...
+> p64 HREFK  "band" @12
+> fun EQ     bit.band
+  int BAND   ... +7        <- callee lowered inside the protected trace
+```
+
+So the fast-function identity guards are present exactly as for pcall, and
+the assert call leaves no call instruction behind.
+
+### A Lua callee for xpcall aborts; a C callee does not
+
+The first implementation wrapped a Lua callee (`function inc(x) return x + 7
+end`), which is the natural analogue of the pcall driver. It is not usable in
+the health gate: the recorder occasionally starts a trace at the hot Lua
+callee's own return, inside xpcall's `lj_vm_cpcall` frame, and aborts with
+`NYI: return to lower frame`:
+
+| Shape | Callee | Fresh `-jv` processes | Aborts |
+| --- | --- | ---: | ---: |
+| `rounds` x `n` | Lua | 100 | 3 (`NYI: return to lower frame`) |
+| flat single loop | Lua | 200 | 5 (`NYI: return to lower frame`) |
+| `rounds` x `n` | `bit.band` | 300 | 0 |
+| flat single loop | `bit.band` | 200 | 0 |
+
+A C fast-function callee keeps the recorder on the loop trace (the callee is
+lowered to `IR_BAND` inside it), so the benchmark uses `bit.band` and keeps
+the family's `rounds` x `n` shape. This is a documented property of the
+recorder, not a weakened gate: `call.lua` still requires zero aborted
+recordings, and the xpcall *error* path (unwind out of the protected call)
+remains untraceable, like pcall's, so it is not benchmarked.
+
+### Trace shape: 10 traces / 4 root loops / 1 tail root / zero aborts
+
+Each of the vararg, pcall, assert and xpcall drivers records one root loop
+trace (the inner `1..n` loop) and one side trace for the outer `rounds` loop;
+the tail-call driver records a tail-recursion root trace and one side trace.
+That is exactly 10 traces in 100/100 fresh processes (and a separate
+300-process count sample), with no abort lines, so no allowlist entry is
+needed and the gate pins the exact shape.
+
+### New coverage in `test/regression/tests/test_call.lua` (29 -> 53 assertions)
+
+* Zero-round and zero-iteration edges for both new drivers.
+* The two closed forms on a `rounds = 0..5` x `n = 0..40` grid.
+* Direct `assert` semantics: `select('#', assert(7, 8, 9)) == 3` pins the
+  pass-through arity the workload depends on.
+* A counting global `assert` wrapper observes exactly one call per iteration
+  and three arguments per call (30 for 2 x 5 x 3), which catches the
+  direct-arithmetic rewrite whose checksum is identical.
+* `xpcall` semantics: swapping the callee for a raising function must not
+  escape (`pcall(call.xpcall_sum, ...)` stays true and the sum becomes 0), the
+  handler must receive the `"kaboom"` message, a fixed-return callee must be
+  used (140 for 2 x 10 x 7), and restoring the pair restores the result.
+* JIT/interpreter parity at 5 x 3000 for both, and `assert_traced` for all
+  five drivers.
+
+Mutation checks (all reverted):
+
+| Mutation | Caught by |
+| --- | --- |
+| `local a, b, c = assert(...)` -> `local a = assert(...)` | grid and `assert_sum(2, 5) = 120` (the `b`/`c` are nil) |
+| `xpcall(f, h, i, 7)` -> direct `f(i, 7)` | "a raising callee does not escape xpcall_sum" |
+| `M.xpcall_work = bit.band` -> `bit.bxor` | xpcall grid (195 mismatches over the 0..5 x 0..40 grid) |
+
+### Gate changes
+
+`test/regression/tests/test_bench_suite.lua` pins the two checksums, expects
+**five** `call.lua` benchmarks, keeps a trace ceiling of 14, and adds an exact
+"4 root loops + 1 tail-recursion root + 10 traces" assertion (230 -> 233
+assertions). Both gate mutations were checked: a wrong `call/xpcall` checksum
+fails "every benchmark checksum passed", and dropping its `b.run` fails
+"reports every expected benchmark". `./check.sh` passes: 34 regression files
+/ 1644 assertions, unit suite 101, external corpus 505/508.
+
+### Host note
+
+This host still reproduces the Phase 13-22 hardware mismatch relative to the
+old baseline machine, so the appended report is filtered to `call.lua`. Three
+filtered 5-sample reports: `call/assert` 17.65/17.68/17.67 ms and
+`call/xpcall` 20.18/20.17/20.20 ms. Checksums and trace counts are
+host-independent and are what the gate enforces.
+
+## Benchmark results (2026-12-11T00:26:04Z)
+
+LuaJIT: `LuaJIT 2.1.1796947916 -- Copyright (C) 2005-2026 Mike Pall. https://luajit.org/`
+
+Timed runs per benchmark: 5 (median).
+
+| Benchmark | Median (ms) | Checksum |
+| --- | ---: | ---: |
+| call/assert | 17.669 | 6480032400000 |
+| call/pcall | 14.666 | 23520016800000 |
+| call/tailcall | 14.925 | 8640007200000 |
+| call/vararg | 18.348 | 46080144000000 |
+| call/xpcall | 20.178 | 84000000 |
+
+### JIT trace diagnostics (`-jv`, one run per file)
+
+| File | Traces | Aborts |
+| --- | ---: | ---: |
+| call.lua | 10 | 0 |
+
+### Abort reasons (`-jv`, one run per file)
+
+No aborted trace recordings.
