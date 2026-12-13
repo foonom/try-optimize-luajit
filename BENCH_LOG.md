@@ -7085,3 +7085,92 @@ traces / 0 aborts for `ffi.lua` before and after. One full-suite run reported
 `buffer.lua`'s known intermittent "error thrown or hook called during
 recording" abort at `buffer.lua:107` (the `putf` workload, untouched by this
 fold); it did not reproduce in 12 re-runs on either binary.
+
+## Phase 41: SSE2 `math.ldexp()` for Integer Exponents (2026-12-13)
+
+### Problem
+
+`math.ldexp(m, e)` is recorded as `IR_LDEXP`, and the x86 assembler lowered it
+with the x87 sequence `FILD` (exponent) + `FLD` (mantissa) + `FSCALE` +
+`FSTP st1` + `FSTP [stack]` + `MOVSD`, because `FSCALE` handles the whole
+int32 exponent range. That is short, but it is a long-latency x87 chain (and
+round-trips the result through a stack slot) for the overwhelmingly common
+case of an exponent that is already a narrowed integer, like the
+`math.ldexp(1.5, i % 10)` loop in `bench/lib/math.lua`. `math/ldexp` was the
+slowest functional row of the suite (42.5 ms).
+
+### Change
+
+`src/lj_asm_x86.h:asm_ldexp` now pattern-matches the fused
+`IR_CONV(num.int)` exponent (the same predicate `asm_x87load` already uses,
+`LJ_64` only) and emits a fast path that builds the scaling factor in an FPR
+instead of the x87 stack:
+
+* `mov t, [exp]` / `add t, 1022` / `cmp t, 2045` / `ja slow` / `add t, 1`
+  (wrap-safe unsigned range check for `-1022 <= e <= 1023`);
+* `shl t, 52` / `movq xf, t` (the bit pattern of `2^e`) / `mulsd dest, xf`.
+
+The existing x87 sequence is kept verbatim as the out-of-line slow path, so
+exponents outside `[-1022, 1023]` (subnormal results, overflow to infinity)
+still get `FSCALE`'s exact full-range behaviour. Multiplying by an exact power
+of two is the same operation as `ldexp()` inside the normal double range, and
+both paths round once, so results are bit-identical. No IR, recorder or other
+architecture changes: targets without the pattern keep the portable path.
+
+### Verification
+
+New `test/regression/tests/test_ldexp.lua` (155 assertions):
+
+* interpreter (`jit.off`) vs compiled-trace parity, compared bit for bit
+  (explicit `-0` and NaN handling), for exponent shapes that stay in range
+  (`i % 2000 - 1000`), cross both limits (`i % 4000 - 2000`), alternate in and
+  out of range, cover the int32 extremes (`bit.band(...) - 0x40000000`), stay
+  far out of range and use a table-loaded integer exponent;
+* mantissas on every edge: normals, subnormals, `0`, `-0`, `±inf`, NaN,
+  `DBL_MAX`, `2^-1074`, `2^1023`;
+* fractional exponents keep the x87 truncation path and still agree;
+* `jit.util.tracemc` pins the `66 REX.W 0F 6E … F2 0F 59` (MOVQ+MULSD) fast
+  path in every `IR_LDEXP` trace and pins that the `FSCALE` fallback bytes are
+  still emitted.
+
+Mutation checks confirmed the test bites: an off-by-one in the exponent bias
+fails the in-range parity assertion (155 -> failure), and disabling the fast
+path fails the mcode assertion. A separate scratch harness compared 286,203
+`(mantissa, exponent)` pairs across `[-4000, 4000]`, the int32 limits and
+subnormal/overflow boundaries: 0 mismatches, and NaN payloads are preserved.
+`./check.sh` passes: **44 regression files / 5,393 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+### Same-runner A/B
+
+Three interleaved `bench/run_bench.sh math.lua` rounds, `RUNS=7`, baseline
+HEAD vs this build, medians of the three round medians:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| math/ldexp | 42.48 | 12.48 | **-70.6%** |
+| math/sqrt | 21.49 | 21.51 | +0.1% |
+| math/round | 16.71 | 16.65 | -0.4% |
+| math/pow | 16.34 | 16.39 | +0.3% |
+| math/clamp | 15.65 | 15.66 | +0.1% |
+| math/random | 13.48 | 13.46 | +0.1% |
+
+`math/ldexp`'s checksum is unchanged (`920700000`): 6M iterations go from
+7.08 ns to 2.08 ns each, which is exactly the cost of the remaining
+`i % 10` + add, i.e. the `ldexp` itself is now free. A full-suite `RUNS=5`
+baseline/modified pair in the same session has identical checksums for all
+103 rows (total 1722.1 -> 1690.3 ms, -1.8%), no row above +1.8% (noise), and
+the two apparent non-ldexp deltas did not reproduce in the focused rerun
+(`refl/getmetatable` -0.3%, `pattern/gsub` -1.3%).
+
+### Deterministic metrics
+
+The `bench/lib/math.lua` `ldexp_sum` loop trace is unchanged in IR (32
+instructions) and grows in total mcode (366 -> 465 bytes) because the rarely
+taken x87 sequence is now out of line; the common path drops from 16 executed
+instructions (with `FSCALE` plus a store-forwarded reload) to 21 shorter-latency
+ones with no x87 traffic. `-jv` reports 6 traces / 0 aborts for `math.lua`
+before and after. One full-suite run reported `buffer.lua`'s documented
+intermittent "error thrown or hook called during recording" abort at
+`buffer.lua:108` (the `putf` workload, untouched by this change); it did not
+reproduce in 80 isolated `-jv bench/buffer.lua` runs on either binary.

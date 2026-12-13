@@ -2036,6 +2036,49 @@ static void asm_ldexp(ASMState *as, IRIns *ir)
 {
   int32_t ofs = sps_scale(ir->s);  /* Use spill slot or temp slots. */
   Reg dest = ir->r;
+#if LJ_64
+  IRIns *irc = IR(ir->op2);
+  if (irc->o == IR_CONV && irc->op2 == IRCONV_NUM_INT && !ra_used(irc) &&
+      !irref_isk(irc->op1) && mayfuse(as, irc->op1)) {
+    /* The exponent is a narrowed integer, so the scaling factor is a power
+    ** of two that can be synthesized directly in an FPR: multiply by 2^e
+    ** with a single MULSD instead of dragging both operands through the slow
+    ** x87 stack (FILD/FSCALE/FSTP plus a memory round trip for the result).
+    ** Multiplying by an exact power of two is the same operation as ldexp(),
+    ** as long as the result stays in the normal double range, i.e. while
+    ** -1022 <= e <= 1023. Anything else branches to the x87 sequence below,
+    ** which handles the full int32 exponent range (including the subnormal
+    ** and overflow results).
+    */
+    int32_t eofs = ra_spill(as, IR(irc->op1));  /* int32_t exponent operand */
+    Reg xf, rt;
+    MCLabel l_slow, l_end;
+    dest = ra_dest(as, ir, RSET_FPR);
+    xf = ra_scratch(as, rset_exclude(RSET_FPR, dest));
+    rt = ra_scratch(as, RSET_GPR);
+    l_end = emit_label(as);
+    /* Slow path: the generic x87 sequence. */
+    emit_rmro(as, XO_MOVSD, dest, RID_ESP, ofs);
+    emit_rmro(as, XO_FSTPq, XOg_FSTPq, RID_ESP, ofs);
+    emit_x87op(as, XI_FPOP1);
+    emit_x87op(as, XI_FSCALE);
+    asm_x87load(as, ir->op1);
+    asm_x87load(as, ir->op2);
+    l_slow = emit_label(as);
+    emit_jmp(as, l_end);  /* Skip the x87 sequence on the fast path. */
+    /* Fast path. Check for 0 <= e + 1022 <= 2045 (unsigned compare). */
+    emit_rr(as, XO_MULSD, dest, xf);
+    emit_rr(as, XO_MOVD, xf|REX_64, rt);  /* Really MOVQ. */
+    emit_shifti(as, XOg_SHL|REX_64, rt, 52);  /* Bits of 2^(e+1023). */
+    emit_gmrmi(as, XG_ARITHi(XOg_ADD), rt, 1);
+    emit_sjcc(as, CC_NBE, l_slow);
+    emit_gmrmi(as, XG_ARITHi(XOg_CMP), rt, 2045);
+    emit_gmrmi(as, XG_ARITHi(XOg_ADD), rt, 1022);
+    emit_rmro(as, XO_MOV, rt, RID_ESP, eofs);
+    ra_left(as, dest, ir->op1);
+    return;
+  }
+#endif
   if (ra_hasreg(dest)) {
     ra_free(as, dest);
     ra_modified(as, dest);
