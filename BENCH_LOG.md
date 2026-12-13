@@ -7174,3 +7174,101 @@ before and after. One full-suite run reported `buffer.lua`'s documented
 intermittent "error thrown or hook called during recording" abort at
 `buffer.lua:108` (the `putf` workload, untouched by this change); it did not
 reproduce in 80 isolated `-jv bench/buffer.lua` runs on either binary.
+
+## Phase 42: Recycle Swept Short-String Blocks (2026-12-13)
+
+### Problem
+
+Interning makes short strings very short-lived: every `tostring()` result, every
+`..` and every `string.format` output is a fresh interned block that the next
+GC sweep hands straight back to the allocator. gprof over the whole suite
+already showed this traffic as the two largest self-time items (`lj_str_new`
+18.8% of 3.0M calls, `gc_sweepstr` 3.6% of 4.16M calls), plus 2.9% in
+`lj_alloc_malloc`. Counting allocator calls in an instrumented tree gives the
+size of the round-trip per bench run: `conv.lua` 1.44M, `fmt.lua` 481K,
+`string.lua` 418K, `pattern.lua` 329K, `buffer.lua` 1.14M.
+
+### Change
+
+`src/lj_str.c` now keeps a bounded short-string arena per global state:
+
+* `lj_str_alloc` takes its block from a per-size-class free list, else bump
+  allocates it from an arena chunk (`LJ_STRCHUNK_SIZE` 8KB, at most
+  `LJ_STRPOOL_MAXBYTES / LJ_STRCHUNK_SIZE` = 32 chunks, 256KB per state). Only
+  blocks below 128 bytes (32 four-byte classes, i.e. payloads up to 103 bytes)
+  are pooled; longer strings keep the plain allocator path.
+* `lj_str_free` pushes the swept block onto its class free list when the block
+  belongs to one of the arena chunks, using the block header itself as the
+  link. Blocks outside the arena (`cls >= LJ_STRPOOL_N`, or short strings
+  allocated after the arena cap was reached) still go to `lj_mem_free`.
+* Both paths keep `gc.total` in step with the allocator path: the block is
+  added when it is handed out and subtracted when it is recycled, so gc
+  pacing, `collectgarbage("count")` and the `gc.total == sizeof(GG_State)`
+  close assertion are unchanged.
+* `src/lj_obj.h` holds the pool in new fields at the tail of `global_State`,
+  so no existing field offset moves. `src/lj_gc.c` releases the arena chunks
+  in `lj_gc_freeall`, after the last string chain has been swept.
+
+### Verification
+
+New `test/regression/tests/test_strpool.lua` (1530 assertions): exact contents,
+length, `sub` boundaries and empty tail for rebuilt strings of every length
+0..100 plus 127/128/129/255/256/1000/4096 across four collect cycles,
+interning identity for equal bytes and distinctness for different bytes, table
+key lookups after recycling, `concat`/`format`/`rep` results, churn memory
+accounting, and interpreter vs JIT parity. `./check.sh` passes: **45 regression
+files**, unit suite 101, external corpus 505/508 (3 known failures).
+
+### Deterministic metrics
+
+IR and recorded code are untouched (this is an allocation change, not a JIT
+one): `-jdump=i` IR bodies are identical for `pattern`, `fmt`, `buffer`,
+`table`, `iter`, `string` and `conv`, and `-jv` reports the same 14/6/21 traces
+with 0 aborts for `pattern.lua`/`fmt.lua`/`buffer.lua` as HEAD.
+
+Allocator calls per bench run (same tree, `lj_alloc_malloc` counter, HEAD
+behaviour vs this build):
+
+| Bench | malloc calls HEAD | this build | Delta |
+| --- | ---: | ---: | ---: |
+| conv.lua | 1,440,977 | 421 | -99.97% |
+| fmt.lua | 480,839 | 405 | -99.9% |
+| pattern.lua | 328,670 | 10,462 | -96.8% |
+| string.lua | 418,240 | 49,355 | -88.2% |
+| table.lua | 3,547 | 1,225 | -65.5% |
+| buffer.lua | 1,142,271 | 821,823 | -28.0% |
+
+### Same-runner A/B
+
+Three interleaved full-suite rounds, `RUNS=5`, baseline HEAD vs this build,
+both binaries built from the same directory (medians of the three round
+medians), notable rows:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| ffi/memcpy | 24.89 | 18.17 | -27.0% |
+| bit64/tohex | 21.00 | 17.57 | -16.3% |
+| buffer/codec | 18.98 | 16.21 | -14.6% |
+| fmt/int | 20.00 | 17.08 | -14.6% |
+| bit/hex | 18.53 | 15.97 | -13.8% |
+| pattern/match | 12.90 | 11.19 | -13.3% |
+| buffer/reserve | 28.74 | 25.49 | -11.3% |
+| conv/tostring | 17.38 | 15.45 | -11.1% |
+| conv/tonumber | 20.11 | 18.05 | -10.2% |
+| conv/tostring_kinds | 12.43 | 11.58 | -6.8% |
+| string/concat | 17.48 | 16.52 | -5.5% |
+| string/format | 16.64 | 16.08 | -3.4% |
+| iter/next | 16.39 | 16.94 | +3.3% |
+| numeric/int_sum | 17.09 | 17.46 | +2.2% |
+| **total (103 rows)** | **2078.9** | **2046.0** | **-1.58%** |
+
+Every checksum is unchanged. The win is concentrated on the string-interning
+rows; the remaining rows move by less than 3%, which is the suite's heap-layout
+sensitivity: identical builds of the same source in a different directory move
+`math/random` by 12%, and a control build with the pool code compiled but the
+old `lj_mem_*` calls shows the same `math/random` shift, so those sub-3% rows
+are not attributable to the pooling mechanism. The trace-clean gate in
+`test/regression/tests/test_bench_suite.lua` also pins the recording state: the
+first arena chunk size tried (32KB) made `oop.lua`'s `__add` entry trace start
+before its call-site loop and abort with `NYI: return to lower frame`; 8KB
+chunks (the shipped size) pass 16/16 isolated runs and the full gate.

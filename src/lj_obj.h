@@ -631,6 +631,14 @@ typedef struct StrInternState {
   LJ_ALIGN(8) uint64_t seed;	/* Random string seed. */
 } StrInternState;
 
+/* Number of short-string size classes in the block recycling pool. String
+** blocks are 4-byte granulated, so class N holds blocks of 4*N bytes.
+*/
+#define LJ_STRPOOL_N		32
+#define LJ_STRPOOL_MAXBYTES	262144	/* Bytes retained per global state. */
+#define LJ_STRCHUNK_SIZE	8192	/* Arena chunk size. */
+#define LJ_STRCHUNK_MAX		(LJ_STRPOOL_MAXBYTES / LJ_STRCHUNK_SIZE)
+
 /* Global state, shared by all threads of a Lua universe. */
 typedef struct global_State {
   lua_Alloc allocf;	/* Memory allocator. */
@@ -662,6 +670,11 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
+  void *strpool[LJ_STRPOOL_N];	/* Recycled short-string block free lists. */
+  char *strbump;		/* Next free byte in the current arena chunk. */
+  char *strend;			/* End of the current arena chunk. */
+  char *strchunks[LJ_STRCHUNK_MAX];  /* Arena chunks, released at close. */
+  uint8_t strnchunks;		/* Number of arena chunks in use. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)
