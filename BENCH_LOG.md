@@ -7014,3 +7014,74 @@ does not escape.
 
 `./check.sh` passes: **42 regression files / 5,102 assertions**, unit suite
 101, external corpus 505/508 (3 known failures).
+
+## Phase 40: Fold `#` of `ffi.string()` / `buffer:get()` Strings (2026-12-13)
+
+`src/lj_opt_fold.c`: new `FLOAD XSNEW str.len` fold. `IR_XSNEW` is the string
+built from an external pointer range (`ffi.string(ptr, len)` and the buffer
+read path `buffer:get()` / `buffer:tostring()`), and `lj_str_new()` always
+stores exactly the requested length, so the length load is the length operand.
+`ffi.string(ptr)` without a length passes the `strlen()` result, which is
+pointer-typed and deliberately does not match the fold.
+
+`ffi/string` observes the window with `t:byte(1)`/`byte(-1)`, so the
+allocation stays and only the load and its length-derived index guards fold
+away. When the string is otherwise dead and the length is an in-range
+constant (`0 <= len < LJ_MAX_STR`) `lj_str_new()` cannot raise, so DCE drops
+the whole allocation; the length-only loop below then allocates nothing.
+
+Correctness detail: an out-of-range *runtime* length must still raise
+`"string length overflow"`. Folding the length without keeping the allocation
+would silently return it, so the fold emits `IR_USE` of the XSNEW for every
+non-provably-safe length. The probe below is a compiled trace warmed with
+`len = 4` and then called with `0x7fffffff`; HEAD raises, and this build still
+raises.
+
+### Verification
+
+New `test/regression/tests/test_xsnew_len.lua` (35 assertions):
+
+* byte models for `ffi.string(buf + off, len)` over a grid of offsets and
+  lengths crossing the 12/16/32-byte intern compare thresholds, plus the
+  first/last byte;
+* `ffi.string(ptr)` (strlen) with the NUL position moving each iteration: the
+  runtime length is preserved, JIT and interpreter agree;
+* length-only and content-observed hot loops, `buffer:get(n)` clamping and
+  zero-size reads, and a full buffer-drain loop, all JIT/interpreter parity;
+* `pcall` of an already-compiled loop with `len = 0x7fffffff` and
+  `len = LJ_MAX_STR`; both must still raise;
+* `jit.util.traceir` pins zero `FLOAD str.len` in the ffi and buffer traces,
+  the XSNEW staying alive for a runtime length, and the dead allocation being
+  elided for the constant length. Against the baseline binary the baseline
+  keeps two `str.len` loads, so the structural assertion fails there.
+
+`./check.sh` passes: **43 regression files / 5,238 assertions**, unit suite
+OK, external corpus 505/508 (3 known failures).
+
+### Same-runner A/B
+
+Three interleaved `bench/run_bench.sh ffi.lua buffer.lua` rounds, `RUNS=7`,
+baseline HEAD vs this build, medians:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| ffi/string | 18.579 | 18.386 | -1.0% |
+| buffer/get | 30.252 | 30.236 | -0.1% |
+
+The shipped `ffi/string` workload keeps the window alive with `byte()`, so its
+runtime is allocation-bound and the fold is neutral there. The allocation
+elision shows up in a length-only loop (20M iterations,
+`#ffi.string(buf + i % 16, 16)`): 203.1 ms -> 187.1 ms median, **-7.9%**.
+
+A full-suite `RUNS=5` baseline/modified pair in the same session has identical
+checksums for all 127 benchmark rows and no slowdown above +3%; the touched
+rows move within noise (`ffi/string` 17.892 -> 18.170, `buffer/get` 30.513 ->
+30.153, `buffer/set` -3.1%, `buffer/reserve` -3.3%).
+
+Deterministic metrics for the `bench/ffi.lua` `string_rounds` loop trace
+(trace 13): **76 -> 62 IR instructions** (`FLOAD str.len` 2 -> 0) and
+**749 -> 669 bytes of mcode** (medians of three dumps). `-jv` reports 25
+traces / 0 aborts for `ffi.lua` before and after. One full-suite run reported
+`buffer.lua`'s known intermittent "error thrown or hook called during
+recording" abort at `buffer.lua:107` (the `putf` workload, untouched by this
+fold); it did not reproduce in 12 re-runs on either binary.
