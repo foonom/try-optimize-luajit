@@ -134,8 +134,7 @@ jobs:
             touch "$MARKER_FILE"
 
             set +e
-            timeout --signal=TERM --kill-after=30s "$ITER_TIMEOUT" \
-              opencode run --standalone --auto --archived --print-logs "$PROMPT" </dev/null 2>&1 | tee "$LOG_FILE"
+            opencode run --standalone --auto --archived --print-logs "$PROMPT" </dev/null 2>&1 | tee "$LOG_FILE"
             RC=${PIPESTATUS[0]}
             set -e
 
