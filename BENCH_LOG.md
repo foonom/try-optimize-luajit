@@ -7371,3 +7371,92 @@ looked slower in the full run (`call/pcall`, `algorithms/comparator_sort`,
 +-1.6%, i.e. noise. The win is concentrated on the two integer
 `table.concat` rows and on `conv/tostring_kinds`, which mixes integral and
 non-integral values through `tostring`.
+
+## Phase 44: Fast Path for Multiples of 1/8 in Number Formatting (2026-12-13)
+
+### Problem
+
+Phase 43 gave integral doubles a direct `lj_strfmt_wint()` path in
+`lj_strfmt_wfnum()`, but every non-integral value still ran the generic
+pipeline: `nd_mul2k()` / `nd_div2k()` build up to 64 base-1e9 digits, `%g` then
+decides between the `%f` and `%e` layouts, rounds with `nd_round()` and strips
+trailing zeroes. `table/concat_num` (60 rounds x 20000 elements of `i + 0.5`)
+is exactly that case, at ~35.8 ns per number the slowest `table.concat` row of
+the suite (43.0 ms).
+
+### Change
+
+`src/lj_strfmt_num.c`: after the integral fast-path test in
+`lj_strfmt_wfnum()`, a second round-trip test scales by 8 and proves
+`n == k / 8`: multiplying by a power of two is exact, so `(lua_Number)k8 ==
+n * 8` holds iff `n` really is that multiple, and fractional values, NaN,
+infinities, -0.0 and values outside int32_t after scaling all fail it (the
+sign test keeps -0.0 on the generic path, which prints "-0").
+
+The out-of-line `strfmt_wfrac8()` then writes the result directly: sign, the
+integer digits through `lj_strfmt_wint()`, and the fraction from
+`(k & 7) * 125` as three decimal digits with the trailing zeroes stripped, as
+`%g` does. The identity `k/8 == k*125/1000` is exact (1/8 is 0.125 in binary),
+so the digits need neither generation nor rounding. In int32_t range the value
+has at most 9 integer plus 3 fraction digits, comfortably inside the 14
+significant digits of `STRFMT_G14`, so the `%g` form never rounds and never
+switches to exponential notation. Everything else is untouched: the fast path
+only fires for the exact `tostring()` format (`sf == STRFMT_G14`), and
+`strfmt_wfrac8()` is `LJ_NOINLINE` so the integral fast path stays compact.
+
+### Verification
+
+`test/regression/tests/test_numfrac.lua` (126 assertions) checks all eight
+residues of `k` on both sides of zero, the boundaries `k = +-2147483647/8`
+(268435455.875) and just outside them, a dense `k = -4000..4000` sweep
+against a model built from integer arithmetic only, `%.14g`/`%s`/`..`/
+`table.concat` parity, and interpreter-vs-JIT parity of a hot loop.
+
+A 5,386,240-line corpus (each line: `tostring`, `%.14g`, `%s`, and the length
+of `"x" .. v`) is byte-identical to HEAD. It covers every multiple of 1/8 in
++-40000, every 977th multiple of 1/8 across the whole int32 range, the
+fast-path boundaries, non-multiples (`k/3`, `k/7`, `k/1024`), `0.1`, `1/3`,
+`1e-300`, `1e300`, `2^53`, +-inf, NaN, -0.0 and 900,000 random magnitudes.
+
+### Deterministic metrics
+
+`-jdump=i` IR bodies are identical to HEAD after masking heap addresses and
+hash slots (32/8/6/6 traces and 1543 IR instructions for `table`, `string`,
+`fmt`, `conv`), and `-jv` reports the same trace counts with 0 aborts. The win
+is entirely inside the C conversion, as expected for a C-call lowering.
+
+Marginal cost of `table.concat` (minimum of 7 runs, 60 rounds x 20000
+elements), same binary pair:
+
+| Element kind | HEAD | this build | Delta |
+| --- | ---: | ---: | ---: |
+| integral numbers (`i`) | 43.05 ms | 43.05 ms | 0% |
+| half-integers (`i + 0.5`) | 35.8 ns/number | 14.5 ns/number | -59.5% |
+
+### Same-runner A/B
+
+Five interleaved full-suite rounds (`RUNS=5`, three HEAD-first and two
+HEAD-last to cancel ordering effects), HEAD vs this build:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| table/concat_num | 42.97 | 17.40 | -59.5% |
+| table/concat_bounds | 18.09 | 18.08 | -0.3% |
+| table/concat_sepnum | 18.65 | 18.59 | -0.0% |
+| conv/tostring | 17.87 | 17.87 | +0.0% |
+| **total (103 rows)** | **2382.9** | **2364.4** | **-0.8%** |
+
+Every checksum is unchanged. The two rows that looked ~2% slower in an
+earlier HEAD-first-only series (`table/concat_bounds`,
+`table/concat_sepnum`) are ordering artifacts: a focused ABBA re-measure
+(6 runs each way) puts them at +0.07% and -0.3%, and they take the integer
+fast path, which does not execute any of the new code. `string/format`
+(`"%d:%s:%.2f"`) is the one reproducible layout side effect: +1.2%
+(19.50 -> 19.75 ms) with a byte-identical instruction stream, since `%.2f`
+does not enter the new path at all; row-to-row noise of this suite is
+documented at +-1.6% for the same binary. An inline (non-`LJ_NOINLINE`)
+variant of the same code was measured and rejected: it shifted the integral
+fast path and cost the integer `table.concat` rows ~3%.
+
+`./check.sh` passes: 47 regression files, the unit suite and the external
+corpus at 505/508 (3 known failures).
