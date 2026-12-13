@@ -7272,3 +7272,102 @@ are not attributable to the pooling mechanism. The trace-clean gate in
 first arena chunk size tried (32KB) made `oop.lua`'s `__add` entry trace start
 before its call-site loop and abort with `NYI: return to lower frame`; 8KB
 chunks (the shipped size) pass 16/16 isolated runs and the full gate.
+
+## Phase 43: Integral Fast Path for Number Formatting (2026-12-13)
+
+### Problem
+
+`luajit -jv` over the whole suite reports no `NYI` trace aborts left: the only
+callees that cannot be recorded are the C-implemented `table_sort`, the pattern
+matchers and the coroutine resume/yield pair, and the matchers already stitch
+their results back into the caller. An inline array fast path for `next()` was
+implemented in `recff_next` (increment + `tab.asize` bound + typed `ALOAD`
+instead of the `lj_tab_keyindex` + `lj_vm_next` pair) and measured, then
+rejected: it only covers pure array traversals, the hash half of `iter/next`
+then pays a trace exit per element (`iter/next` also needs a `tref_isnumber`
+guard, so no win was measurable).
+
+The real remaining cost was number-to-string. In this build `LJ_DUALNUM == 0`,
+so `tvisint()` is never true and *every* number is stored as a double. All the
+conversion paths -- `tostring()` (`lj_strfmt_num` / `lj_strfmt_putnum`),
+number concatenation (`lj_meta_cat`), `string.format("%s")` and `"%.14g"`
+(`lj_strfmt_putfnum`), `table.concat` (`lj_buf_puttab`) and `buffer:put` -- end
+up in `lj_strfmt_wfnum(STRFMT_G14, n)`, which always runs the full 14
+significant digit dtoa pipeline. A `table.concat` microbenchmark priced that at
+16.1 ns per integral element vs 3.9 ns for a 5-byte string element, i.e. the
+generic conversion was ~4x the copy it was joined with.
+
+### Change
+
+`src/lj_strfmt_num.c` fast-paths the top of `lj_strfmt_wfnum`:
+
+* only for `sf == STRFMT_G14`, the encoding shared by `tostring()`, `%s`,
+  `%.14g`, number concat and `lj_buf_puttab`;
+* `int32_t k = lj_num2int(n)` followed by the exact round-trip test
+  `(lua_Number)k == n`. That accepts exactly the doubles that are integral and
+  representable in `int32_t`, whose `%g`-14 rendering is the plain integer
+  digits, and rejects fractional values, NaN, `+-inf` and everything at 2^31
+  or above (which needs the exponent form);
+* the accepted values are written with `lj_strfmt_wint`, the existing
+  reciprocal-multiply integer writer, into either the passed buffer or
+  `lj_buf_more(sb, STRFMT_MAXBUF_INT)`;
+* `-0.0` stays on the generic path (it prints `-0`, where the integer form
+  would print `0`).
+
+All five call sites benefit without touching them, and the recorder, IR and
+mcode are unchanged.
+
+### Verification
+
+New `test/regression/tests/test_tostr_num.lua` (167 assertions): pinned output
+literals for 40 boundary values (0, `0.0` vs `-0.0`, `+-1`, INT32_MIN/MAX, the
+first values above 2^31, `+-2^53`, fractional values that must not be
+truncated, `0.9999999999999999` rounding to `1`, `1e13`/`1e14`/`1e15`,
+`1e-300`/`1e300`, NaN and `+-inf`) through `tostring`, `%.14g`, `%s`, `..` and
+`table.concat` (full array and a windowed slice); the whole `-2000..2000` range
+and a deterministic 5000-value int32 spread compared against
+`string.format("%d")` by content (length plus first/last byte); and
+interpreter vs JIT parity for the spread and for a hot `tostring`/concat length
+loop.
+
+`./check.sh` passes: 46 regression files, unit suite, external corpus 505/508
+(3 known failures). A separate 18,099-line corpus (the same values through
+`tostring`, `%s`, `%.14g`, `%g`, `..`, a 50-round hot loop and `table.concat`)
+is byte-identical to HEAD.
+
+### Deterministic metrics
+
+IR and recorded code are untouched: after masking heap addresses, `-jdump=i`
+IR bodies are identical to HEAD for `table`, `conv`, `string` and `fmt`, and
+`-jv` reports the same trace counts with 0 aborts (`conv` 6, `table` 32,
+`string` 8, `fmt` 6).
+
+Marginal cost of `table.concat` (minimum of 7 runs, 200 rounds x 20000
+elements), same binary pair:
+
+| Element kind | HEAD | this build | Delta |
+| --- | ---: | ---: | ---: |
+| integral numbers (`i`) | 69.6 ms | 36.4 ms | -48% |
+| fractional numbers (`i + 0.5`) | 114.2 ms | 114.0 ms | 0% |
+
+### Same-runner A/B
+
+Three interleaved full-suite rounds, `RUNS=5`, HEAD vs this build:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| table/concat_bounds | 28.77 | 13.93 | -51.6% |
+| table/concat_sepnum | 28.39 | 14.30 | -49.6% |
+| conv/tostring_kinds | 11.54 | 10.61 | -8.1% |
+| table/concat_num | 34.51 | 34.83 | +0.9% |
+| **total (103 rows)** | **2050.2** | **2022.0** | **-1.37%** |
+
+Every checksum is unchanged. `table/concat_num` formats `i + 0.5`, so it pays
+the reject branch of the fast-path test; the +0.9% is at the edge of the
+suite's row-to-row noise (the same binary moves `refl/getmetatable` between
+22.7 and 24.0 ms across sessions), and a four-round re-measure of the rows that
+looked slower in the full run (`call/pcall`, `algorithms/comparator_sort`,
+`bit/hex`, `string/format`, `algorithms/sieve`) settled them all within
++-1.6%, i.e. noise. The win is concentrated on the two integer
+`table.concat` rows and on `conv/tostring_kinds`, which mixes integral and
+non-integral values through `tostring`.

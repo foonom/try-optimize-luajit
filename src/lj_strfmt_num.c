@@ -312,6 +312,23 @@ static char *lj_strfmt_wfnum(SBuf *sb, SFormat sf, lua_Number n, char *p)
   MSize width = STRFMT_WIDTH(sf), prec = STRFMT_PREC(sf), len;
   TValue t;
   t.n = n;
+  /* Fast path for integral numbers in the shortest tostring() format. Small
+  ** integers dominate number-to-string conversions, but a non-dualnum build
+  ** stores every number as a double, so the generic digit-generation pipeline
+  ** below runs for all of them. For an integral value the shortest round-trip
+  ** representation is exactly the plain integer digits, so write those
+  ** directly: lj_num2int() plus an exact round-trip test rejects fractional
+  ** values, NaN, infinities and everything outside int32_t (2^31 and above
+  ** need the exponent form). The sign test keeps -0.0 on the generic path,
+  ** which prints "-0" where the integer form would print "0".
+  */
+  if (sf == STRFMT_G14) {
+    int32_t k = lj_num2int(n);
+    if ((lua_Number)k == n && (k != 0 || !(t.u32.hi & 0x80000000))) {
+      if (!p) p = lj_buf_more(sb, STRFMT_MAXBUF_INT);
+      return lj_strfmt_wint(p, k);
+    }
+  }
   if (LJ_UNLIKELY((t.u32.hi << 1) >= 0xffe00000)) {
     /* Handle non-finite values uniformly for %a, %e, %f, %g. */
     int prefix = 0, ch = (sf & STRFMT_F_UPPER) ? 0x202020 : 0;
