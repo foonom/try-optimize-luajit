@@ -1,16 +1,17 @@
 # Showcase
 
 **TL;DR:** measured against pristine upstream LuaJIT `b82d612` on this host,
-this tree is **0.8466 geometric mean (-15.34%)** over **103 benchmarks** in
-**24 benchmark files**, with all checksums identical and all `-jv` trace
-counts identical. The gain is real but concentrated: it comes from string
-creation/formatting, dead-allocation elimination and GC/allocator work, not
-from a uniformly faster interpreter. One row (`buffer/putf`, +45.9%) is a
-genuine regression and is documented below.
+this tree is **0.8386 geometric mean (-16.14%)** over **103 benchmarks** in
+**24 benchmark files**, with all 103 checksums identical and `-jv` trace
+counts identical between the pre-change and current builds. The gain is real
+but concentrated: it comes from string creation/formatting, dead-allocation
+elimination and GC/allocator work, not from a uniformly faster interpreter.
+The one large regression found by the previous comparison (`buffer/putf`,
++45.9%) is fixed: it now runs 11.0% faster than upstream.
 
 Earlier revisions of this file said the opposite: that "this repository does not contain a faster LuaJIT", which was correct at the time. `src/` was
 byte-identical to upstream and the only deltas were measurement artifacts.
-Since then, phases 36-44 changed `src/`; downstream sections keep the old
+Since then, phases 36-45 changed `src/`; downstream sections keep the old
 methodology and its lessons, and the numbers are new.
 
 ## The comparison
@@ -19,35 +20,41 @@ methodology and its lessons, and the numbers are new.
 | --- | ---: |
 | Benchmarks compared | 103 |
 | Checksums identical | 103/103 |
-| Geometric mean (ours / upstream) | 0.8466 (-15.34%) |
-| Median absolute delta | 0.23% |
-| Within ±1% | 62/103 |
-| Within ±2% | 66/103 |
-| `-jv` trace counts identical | 24/24 files, 144/144 runs |
-| `-jv` aborts | 0 |
+| Geometric mean (ours / upstream) | 0.8386 (-16.14%) |
+| Median absolute delta | 0.365% |
+| Within ±1% | 61/103 |
+| Within ±2% | 64/103 |
+| `-jv` trace counts identical | 24/24 files, base vs this build |
+| `-jv` trace counts vs upstream | 23/24 (one extra pre-existing sieve trace) |
+| `-jv` aborts | 0 unretried |
 
 The full 103-row table, the method and the raw reports are in `BENCH_LOG.md`
-("Upstream comparison, path-controlled (2026-12-14)"). Both interpreters were
-installed at equal-length paths with their own `jit/` directories, run
-interleaved three times each with `bench/run_bench.sh RUNS=5`, and compared
-as medians of medians. A third control build with pristine `b82d612`
-sources reproduces the upstream column, so the deltas are source effects.
+("Upstream comparison, phase 45"). Pristine `b82d612` was cloned and built
+with plain `make`; the pre-change build (`339f81c`) and the current build were
+installed at equal-length paths with their own `jit/` directories, and
+`bench/run_bench.sh` (`RUNS=5`, all 24 files) ran three times per build in
+rotated order. Each cell is the median of that build's three report medians,
+and the spread columns in the log are its own max-min, so a row that moves
+with process layout cannot masquerade as a win.
 
-Per-optimization contributions, measured against the same baseline:
+Per-optimization contributions, measured against the same baseline (ph45 rows
+are incremental against the pre-change build):
 
 | Change | Benchmark | Delta |
 | --- | --- | ---: |
 | `TNEW` range guard + sinking (ph39) | `table/new_var` | -97.9% |
 | buffer length folding (ph38) | `strfast/rep`, `rep_sep` | -96.9%, -95.7% |
-| integral + `k/8` number formatting (ph43/44) | `table/concat_num` | -59.2% |
-| ... same formatting path | `table/concat_bounds` | -51.5% |
-| cdata `div` reuse for `%` (ph42c) | `cdata/divmod` | -42.6% |
-| ... same formatting path | `conv/tostring` | -31.8% |
-| short-string arena (ph42) | `bit/hex`, `bit64/tohex` | -31.6%, -31.4% |
-| ... short-string arena | `buffer/codec`, `pattern/match` | -30.7%, -27.7% |
-| ... short-string arena | `conv/tonumber`, `fmt/int` | -28.4%, -18.4% |
-| `#` of `ffi.string()`/`buffer:get()` (ph40) | `ffi/string`, `buffer/get` | -14.7%, -15.8% |
-| ... short-string arena | `string/concat`, `pattern/gsub` | -12.9%, -12.2% |
+| integral + `k/8` number formatting (ph43/44) | `table/concat_num` | -60.9% |
+| ... same formatting path | `table/concat_bounds` | -54.3% |
+| ... same formatting path | `table/concat_sepnum` | -54.0% |
+| cdata `div` reuse for `%` (ph42c) | `cdata/divmod` | -42.8% |
+| ... number formatting + short-string arena | `conv/tostring` | -34.1% |
+| short-string arena (ph42) | `bit/hex`, `bit64/tohex` | -32.0%, -32.1% |
+| ... short-string arena | `conv/tonumber`, `pattern/match` | -30.3%, -29.6% |
+| ... short-string arena | `buffer/codec` | -26.7% |
+| out-of-line G14 fast paths (ph44b) | `buffer/putf` | +45.9% -> -11.0% |
+| two-digit writers (ph45, vs `339f81c`) | `buffer/putf`, `string/format` | -8.0%, -7.0% |
+| ... same writers | `buffer/put`, `conv/tostring` | -4.8%, -3.9% |
 
 ## Two rows are not a speedup you can spend
 

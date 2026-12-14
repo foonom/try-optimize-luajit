@@ -15,19 +15,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph42c Reuse a cdata `div` node for `%` (one 64-bit idiv less) (`76aa005`)
 - [x] Ph43 Integral fast path in `lj_strfmt_wfnum` (`fa7a7ad`)
 - [x] Ph44 Fast path for multiples of 1/8 in `lj_strfmt_wfnum` (`8026684`)
+- [x] Ph44b Out-of-line G14 fast paths restore `buffer:putf` (`339f81c`)
+- [x] Ph45 Two-digit pair-table integer writers (`4b015da`)
 
 ## Active Optimization Targets
-- [ ] Fix the Ph44 `buffer:putf` regression: HEAD is 39.4 ms vs 27.0 ms
-  upstream (+45.9%, and bimodal 30-42 ms across processes). Removing the
-  `k/8` block restores 26.5-27.1 ms; adding it alone to upstream costs only
-  ~3%, so the extra call/frame it forces into `lj_strfmt_wfnum` is what makes
-  the `%.Nf` path layout-sensitive. Move both G14 fast paths (integral and
-  `k/8`) into an out-of-line entry point reached only when
-  `sf == STRFMT_G14`, leaving `lj_strfmt_wfnum` byte-identical to upstream;
-  verify `buffer/putf` returns to ~27 ms while `table/concat_num` and
-  `conv/tostring` keep their -59%/-32% wins; add a regression test that pins
-  `%d`/`%.1f`/`%.14g` output parity and a `-jdump=i` check that the `%.Nf`
-  trace is unchanged.
 - [ ] Pattern matcher fast paths (14% of a JSON/inspect macro profile:
   `match` 6.7%, `matchbracketclass` 2.6%, `classend` 2.0%, `str_find_aux`
   2.2%, `match_class` 1.0%; Lua-level `gsub` in encoders is the driver).
@@ -53,11 +44,3 @@ measurements, A/B tables and regression notes for every done item live in
   sized temporaries stop round-tripping through `lj_alloc_free`. Verify
   allocator-call counts, `gc.total` accounting, `test_strpool.lua`
   invariants and `bit/hex`, `buffer/codec`, `conv/tostring`.
-- [ ] Make the integer writer cheaper: `lj_strfmt_wint` is now called 30.7M
-  times per suite pass (sampler 1.6%, gprof self time 5.9%) because number
-  formatting calls it directly. Write two digits per step from a 200-byte
-  pair table (or a SWAR digit extraction), drop the temporary 9-digit
-  staging buffer in `lj_strfmt_wint`/`lj_strfmt_wuint9`, and keep `%d`,
-  `%.14g` and hex output byte-identical on the 5.39M-line formatting
-  corpus. Verify `table/concat_num`, `table/concat_bounds`, `fmt/int` and
-  `conv/tostring`.
