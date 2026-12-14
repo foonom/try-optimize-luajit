@@ -306,7 +306,7 @@ typedef uint32_t StrID;		/* String ID. */
 typedef struct GCstr {
   GCHeader;
   uint8_t reserved;	/* Used by lexer for fast lookup of reserved words. */
-  uint8_t hashalg;	/* Hash algorithm. */
+  uint8_t hashalg;	/* Hash algorithm; bit 7 marks an arena-owned block. */
   StrID sid;		/* Interned string ID. */
   StrHash hash;		/* Hash of string. */
   MSize len;		/* Size of string. */
@@ -641,6 +641,8 @@ typedef struct StrInternState {
 #define LJ_STRPOOL_MINBYTES	262144	/* Initial retention budget. */
 #define LJ_STRPOOL_MAXBYTES	4194304	/* Grown on demand, never exceeded. */
 #define LJ_STRPOOL_GROW_SWEEPS	8	/* Overflowing sweeps before growing. */
+#define LJ_STRCHUNK_SIZE	8192	/* Size of one bump chunk per class. */
+#define LJ_STRCHUNK_HDR		8	/* Chunk header: link to the next chunk. */
 
 /* Cache of bracket classes compiled to 256-bit accept maps. The pattern
 ** matcher tests one class against many input bytes, so re-scanning the class
@@ -690,7 +692,11 @@ typedef struct global_State {
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
   void *strpool[LJ_STRPOOL_N];	/* Recycled short-string block free lists. */
-  MSize strpoolbytes;		/* Bytes retained in the free lists. */
+  char *strbump[LJ_STRPOOL_N];	/* Next free byte in each class bump chunk. */
+  char *strend[LJ_STRPOOL_N];	/* End of each class bump chunk. */
+  char *strchunks;		/* Arena chunk list, linked through the chunks. */
+  MSize strpoolbytes;		/* Bytes retained in the non-arena free lists. */
+  MSize strchunkbytes;		/* Bytes held in arena chunks. */
   MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
   PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
   uint8_t pclass_n;		/* Slots in use (0..LJ_PCLASS_N). */

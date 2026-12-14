@@ -13,6 +13,14 @@
 #include "lj_char.h"
 #include "lj_prng.h"
 
+/* The low bit of GCstr.hashalg selects the dense hash; bit 7 marks a block
+** carved from an arena chunk, so lj_str_free() never hands such a block to
+** the general allocator. Every hash-algorithm test must mask off the arena
+** bit, and every assignment must preserve it.
+*/
+#define STR_ARENA		0x80
+#define STR_HASHALG(s)		((s)->hashalg & 1)
+
 /* -- String helpers ------------------------------------------------------ */
 
 /* Ordered compare of strings. Assumes string data is 4-byte aligned. */
@@ -196,8 +204,8 @@ void lj_str_resize(lua_State *L, MSize newmask)
       GCobj *o = (GCobj *)(gcrefu(oldtab[i]) & ~(uintptr_t)1);
       while (o) {
 	GCstr *s = gco2str(o);
-	MSize hash = s->hashalg ? hash_sparse(g->str.seed, strdata(s), s->len) :
-				  s->hash;
+	MSize hash = STR_HASHALG(s) ? hash_sparse(g->str.seed, strdata(s), s->len) :
+				      s->hash;
 	hash &= newmask;
 	setgcrefp(newtab[hash], gcrefu(newtab[hash]) + 1);
 	o = gcnext(o);
@@ -222,12 +230,12 @@ void lj_str_resize(lua_State *L, MSize newmask)
       MSize hash = s->hash;
 #if LUAJIT_SECURITY_STRHASH
       uintptr_t u;
-      if (LJ_LIKELY(!s->hashalg)) {  /* String hashed with primary hash. */
+      if (LJ_LIKELY(!STR_HASHALG(s))) {  /* String hashed with primary hash. */
 	hash &= newmask;
 	u = gcrefu(newtab[hash]);
 	if (LJ_UNLIKELY(u & 1)) {  /* Switch string to secondary hash. */
 	  s->hash = hash = hash_dense(g->str.seed, s->hash, strdata(s), s->len);
-	  s->hashalg = 1;
+	  s->hashalg |= 1;
 	  hash &= newmask;
 	  u = gcrefu(newtab[hash]);
 	}
@@ -239,7 +247,7 @@ void lj_str_resize(lua_State *L, MSize newmask)
 	  u = gcrefu(newtab[hash]);
 	} else {  /* Revert string back to primary hash. */
 	  s->hash = shash;
-	  s->hashalg = 0;
+	  s->hashalg &= (uint8_t)~1;
 	  hash = (shash & newmask);
 	}
       }
@@ -293,10 +301,10 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
       }
     }
     hash = s->hash;
-    if (!s->hashalg) {  /* Rehash with secondary hash. */
+    if (!STR_HASHALG(s)) {  /* Rehash with secondary hash. */
       hash = hash_dense(g->str.seed, hash, strdata(s), s->len);
       s->hash = hash;
-      s->hashalg = 1;
+      s->hashalg |= 1;
     }
     /* Rechain. */
     hash &= strmask;
@@ -330,35 +338,85 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
 ** into a free list is accounted as freed exactly like one returned to the
 ** allocator, so the collector's pacing is unchanged.
 **
-** The free lists are capped in total retained bytes, so a program that
-** allocates (but keeps) many short strings cannot make the pool grow without
-** bound: past the cap the blocks simply go back to the allocator. The cap
-** starts small and doubles after LJ_STRPOOL_GROW_SWEEPS consecutive sweeps
-** overflow it, up to LJ_STRPOOL_MAXBYTES: a state that only ever creates a
-** few short strings never holds more memory than the initial budget, and a
-** one-off spike (the load phase of a program) is not enough to keep the
-** memory. Only sustained churn -- the JSON/inspect-scale workloads that build
-** thousands of temporaries every cycle -- grows the budget until the dead
-** blocks fit. Growing the budget does not allocate anything by itself; it
-** only decides how many of the blocks that were freed anyway are kept for the
-** next cycle instead of round-tripping through the general allocator.
+** Fresh blocks are carved sequentially from a per-class bump chunk instead of
+** one malloc per string, so a burst of new keys lands in adjacent cache lines
+** (a table built by "k"..i has all of its equal-length keys next to each
+** other). The free list is still checked first: the chunk only extends when
+** no block of that exact class is pooled. lj_str_size() classes are exact, so
+** a chunk never mixes block sizes and the bump pointer is 8-byte aligned.
+**
+** Chunks and non-arena free-list blocks share one retention budget: a chunk
+** is charged in full when it is carved, a pooled non-arena block is charged
+** by its size, and an arena block that is pooled adds nothing because its
+** chunk is already charged. Past the cap a non-arena block goes back to the
+** allocator and an arena block must stay in its chunk, which is why arena
+** chunks are only created while the budget allows it. The cap starts small and
+** doubles after LJ_STRPOOL_GROW_SWEEPS consecutive sweeps overflow it, up to
+** LJ_STRPOOL_MAXBYTES, so a state that only ever creates a few short strings
+** never holds more memory than the initial budget and a one-off spike (the
+** load phase of a program) is not enough to keep the memory. Growing the
+** budget allocates nothing by itself; it only decides how much already-freed
+** memory is kept for the next cycle instead of returning to the allocator.
 */
+
+/* Add another bump chunk for one size class. Returns 0 if the retention
+** budget or the allocator refuses it.
+*/
+static LJ_NOINLINE int lj_str_arenafill(global_State *g, MSize cls)
+{
+  char *p;
+  if (LJ_UNLIKELY(g->strpoolbytes + g->strchunkbytes + LJ_STRCHUNK_SIZE >
+		  g->strpoolcap)) {
+    if (g->strpoolcap < LJ_STRPOOL_MAXBYTES)
+      g->str.poolfull = 1;  /* Note the demand; grow at the next sweep end. */
+    return 0;
+  }
+  p = (char *)g->allocf(g->allocd, NULL, 0, LJ_STRCHUNK_SIZE);
+  if (p == NULL)
+    return 0;
+  *(char **)p = g->strchunks;  /* Link the chunk for the close-time free. */
+  g->strchunks = p;
+  g->strchunkbytes += LJ_STRCHUNK_SIZE;
+  g->strbump[cls] = p + LJ_STRCHUNK_HDR;
+  g->strend[cls] = p + LJ_STRCHUNK_SIZE;
+  return 1;
+}
 
 /* Grab a recycled block of the given lj_str_size(), or a fresh one. */
 static LJ_AINLINE GCstr *lj_str_poolget(lua_State *L, MSize size)
 {
   global_State *g = G(L);
   MSize cls = size >> 2;
-  if (cls < LJ_STRPOOL_N) {
-    GCstr *s = (GCstr *)g->strpool[cls];
+  GCstr *s;
+  if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
+    s = (GCstr *)g->strpool[cls];
     if (LJ_LIKELY(s != NULL)) {
       g->strpool[cls] = *(void **)s;  /* Reuse the block header as a link. */
-      g->strpoolbytes -= size;  /* No longer retained by the free list. */
+      if (!(s->hashalg & STR_ARENA))
+	g->strpoolbytes -= size;  /* No longer retained by the free list. */
       g->gc.total += size;  /* The block is in use again. */
       return s;
     }
+    {
+      MSize bsize = (size + 7) & ~(MSize)7;  /* Keep blocks aligned. */
+      char *bump = g->strbump[cls];
+      if (LJ_UNLIKELY(bump == NULL ||
+	  (MSize)(g->strend[cls] - bump) < bsize)) {
+	if (!lj_str_arenafill(g, cls))
+	  goto fallback;
+	bump = g->strbump[cls];
+      }
+      g->strbump[cls] = bump + bsize;
+      s = (GCstr *)bump;
+      s->hashalg = STR_ARENA;
+      g->gc.total += size;
+      return s;
+    }
   }
-  return lj_mem_newt(L, size, GCstr);
+fallback:
+  s = lj_mem_newt(L, size, GCstr);
+  s->hashalg = 0;
+  return s;
 }
 
 /* Recycle a dead block into its size class, or free it. */
@@ -366,11 +424,19 @@ static LJ_AINLINE void lj_str_poolput(global_State *g, GCstr *s, MSize size)
 {
   MSize cls = size >> 2;
   if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
-    MSize need = g->strpoolbytes + size;
-    if (LJ_LIKELY(need <= g->strpoolcap)) {
+    if (LJ_UNLIKELY(s->hashalg & STR_ARENA)) {
+      /* An arena block cannot be handed back individually: its chunk stays
+      ** charged, so pooling it adds no retained bytes. */
+      *(void **)s = g->strpool[cls];
+      g->strpool[cls] = s;
+      g->gc.total -= size;  /* Pooled blocks count as freed. */
+      return;
+    }
+    if (LJ_LIKELY(g->strpoolbytes + g->strchunkbytes + size <=
+		  g->strpoolcap)) {
       *(void **)s = g->strpool[cls];  /* Recycle through the size class. */
       g->strpool[cls] = s;
-      g->strpoolbytes = need;
+      g->strpoolbytes += size;
       g->gc.total -= size;  /* Pooled blocks count as freed. */
       return;
     }
@@ -380,21 +446,33 @@ static LJ_AINLINE void lj_str_poolput(global_State *g, GCstr *s, MSize size)
   lj_mem_free(g, s, size);
 }
 
-/* Release all pooled blocks. Used when the state is closed. */
+/* Release all pooled blocks and arena chunks. Used when the state is closed. */
 void lj_str_freepool(global_State *g)
 {
   MSize i;
+  char *c;
   for (i = 0; i < LJ_STRPOOL_N; i++) {
     GCstr *s = (GCstr *)g->strpool[i];
     g->strpool[i] = NULL;
+    g->strbump[i] = g->strend[i] = NULL;
     while (s != NULL) {
       GCstr *next = (GCstr *)*(void **)s;
-      /* Already accounted as freed when it was pooled. */
-      g->allocf(g->allocd, s, i << 2, 0);
+      /* Arena blocks are covered by the chunk free below; their bytes were
+      ** already accounted as freed when they were pooled. */
+      if (!(s->hashalg & STR_ARENA))
+	g->allocf(g->allocd, s, i << 2, 0);
       s = next;
     }
   }
+  c = g->strchunks;
+  while (c != NULL) {
+    char *next = *(char **)c;
+    g->allocf(g->allocd, c, LJ_STRCHUNK_SIZE, 0);
+    c = next;
+  }
+  g->strchunks = NULL;
   g->strpoolbytes = 0;
+  g->strchunkbytes = 0;
   g->strpoolcap = LJ_STRPOOL_MINBYTES;
 }
 
@@ -460,7 +538,7 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   s->sid = (StrID)lj_prng_u64(&g->prng);
 #endif
   s->reserved = 0;
-  s->hashalg = (uint8_t)hashalg;
+  s->hashalg = (uint8_t)(hashalg | (s->hashalg & STR_ARENA));
   /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
   *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
   str_copy(strdatawr(s), str, len);
