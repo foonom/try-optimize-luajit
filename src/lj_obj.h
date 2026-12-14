@@ -642,6 +642,22 @@ typedef struct StrInternState {
 #define LJ_STRPOOL_MAXBYTES	4194304	/* Grown on demand, never exceeded. */
 #define LJ_STRPOOL_GROW_SWEEPS	8	/* Overflowing sweeps before growing. */
 
+/* Cache of bracket classes compiled to 256-bit accept maps. The pattern
+** matcher tests one class against many input bytes, so re-scanning the class
+** source for every byte is pure overhead. A slot is validated against the
+** class source bytes themselves, so a reused pattern-string address can never
+** produce a false hit: the map is a pure function of those bytes.
+*/
+#define LJ_PCLASS_N		8
+#define LJ_PCLASS_MAXSRC	16	/* Longer classes keep the per-byte scan. */
+
+typedef struct PClassSlot {
+  const char *p;	/* Start of the class in the pattern (NULL: empty). */
+  uint8_t len;		/* Class source length, '[' through the closing ']'. */
+  uint8_t src[LJ_PCLASS_MAXSRC];  /* Source bytes, for the identity check. */
+  uint32_t map[8];	/* 256-bit accept set: bit c set if byte c matches. */
+} PClassSlot;
+
 /* Global state, shared by all threads of a Lua universe. */
 typedef struct global_State {
   lua_Alloc allocf;	/* Memory allocator. */
@@ -676,6 +692,9 @@ typedef struct global_State {
   void *strpool[LJ_STRPOOL_N];	/* Recycled short-string block free lists. */
   MSize strpoolbytes;		/* Bytes retained in the free lists. */
   MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
+  PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
+  uint8_t pclass_n;		/* Slots in use (0..LJ_PCLASS_N). */
+  uint8_t pclass_rr;		/* Round-robin victim once full. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

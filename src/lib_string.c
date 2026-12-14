@@ -155,6 +155,15 @@ LJLIB_CF(string_dump)
 #define CAP_UNFINISHED	(-1)
 #define CAP_POSITION	(-2)
 
+/* Bracket classes are scanned once and then tested against one byte at a
+** time: `[%w_]+`, `[^\n]*` and friends walk the class source for every input
+** byte. global_State keeps a small cache of classes compiled to 256-bit
+** accept maps, so the scan is paid once per class and every later test is one
+** load, one shift and one and. Slots are validated by the class source bytes,
+** which are also the only input to the map, so a recycled pattern-string
+** address cannot produce a false hit.
+*/
+
 typedef struct MatchState {
   const char *src_init;  /* init of source string */
   const char *src_end;  /* end (`\0') of source string */
@@ -227,6 +236,86 @@ static int match_class(int c, int cl)
   return (cl == c);
 }
 
+/* Compile one bracket class (p points at '[', ec at the closing ']') into a
+** 256-bit accept set: bit c set means byte c matches. This mirrors
+** matchbracketclass() item by item, and escapes are resolved through
+** match_class() so there is only one definition of what %a..%z match.
+** Compilation runs once per class (the result is cached), so the per-byte
+** loop below is not on the hot path.
+*/
+static LJ_NOINLINE void bclass_compile(uint32_t *map, const char *p,
+				       const char *ec)
+{
+  int i, neg = 0;
+  for (i = 0; i < 8; i++) map[i] = 0;
+  if (*(p+1) == '^') {
+    neg = 1;
+    p++;  /* skip the `^' */
+  }
+  while (++p < ec) {
+    if (*p == L_ESC) {
+      int cl = uchar(*++p), c;
+      for (c = 0; c < 256; c++)
+	if (match_class(c, cl))
+	  map[c >> 5] |= 1u << (c & 31);
+    } else if ((*(p+1) == '-') && (p+2 < ec)) {
+      int lo = uchar(*p), hi = uchar(p[2]);
+      p += 2;
+      for (i = lo; i <= hi; i++)
+	map[i >> 5] |= 1u << (i & 31);
+    } else {
+      int c = uchar(*p);
+      map[c >> 5] |= 1u << (c & 31);
+    }
+  }
+  if (neg)
+    for (i = 0; i < 8; i++) map[i] = ~map[i];
+}
+
+/* Return the compiled accept set for a class, or NULL if the class is too
+** long to identify cheaply. The map is a pure function of the class source
+** bytes, so a slot is validated against those bytes: a pattern string that
+** was freed and another one allocated at the same address can then never
+** return a stale map. Slots are searched linearly (patterns rarely hold more
+** than a few classes) and evicted round-robin, so two classes that sit next to
+** each other in a pattern cannot keep evicting one another.
+*/
+static LJ_NOINLINE const uint32_t *bclass_map(MatchState *ms, const char *p,
+					      const char *ec)
+{
+  global_State *g = G(ms->L);
+  MSize len = (MSize)(ec - p) + 1;
+  int i, n = g->pclass_n;
+  PClassSlot *pc;
+  if (LJ_UNLIKELY(len > LJ_PCLASS_MAXSRC))
+    return NULL;  /* Rare: keep the per-byte scan for very long classes. */
+  for (i = 0; i < n; i++) {
+    pc = &g->pclass[i];
+    if (pc->p == p && pc->len == len && memcmp(pc->src, p, len) == 0)
+      return pc->map;
+  }
+  if (n < LJ_PCLASS_N) {
+    pc = &g->pclass[n];
+    g->pclass_n = (uint8_t)(n + 1);
+  } else {
+    pc = &g->pclass[g->pclass_rr];
+    g->pclass_rr = (uint8_t)((g->pclass_rr + 1) & (LJ_PCLASS_N - 1));
+  }
+  memcpy(pc->src, p, len);
+  pc->len = (uint8_t)len;
+  pc->p = p;
+  bclass_compile(pc->map, p, ec);
+  return pc->map;
+}
+
+static LJ_AINLINE int bclass_ismatch(const uint32_t *map, int c)
+{
+  return (int)((map[c >> 5] >> (c & 31)) & 1u);
+}
+
+/* Plain per-byte scan of a bracket class. Still used for single-byte tests
+** (match, min_expand, %f frontiers) and for classes too long to cache.
+*/
 static int matchbracketclass(int c, const char *p, const char *ec)
 {
   int sig = 1;
@@ -250,7 +339,10 @@ static int matchbracketclass(int c, const char *p, const char *ec)
   return !sig;
 }
 
-static int singlematch(int c, const char *p, const char *ep)
+/* Kept out of line: it is called from several places and inlining the whole
+** dispatch into match() only bloats the matcher's hot loop.
+*/
+static LJ_NOINLINE int singlematch(int c, const char *p, const char *ep)
 {
   switch (*p) {
   case '.': return 1;  /* matches any char */
@@ -258,6 +350,50 @@ static int singlematch(int c, const char *p, const char *ep)
   case '[': return matchbracketclass(c, p, ep-1);
   default:  return (uchar(*p) == c);
   }
+}
+
+/* A run shorter than this is cheaper to scan from the pattern source than to
+** look up (and, on a miss, compile) the accept map. Keeps one-off tests on
+** tiny subjects exactly as cheap as before the cache existed.
+*/
+#define LJ_PCLASS_MINSCAN	16
+
+/* Skip forward to the next position where the bracket class can match. */
+static LJ_NOINLINE const char *bclass_find_start(MatchState *ms,
+						 const char *p, const char *ec,
+						 const char *s)
+{
+  const char *e = ms->src_end;
+  if (LJ_LIKELY(e - s >= LJ_PCLASS_MINSCAN)) {
+    const uint32_t *map = bclass_map(ms, p, ec);
+    if (LJ_LIKELY(map != NULL)) {
+      while (s < e && !bclass_ismatch(map, uchar(*s)))
+	s++;
+      return s < e ? s : NULL;
+    }
+  }
+  while (s < e && !matchbracketclass(uchar(*s), p, ec))
+    s++;
+  return s < e ? s : NULL;
+}
+
+/* Count the maximum expansion of a bracket class. */
+static LJ_NOINLINE ptrdiff_t bclass_max_expand(MatchState *ms, const char *s,
+					       const char *p, const char *ec)
+{
+  ptrdiff_t i = 0;
+  const char *e = ms->src_end;
+  if (LJ_LIKELY(e - s >= LJ_PCLASS_MINSCAN)) {
+    const uint32_t *map = bclass_map(ms, p, ec);
+    if (LJ_LIKELY(map != NULL)) {
+      while ((s+i) < e && bclass_ismatch(map, uchar(*(s+i))))
+	i++;
+      return i;
+    }
+  }
+  while ((s+i) < e && matchbracketclass(uchar(*(s+i)), p, ec))
+    i++;
+  return i;
 }
 
 /* Description of the first item in a pattern that consumes input. The
@@ -312,7 +448,7 @@ static void pattern_prefix(MatchState *ms, const char *p, PatternPrefix *pp)
 
 /* Return the next position at or after s where the leading pattern item can
 ** match, or NULL if no such position exists in the rest of the source. */
-static LJ_AINLINE const char *pattern_find_start(const MatchState *ms,
+static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
 						 const PatternPrefix *pp,
 						 const char *s)
 {
@@ -320,8 +456,12 @@ static LJ_AINLINE const char *pattern_find_start(const MatchState *ms,
   if (pp->kind == PAT_LITERAL) {
     return (const char *)memchr(s, pp->c, (size_t)(e-s));
   } else if (pp->kind == PAT_SINGLE) {
-    while (s < e && !singlematch(uchar(*s), pp->p, pp->ep))
-      s++;
+    if (pp->p[0] == '[') {
+      return bclass_find_start(ms, pp->p, pp->ep-1, s);
+    } else {
+      while (s < e && !singlematch(uchar(*s), pp->p, pp->ep))
+	s++;
+    }
     return s < e ? s : NULL;
   }
   return s;
@@ -383,8 +523,7 @@ static const char *max_expand(MatchState *ms, const char *s,
     while ((s+i)<ms->src_end && uchar(*(s+i)) == c)
       i++;
   } else {
-    while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
-      i++;
+    i = bclass_max_expand(ms, s, p, ep-1);
   }
   /* keeps trying to match with the maximum repetitions */
   while (i>=0) {

@@ -9033,3 +9033,113 @@ the same measurement: the fold alone is -3.66% geomean / -2.68% totals against
 size (copy_str -64.9%, ldexp -64.0%, bit/shift -51.6%, clamp -50.5%), because
 upstream has no fold either. The three-op fixup adds -1.62% on a 39-benchmark
 modulo-heavy subset and -10.7% on a pure `i % k` loop over `ac98c26`.
+
+## Phase 51: compiled bracket classes (2026-12-14)
+
+`matchbracketclass()` re-parsed the class source for every input byte: for
+`[%a_][%w_]*` over a 156 KB source that is up to eight comparisons plus a
+`match_class()` call per byte. The discovery profile put the pattern matcher
+at 25.7% of the macro C profile (`matchbracketclass` 5.8%, `match_class`
+4.0%, `classend` 2.9%, `singlematch` 0.7%).
+
+This phase compiles a bracket class once into a 256-bit accept set
+(`bclass_compile()` in `src/lib_string.c`) and keeps it in `global_State`
+(`PClassSlot pclass[8]` in `src/lj_obj.h`). A byte test becomes
+`map[c>>5] >> (c&31) & 1`. The two run-length loops consume the map:
+
+* the prefix scan (`bclass_find_start`, which `find`/`gmatch`/`gsub` use to
+  skip to the next possible start), and
+* greedy expansion (`bclass_max_expand`, i.e. `[...]*` / `[...]+`).
+
+Every other bracket use — `match()`, `min_expand()`, `%f` frontiers, all
+single-byte tests — keeps the original per-byte scan, so those paths are
+unchanged. `%d`/`%a`/`.`-style items never touch the cache at all.
+
+Design constraints that came out of the measurements:
+
+* Compilation calls `match_class()`, so there is exactly one definition of
+  what `%a..%z` / `%A..%Z` / `%z` match: no duplicated class tables to drift.
+* A slot is validated by the class source bytes themselves, not only by the
+  pattern pointer. A freed pattern string and a new one allocated at the same
+  address therefore cannot return a stale map.
+* Slots are searched linearly and evicted round-robin. A direct-mapped slot
+  was tried first and was catastrophic: `[%a_]` and `[%w_]` sit four bytes
+  apart in `[%a_][%w_]*`, hashed to the same slot, and both recompiled at
+  *every* subject position — **+838%** on `gsub [%a_][%w_]*`.
+* Runs shorter than 16 bytes keep the plain scan (`LJ_PCLASS_MINSCAN`), so a
+  one-off tiny `find`/`match` pays no lookup and no compile.
+* `singlematch()` is pinned `LJ_NOINLINE`. With the new functions in the
+  file, GCC began inlining it into `match()`, growing `match.part.0` from
+  0x562 to 0x647 bytes and costing ~7% on the tiny-pattern microbenchmarks.
+  Pinned out of line, `match()` has exactly the same size as at `2806d44`.
+
+### Same-runner A/B
+
+Base is `2806d44` (phase 50). Interleaved pairs, medians. The first table is
+a lexer-like pass over a 156 KB Lua-source-like string (gsub/gmatch/find with
+bracket classes); the second is the same workload separated into one shape
+per line; the third is the cache-neutrality guard.
+
+| workload (156 KB subject) | base | phase 51 | delta |
+| --- | ---: | ---: | ---: |
+| gsub `[%a_][%w_]*` | 57.255 | 38.014 | -33.6% |
+| gsub `[%d]+` | 36.089 | 14.729 | -59.2% |
+| gsub `[0-9a-f]+` | 55.377 | 44.777 | -19.1% |
+| gmatch `[%a_][%w_]*` | 66.097 | 43.710 | -33.9% |
+| gmatch `[%d]+` | 39.093 | 17.040 | -56.4% |
+| gmatch `[0-9a-f]+` | 72.428 | 59.688 | -17.6% |
+| find `[0-9a-f]+` (loop) | 78.634 | 74.266 | -5.6% |
+| identifier scan (`ident`) | 66.114 | 43.711 | -33.9% |
+| digit scan (`num`) | 42.805 | 22.496 | -47.4% |
+| line split (`line`) | 4.791 | 3.074 | -35.8% |
+| hex scan (`hex`) | 72.540 | 62.411 | -14.0% |
+
+`find` gains least because a failed position still falls through to
+`match()`/`singlematch()`, which keep the per-byte scan; the win is in the
+run-length loops themselves.
+
+Neutrality guard — 2M calls of one-off tiny patterns, where no run is long
+enough to justify a lookup:
+
+| workload (2M calls) | base | phase 51 | delta |
+| --- | ---: | ---: | ---: |
+| `find("q", 1, true)` | 1.865 | 1.866 | +0.1% |
+| `find("^q")` | 71.579 | 72.172 | +0.8% |
+| `find("^[0-9a-f]")` | 90.612 | 90.492 | -0.1% |
+| `find("^[%a_]")` | 93.534 | 93.374 | -0.2% |
+| `find("^[a-z]")` | 88.437 | 88.395 | -0.0% |
+
+### Deterministic checks
+
+* **Byte-exact equivalence against upstream.** A matrix of 39 class forms
+  (`[abc]`, `[^abc]`, ranges, `%a`/`%A`/`%w_`/`%W`/`%z`/`%Z`/`%k`,
+  `[]]`, `[%]]`, `[a-]`, `[-a]`, `[%a-z]`, `[0-9-]`, …) is tested over all
+  256 byte values through four paths: anchored single-item match, greedy
+  expansion length, unanchored `gmatch` count, and `gsub` output length.
+  The resulting 10,553-byte digest is identical on this build and on
+  pristine `b82d612`.
+* **New regression test.** `test/regression/tests/test_pattern_class.lua`
+  (268 assertions) checks every class against an explicit hand-written byte
+  predicate, expansion/scan counts, cache pressure (40 classes through 8
+  slots), `%f` frontiers, JIT-on vs JIT-off parity, long classes that take
+  the uncompiled scan, and freshly built patterns. It passes on this build
+  **and** on pristine upstream, so it pins Lua 5.1 semantics, not this
+  implementation.
+* Two real bugs were caught by the digest before any benchmark was recorded:
+  an inverted lower/upper-case convention for `%`-classes, and the
+  direct-mapped cache collision described above.
+
+### Full suite
+
+`bench/run_bench.sh` against the `2806d44` baseline report: **103/103
+checksums identical**, no benchmark beyond the 20%/0.5 ms slowdown tolerance
+("Baseline comparison passed"), geometric mean **0.9968 (-0.32%)**, totals
+**-0.42%** — i.e. neutral, as expected since `bench/pattern.lua` uses `%d+`
+and `%a+` and contains no bracket classes. Rows: `pattern/gmatch` -1.2%,
+`pattern/gsub` -0.0%, `pattern/match` +0.4%, `string/find` -3.8%.
+
+`-jv` on `bench/pattern.lua` records 14 traces / 0 aborts on both builds.
+The only per-file difference in the report (`strfast.lua` 13 vs 14 traces)
+reproduces on either build across repeated runs (base: 14, 13, 13, 14, 13;
+phase 51: 13, 13, 13, 14, 13), so it is trace-hotcount nondeterminism, not
+this change.

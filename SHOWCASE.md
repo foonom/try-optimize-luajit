@@ -41,6 +41,20 @@ round between -3.58% and -3.81%; `ffi/copy_str` -64.9%, `math/ldexp` -63.9%,
 39-benchmark modulo-heavy subset and -10.7% on a pure `i % k` loop over the
 `ac98c26` build.
 
+Phase 51 (compiled bracket classes) compiles each `[...]` class once into a
+256-bit accept set cached in `global_State`, so the matcher's run-length loops
+test one bit per byte instead of re-parsing the class source for every byte.
+Against the phase-50 build (`2806d44`) on a lexer-like 156 KB source:
+`gsub [%d]+` **-59.2%**, `gsub` / `gmatch [%a_][%w_]*` **-33.6% / -33.9%**,
+`gsub [0-9a-f]+` -19.1%, `gmatch [0-9a-f]+` -17.6%, and a `find [0-9a-f]+`
+loop -5.6%. One-off tiny patterns are unchanged (worst +0.8%, and runs under
+16 bytes keep the old scan), and the 103-benchmark suite is neutral (-0.32%
+geometric mean, -0.42% totals, all checksums identical) because
+`bench/pattern.lua` uses `%d+`/`%a+` and contains no bracket classes.
+Byte-exact equivalence with upstream is pinned by a 0..255 byte matrix over 39
+class forms (identical 10,553-byte digest on both builds) and by a
+268-assertion regression test that also passes on pristine `b82d612`.
+
 The 2026-12-14 refresh re-ran the whole upstream comparison at `HEAD`
 (phase 50) with five interleaved `RUNS=5` reports per build. The headline
 numbers above are that run; the macro workload moved from the phase-46
@@ -113,6 +127,11 @@ against the pre-change build named in the log.
 | ... same fold, full suite | 103-benchmark geomean / totals | -3.66%, -2.68% |
 | three-op positive-divisor fixup (ph50, vs `ac98c26`) | pure `i % k`, 30M iterations | -10.7% |
 | ... same fixup | 39-benchmark modulo subset | -1.62% |
+| compiled bracket classes (ph51, vs phase 50) | `gsub [%d]+`, 156 KB text | -59.2% |
+| ... same phase | `gmatch [%d]+` | -56.4% |
+| ... same phase | `gsub`/`gmatch [%a_][%w_]*` | -33.6%, -33.9% |
+| ... same phase | `gmatch [0-9a-f]+`, `find` loop | -17.6%, -5.6% |
+| ... same phase, full suite | 103-benchmark geomean / totals | -0.32%, -0.42% |
 
 ## Two rows are not a speedup you can spend
 
