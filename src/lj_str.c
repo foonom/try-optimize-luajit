@@ -109,29 +109,38 @@ static LJ_AINLINE StrHash hash_short(uint64_t seed, const char *str, MSize len)
   return h;
 }
 
-/* Keyed sparse ARX string hash. Constant time. */
-static StrHash hash_sparse(uint64_t seed, const char *str, MSize len)
+/* Keyed sparse ARX string hash for keys longer than 8 bytes. Constant time.
+** Kept out of line so the 1..8 byte fast path below inlines into its callers.
+*/
+static LJ_NOINLINE StrHash hash_sparse_slow(uint64_t seed, const char *str,
+					    MSize len)
 {
-  /* Constants taken from lookup3 hash by Bob Jenkins. */
+  /* Constants taken from lookup3 hash by Bob Jenkins. Caveat: unaligned
+  ** access! The caller guarantees len > 8, so the old <4 byte branch is gone.
+  */
   StrHash a, b, h = len ^ (StrHash)seed;
-  if (LJ_LIKELY(len - 1 < 8))  /* Fast path for interned 1..8 byte keys. */
-    return hash_short(seed, str, len);
-  if (len >= 4) {  /* Caveat: unaligned access! */
-    a = lj_getu32(str);
-    h ^= lj_getu32(str+len-4);
-    b = lj_getu32(str+(len>>1)-2);
-    h ^= b; h -= lj_rol(b, 14);
-    b += lj_getu32(str+(len>>2)-1);
-  } else {
-    a = *(const uint8_t *)str;
-    h ^= *(const uint8_t *)(str+len-1);
-    b = *(const uint8_t *)(str+(len>>1));
-    h ^= b; h -= lj_rol(b, 14);
-  }
+  a = lj_getu32(str);
+  h ^= lj_getu32(str+len-4);
+  b = lj_getu32(str+(len>>1)-2);
+  h ^= b; h -= lj_rol(b, 14);
+  b += lj_getu32(str+(len>>2)-1);
   a ^= h; a -= lj_rol(h, 11);
   b ^= a; b -= lj_rol(a, 25);
   h ^= b; h -= lj_rol(b, 16);
   return h;
+}
+
+/* Keyed sparse ARX string hash. Constant time. The short-key case is inlined
+** into lj_str_new()/lj_str_resize()/lj_str_rehash_chain(), which is where the
+** per-intern call to the old out-of-line function came from. Strings longer
+** than 8 bytes take the out-of-line path.
+*/
+static LJ_AINLINE StrHash hash_sparse(uint64_t seed, const char *str,
+				      MSize len)
+{
+  if (LJ_LIKELY(len - 1 < 8))  /* Fast path for interned 1..8 byte keys. */
+    return hash_short(seed, str, len);
+  return hash_sparse_slow(seed, str, len);
 }
 
 #if LUAJIT_SECURITY_STRHASH
