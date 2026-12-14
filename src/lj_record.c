@@ -2759,9 +2759,29 @@ void lj_record_ins(jit_State *J)
       lj_ffrecord_func(J);
       break;
     }
-    /* fallthrough */
-  case BC_UCLO:
-  case BC_FNEW:
+    goto nyibc;
+
+  case BC_UCLO: {
+    /* Closing is a no-op if no open upvalue is at/above the level. */
+    GCupval *uv = gcref(J->L->openupval) ?
+		  gco2uv(gcref(J->L->openupval)) : NULL;
+    if (uv && uvval(uv) >= J->L->base + ra)
+      goto nyibc;
+    if (ra < J->maxslot) J->maxslot = ra;  /* Shrink used slots. */
+    break;
+    }
+
+  case BC_FNEW: {
+    GCproto *pt = gco2pt(proto_kgc(J->pt, ~(ptrdiff_t)rc));
+    /* Only upvalue-free closures can be created from inside a trace. */
+    if (pt->sizeuv != 0)
+      goto nyibc;
+    rc = lj_ir_call(J, IRCALL_lj_func_newL_jit,
+		    lj_ir_kgc(J, obj2gco(pt), IRT_PROTO), getcurrf(J));
+    break;
+    }
+
+  nyibc:
     setintV(&J->errinfo, (int32_t)op);
     lj_trace_err_info(J, LJ_TRERR_NYIBC);
     break;

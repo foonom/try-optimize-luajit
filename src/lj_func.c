@@ -182,6 +182,17 @@ GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
   return fn;
 }
 
+#if LJ_HASJIT
+/* Create a new upvalue-free Lua function for an FNEW recorded into a trace.
+** The GC check is performed by the trace at the next safe point (IR_CALLA).
+*/
+GCfunc *lj_func_newL_jit(lua_State *L, GCproto *pt, GCfuncL *parent)
+{
+  lj_assertL(pt->sizeuv == 0, "FNEW with upvalues is not recorded");
+  return func_newL(L, pt, tabref(parent->env));
+}
+#endif
+
 void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *fn)
 {
   MSize size = isluafunc(fn) ? sizeLfunc((MSize)fn->l.nupvalues) :
