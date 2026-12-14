@@ -14,11 +14,17 @@ on:
       state_branch:
         description: "Git branch used to persist autonomous progress and AI docs"
         required: false
-        default: "opencode-ralph-state"
+        default: "dev"
       max_chains:
         description: "Max runner handoffs in a single autonomous chain"
         required: false
         default: "25"
+      auto_refill_tasks:
+        description: "Autonomously profile and add new src/ tasks when TASKS.md finishes"
+        type: choice
+        options: ["true", "false"]
+        required: false
+        default: "true"
   repository_dispatch:
     types: [continue_luajit_loop]
 
@@ -26,7 +32,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: opencode-luajit-${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'opencode-ralph-state' }}
+  group: opencode-luajit-${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'dev' }}
   cancel-in-progress: false
 
 jobs:
@@ -37,8 +43,9 @@ jobs:
     env:
       MAX_ITERATIONS: ${{ github.event.inputs.max_iterations || github.event.client_payload.max_iterations || '50' }}
       MAX_RUNTIME_SECONDS: ${{ github.event.inputs.max_runtime_seconds || github.event.client_payload.max_runtime_seconds || '18000' }}
-      STATE_BRANCH: ${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'opencode-ralph-state' }}
+      STATE_BRANCH: ${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'dev' }}
       MAX_CHAINS: ${{ github.event.inputs.max_chains || github.event.client_payload.max_chains || '25' }}
+      AUTO_REFILL_TASKS: ${{ github.event.inputs.auto_refill_tasks || github.event.client_payload.auto_refill_tasks || 'true' }}
       CHAIN_DEPTH: ${{ github.event.client_payload.chain_depth || '0' }}
       QUICK_QUOTA_STREAK: ${{ github.event.client_payload.quick_quota_streak || '0' }}
 
@@ -87,6 +94,8 @@ jobs:
       - name: Run Autonomous OpenCode Loop
         id: loop
         working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -u
           for val in "$MAX_ITERATIONS" "$MAX_RUNTIME_SECONDS" "$MAX_CHAINS" "$CHAIN_DEPTH" "$QUICK_QUOTA_STREAK"; do
@@ -99,18 +108,26 @@ jobs:
           START_TIME=$(date +%s)
           START_HEAD=$(git rev-parse HEAD)
           export PATH="$HOME/.opencode/bin:$PATH"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
 
           REASON="max_iterations"
           ITER=0
           CONSECUTIVE_FAILURES=0
-          ITER_TIMEOUT="300m"
+          CONSECUTIVE_EMPTY_DISCOVERY=0
 
-          #PROMPT="Read AGENTS.md (if present), TASKS.md, BENCH_LOG.md (if present), and recent git log (-n 5 --oneline). Pick the next unchecked task in TASKS.md. Make one small, well-scoped change for LuaJIT optimization, unit tests, or regression tests. Run ./check.sh before finishing; do not mark a task [x] unless ./check.sh exits 0. Update TASKS.md and BENCH_LOG.md/notes as needed, then commit your changes with a clear message."
-          PROMPT="Follow AGENTS.md strictly. Read TASKS.md, the tail of BENCH_LOG.md, and git log -n 5 --oneline. Pick ONE unchecked optimization task in TASKS.md and implement a real, measurable speedup in src/ (plus a single regression test in test/regression/ if needed). Do NOT do test-only, benchmark-only, or planning-only commits, and do NOT modify AGENTS.md. Verify improvement via same-runner A/B benchmarking against baseline HEAD and deterministic -jv/-jdump metrics, run ./check.sh (must exit 0), update TASKS.md and BENCH_LOG.md concisely, and git commit locally."
+          OPT_PROMPT="Follow AGENTS.md strictly. Read TASKS.md, the tail of BENCH_LOG.md, and git log -n 5 --oneline. Pick ONE unchecked optimization task in TASKS.md and implement a real, measurable speedup in src/ (plus a single regression test in test/regression/ if needed). Do NOT do test-only, benchmark-only, or planning-only commits, and do NOT modify AGENTS.md. Verify improvement via same-runner A/B benchmarking against baseline HEAD and deterministic -jv/-jdump metrics, run ./check.sh (must exit 0), keep TASKS.md concise (1-line [x] + commit hash), update BENCH_LOG.md and SHOWCASE.md (% faster vs upstream), and git commit locally."
+
+          DISCOVERY_PROMPT="Follow AGENTS.md strictly. TASKS.md has no remaining unchecked tasks. First, summarize/prune older [x] entries in TASKS.md (archive verbose notes if needed so TASKS.md stays under 80 lines). Next, profile LuaJIT against upstream across bench/*.lua and realistic macro workloads (using -jv, -jdump, and CPU/C hotspot profiling) to find the next highest-impact bottlenecks in src/ (e.g., trace aborts, IR/fold/sink/mem passes, register allocation/asm, GC, interpreter/VM, FFI, or hot C paths) without repeating already-finished or rejected ideas. Refresh SHOWCASE.md with up-to-date upstream vs HEAD % faster comparisons (keeping any showcase data expected by ./check.sh in sync), append 4-5 concrete new unchecked [ ] src/ optimization tasks to TASKS.md, run ./check.sh (must exit 0), and git commit locally."
 
           while [ "$ITER" -lt "$MAX_ITERATIONS" ]; do
-            if [ -f TASKS.md ] && ! grep -qE '^\s*[-*]\s*\[ \]' TASKS.md; then
-              echo "All tasks in TASKS.md are checked. Stopping loop."
+            HAS_TASKS="false"
+            if [ -f TASKS.md ] && grep -qE '^\s*[-*]\s*\[ \]' TASKS.md; then
+              HAS_TASKS="true"
+              CONSECUTIVE_EMPTY_DISCOVERY=0
+            fi
+
+            if [ "$HAS_TASKS" = "false" ] && [ "$AUTO_REFILL_TASKS" != "true" ]; then
+              echo "All tasks in TASKS.md are checked and auto_refill_tasks=false. Stopping loop."
               REASON="completed"
               break
             fi
@@ -124,8 +141,16 @@ jobs:
             fi
 
             ITER=$((ITER + 1))
+            ITER_START_HEAD=$(git rev-parse HEAD)
+            ACTIVE_PROMPT="$OPT_PROMPT"
+            MODE_LABEL="optimize"
+            if [ "$HAS_TASKS" = "false" ]; then
+              ACTIVE_PROMPT="$DISCOVERY_PROMPT"
+              MODE_LABEL="discover"
+            fi
+
             echo "=========================================="
-            echo "Iteration ${ITER}/${MAX_ITERATIONS} (elapsed: ${ELAPSED}s, chain: ${CHAIN_DEPTH}/${MAX_CHAINS})"
+            echo "Iteration ${ITER}/${MAX_ITERATIONS} [${MODE_LABEL}] (elapsed: ${ELAPSED}s, chain: ${CHAIN_DEPTH}/${MAX_CHAINS})"
             echo "=========================================="
 
             LOG_FILE="/tmp/opencode_iter_${ITER}.log"
@@ -134,9 +159,15 @@ jobs:
             touch "$MARKER_FILE"
 
             set +e
-            opencode run --standalone --auto --archived --print-logs "$PROMPT" </dev/null 2>&1 | tee "$LOG_FILE"
+            env -u GH_TOKEN opencode run --standalone --auto --archived --print-logs "$ACTIVE_PROMPT" </dev/null 2>&1 | tee "$LOG_FILE"
             RC=${PIPESTATUS[0]}
             set -e
+
+            # Push immediately if this iteration created a clean local commit
+            if [ "$(git rev-parse HEAD)" != "$ITER_START_HEAD" ]; then
+              git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:${STATE_BRANCH}" || \
+                echo "Mid-loop push failed; final step will rebase and retry."
+            fi
 
             COMBINED_LOG="$LOG_FILE"
             if [ -d "$HOME/.local/share/opencode/log" ]; then
@@ -153,13 +184,8 @@ jobs:
               break
             fi
 
-            if [ "$RC" -eq 124 ]; then
-              echo "opencode timed out after ${ITER_TIMEOUT} on iteration $ITER."
-            elif [ "$RC" -ne 0 ]; then
-              echo "opencode exited with status $RC on iteration $ITER."
-            fi
-
             if [ "$RC" -ne 0 ]; then
+              echo "opencode exited with status $RC on iteration $ITER."
               CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
               if [ "$CONSECUTIVE_FAILURES" -ge 3 ]; then
                 echo "Hit $CONSECUTIVE_FAILURES consecutive non-quota failures. Stopping loop."
@@ -169,12 +195,25 @@ jobs:
               sleep 5
             else
               CONSECUTIVE_FAILURES=0
+              if [ "$HAS_TASKS" = "false" ]; then
+                if ! grep -qE '^\s*[-*]\s*\[ \]' TASKS.md 2>/dev/null; then
+                  CONSECUTIVE_EMPTY_DISCOVERY=$((CONSECUTIVE_EMPTY_DISCOVERY + 1))
+                  if [ "$CONSECUTIVE_EMPTY_DISCOVERY" -ge 2 ]; then
+                    echo "Discovery runs added no new tasks. Stopping loop."
+                    REASON="completed"
+                    break
+                  fi
+                fi
+              fi
             fi
           done
 
+          END_TIME=$(date +%s)
+          TOTAL_ELAPSED=$((END_TIME - START_TIME))
           END_HEAD=$(git rev-parse HEAD)
+
           NEXT_QUICK_QUOTA_STREAK=0
-          if [ "$REASON" = "quota_exceeded" ] && [ "$ITER" -le 1 ] && [ "$START_HEAD" = "$END_HEAD" ]; then
+          if [ "$REASON" = "quota_exceeded" ] && [ "$TOTAL_ELAPSED" -lt 180 ] && [ "$START_HEAD" = "$END_HEAD" ]; then
             NEXT_QUICK_QUOTA_STREAK=$((QUICK_QUOTA_STREAK + 1))
           fi
 
@@ -193,35 +232,50 @@ jobs:
           echo "should_continue=$SHOULD_CONTINUE" >> "$GITHUB_OUTPUT"
 
       - name: Commit & Push State to Git Branch
+        id: persist
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOOP_REASON: ${{ steps.loop.outputs.reason }}
         run: |
           set -euo pipefail
-          # Always preserve task/benchmark tracking docs
-          git add -f TASKS.md BENCH_LOG.md 2>/dev/null || true
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git_auth() {
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" "$@"
+          }
 
-          # Only commit leftover uncommitted code changes if the workspace passes ./check.sh
-          OTHER_CHANGES=$(git status --porcelain | grep -vE '^.. (TASKS\.md|BENCH_LOG\.md)$' || true)
+          make -C src clean >/dev/null 2>&1 || true
+
+          OTHER_CHANGES=$(git status --porcelain | grep -vE '^.. (TASKS\.md|BENCH_LOG\.md|SHOWCASE\.md)$' || true)
           if [ -n "$OTHER_CHANGES" ]; then
             if [ ! -x ./check.sh ] || ./check.sh; then
+              make -C src clean >/dev/null 2>&1 || true
               git add -A
             else
-              echo "Skipping uncommitted code changes because ./check.sh failed (partial/interrupted edit)."
+              echo "./check.sh failed on leftover edits; saving WIP to wip/${STATE_BRANCH} and /tmp/uncommitted_wip.patch."
+              WIP_BASE=$(git rev-parse HEAD)
+              git add -A
+              git diff --cached > /tmp/uncommitted_wip.patch || true
+              if ! git diff --cached --quiet; then
+                git commit -m "wip(ralph): interrupted edits (${LOOP_REASON:-unknown}, run ${GITHUB_RUN_ID})"
+                git_auth push -f origin "HEAD:refs/heads/wip/${STATE_BRANCH}" || true
+                git reset --hard "$WIP_BASE"
+              fi
             fi
           fi
 
+          git add -f TASKS.md BENCH_LOG.md SHOWCASE.md 2>/dev/null || true
           if ! git diff --cached --quiet; then
             git commit -m "chore(ralph): persist loop state (${LOOP_REASON:-checkpoint})"
           fi
 
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" pull --rebase origin "$STATE_BRANCH"
-          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:${STATE_BRANCH}"
+          git reset --hard HEAD
+          git clean -fd
+          git_auth pull --rebase origin "$STATE_BRANCH"
+          git_auth push origin "HEAD:${STATE_BRANCH}"
 
       - name: Trigger Next Runner
-        if: ${{ !cancelled() && steps.loop.outputs.should_continue == 'true' }}
+        if: ${{ !cancelled() && steps.loop.outputs.should_continue == 'true' && steps.persist.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOOP_REASON: ${{ steps.loop.outputs.reason }}
@@ -236,6 +290,7 @@ jobs:
             --arg max_runtime_seconds "$MAX_RUNTIME_SECONDS" \
             --arg state_branch "$STATE_BRANCH" \
             --arg max_chains "$MAX_CHAINS" \
+            --arg auto_refill_tasks "$AUTO_REFILL_TASKS" \
             --argjson chain_depth "$((CHAIN_DEPTH + 1))" \
             --argjson quick_quota_streak "${NEXT_QUICK_QUOTA_STREAK:-0}" \
             '{
@@ -247,6 +302,7 @@ jobs:
                 max_runtime_seconds: $max_runtime_seconds,
                 state_branch: $state_branch,
                 max_chains: $max_chains,
+                auto_refill_tasks: $auto_refill_tasks,
                 chain_depth: $chain_depth,
                 quick_quota_streak: $quick_quota_streak
               }
@@ -266,5 +322,6 @@ jobs:
           name: opencode-loop-logs-${{ github.run_id }}
           path: |
             /tmp/opencode_iter_*.log
+            /tmp/uncommitted_wip.patch
             ~/.local/share/opencode/log/*.log
           if-no-files-found: ignore
