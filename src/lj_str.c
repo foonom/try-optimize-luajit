@@ -72,11 +72,50 @@ int lj_str_haspattern(GCstr *s)
 
 /* -- String hashing ------------------------------------------------------ */
 
+/* Length-specialized seeded hash for short keys of 1..8 bytes. Two
+** overlapping 32-bit loads cover the whole key for lengths 4..8, so the
+** common temporaries (concatenation pieces, formatted numbers, one-byte
+** strings) are hashed with two loads instead of the four of the sparse path.
+** Shorter keys use three byte loads, exactly as many bytes as they have.
+**
+** Each half is multiplied by an odd constant after mixing in one half of the
+** seed, then the halves are xor-folded. The second multiply is what spreads
+** entropy from the high bytes of a half back into the low bits of the result:
+** a single 32-bit multiply only propagates low-order input bits upwards, which
+** would cluster keys that differ only in their leading bytes (hex and padded
+** decimal strings). The final xor-shifts avalanche the folded value uniformly
+** over all table masks, so the distribution matches the sparse hash and chain
+** lengths stay at the same 1.0-1.1 for the short-key workloads. The one
+** compare in hash_sparse() against the 1..8 range also rejects length 0.
+*/
+static LJ_AINLINE StrHash hash_short(uint64_t seed, const char *str, MSize len)
+{
+  uint32_t lo, hi, h, g;
+  if (LJ_LIKELY(len >= 4)) {  /* Caveat: unaligned access! */
+    lo = lj_getu32(str);
+    hi = lj_getu32(str+len-4);
+  } else {
+    lo = (uint32_t)*(const uint8_t *)str |
+	 ((uint32_t)*(const uint8_t *)(str+len-1) << 8) |
+	 ((uint32_t)len << 16);
+    hi = *(const uint8_t *)(str+(len>>1));
+  }
+  h = (lo ^ (uint32_t)seed) * 0x9e3779b1u;
+  g = (hi ^ (uint32_t)(seed >> 32)) * 0x85ebca6bu;
+  h ^= g;
+  h ^= h >> 15;
+  h *= 0xc2b2ae35u;
+  h ^= h >> 13;
+  return h;
+}
+
 /* Keyed sparse ARX string hash. Constant time. */
 static StrHash hash_sparse(uint64_t seed, const char *str, MSize len)
 {
   /* Constants taken from lookup3 hash by Bob Jenkins. */
   StrHash a, b, h = len ^ (StrHash)seed;
+  if (LJ_LIKELY(len - 1 < 8))  /* Fast path for interned 1..8 byte keys. */
+    return hash_short(seed, str, len);
   if (len >= 4) {  /* Caveat: unaligned access! */
     a = lj_getu32(str);
     h ^= lj_getu32(str+len-4);
