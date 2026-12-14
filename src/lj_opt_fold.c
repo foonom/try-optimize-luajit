@@ -1498,19 +1498,25 @@ LJFOLDF(simplify_intmod_k)
     else
       r = fold_intmod_magic(J, fins->op1, ud);
     if (r) {
-      IRRef mask;
-      if (k < 0)  /* r != 0 ==> r - ud (maps an exact multiple to 0, too). */
-	mask = emitir(IRTI(IR_BSAR),
-		      emitir(IRTI(IR_SUB), r, lj_ir_kint(J, 1)),
-		      lj_ir_kint(J, 31));
-      else  /* r == ud ==> 0 (negative exact multiple). */
-	mask = emitir(IRTI(IR_BSAR),
-		      emitir(IRTI(IR_SUB), r, lj_ir_kint(J, (int32_t)ud)),
-		      lj_ir_kint(J, 31));
-      mask = emitir(IRTI(IR_BXOR), mask, lj_ir_kint(J, -1));
-      return emitir(IRTI(IR_SUB), r,
-		    emitir(IRTI(IR_BAND), mask,
-			   lj_ir_kint(J, (int32_t)ud)));
+      IRRef rk;
+      if (k < 0) {
+	/* r is in [0,ud]: r != 0 ==> r - ud, an exact multiple ==> 0. */
+	IRRef mask = emitir(IRTI(IR_BSAR),
+			    emitir(IRTI(IR_SUB), r, lj_ir_kint(J, 1)),
+			    lj_ir_kint(J, 31));
+	mask = emitir(IRTI(IR_BXOR), mask, lj_ir_kint(J, -1));
+	return emitir(IRTI(IR_SUB), r,
+		      emitir(IRTI(IR_BAND), mask,
+			     lj_ir_kint(J, (int32_t)ud)));
+      }
+      /* r is in [0,ud]: r < ud stays, r == ud is an exact multiple ==> 0.
+      ** (r-ud) >> 31 is -1 for r < ud and 0 for r == ud, so a single BAND
+      ** with r selects between r and 0 (3 IR ops instead of a mask+SUB).
+      */
+      rk = emitir(IRTI(IR_BSAR),
+		  emitir(IRTI(IR_SUB), r, lj_ir_kint(J, (int32_t)ud)),
+		  lj_ir_kint(J, 31));
+      return emitir(IRTI(IR_BAND), r, rk);
     }
   }
 #endif
