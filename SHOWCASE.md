@@ -1,155 +1,148 @@
 # Showcase
 
-**TL;DR: this repository does not contain a faster LuaJIT.** The VM source is
-upstream LuaJIT `b82d612`, byte-for-byte. What this repository adds is a
-benchmark suite, a regression/trace-diagnostic harness and a lot of measured,
-gated detail about what the VM actually does. Measured honestly against
-upstream, the performance difference is zero: geometric mean
-**1.0015 (+0.15%)** over 103 benchmarks, median absolute difference **0.08%**,
-99/103 within ±1% and 100/103 within ±2%. That is the result, and this page
-explains how it was obtained and why you should not believe any smaller
-difference you see in a microbenchmark table, including this one.
+**TL;DR:** measured against pristine upstream LuaJIT `b82d612` on this host,
+this tree is **0.8466 geometric mean (-15.34%)** over **103 benchmarks** in
+**24 benchmark files**, with all checksums identical and all `-jv` trace
+counts identical. The gain is real but concentrated: it comes from string
+creation/formatting, dead-allocation elimination and GC/allocator work, not
+from a uniformly faster interpreter. One row (`buffer/putf`, +45.9%) is a
+genuine regression and is documented below.
 
-## The VM is upstream, unchanged
+Earlier revisions of this file said the opposite: that "this repository does not contain a faster LuaJIT", which was correct at the time. `src/` was
+byte-identical to upstream and the only deltas were measurement artifacts.
+Since then, phases 36-44 changed `src/`; downstream sections keep the old
+methodology and its lessons, and the numbers are new.
 
-The vendored source was imported in
-`8f1bf88 Vendor upstream LuaJIT b82d612 and harden check.sh`; no commit since
-then has changed `src/`. A fresh upstream clone at the same commit differs only
-in the generated version stamp:
-
-```sh
-git clone --depth 50 https://github.com/LuaJIT/LuaJIT.git /tmp/opencode/upstream-luajit
-(cd /tmp/opencode/upstream-luajit && make -j"$(nproc)")
-diff -r --exclude='*.o' --exclude='*.a' --exclude='*.so' --exclude=luajit \
-  --exclude=minilua --exclude=buildvm --exclude=jit --exclude=host \
-  --exclude=buildvm_arch.h /tmp/opencode/upstream-luajit/src src
-# only src/luajit.h and src/luajit_relver.txt differ (version stamp)
-```
-
-The one-line version strings are the only byte difference in the built
-binaries, too: `cmp -l` reports 240 differing bytes between the two 612,584-byte
-executables, all of them the version literal.
-
-So any performance work in this repository has been on the *measurements*, not
-on the VM: finding trace-abort shapes in benchmark programs, documenting them,
-and gating them. Phase 2 of `TASKS.md` is explicit that its "optimizations"
-changed benchmark workloads (for example a single-loop three-way quicksort
-partition) and not `src/`.
-
-## The numbers, measured properly
-
-The comparison is rerun in `BENCH_LOG.md`
-("Upstream comparison, path-controlled"), using `bench/run_bench.sh` — the same
-harness that produces every other row in that log — with both builds installed
-at **equal-length paths**, five timed runs per benchmark, three interleaved
-reports per build, median of medians.
+## The comparison
 
 | Metric | Value |
 | --- | ---: |
 | Benchmarks compared | 103 |
 | Checksums identical | 103/103 |
-| Geometric mean (ours / upstream) | 1.0015 (+0.15%) |
-| Median absolute delta | 0.08% |
-| Within ±1% | 99/103 |
-| Within ±2% | 100/103 |
-| `-jv` trace counts identical | 24/24 benchmark files |
+| Geometric mean (ours / upstream) | 0.8466 (-15.34%) |
+| Median absolute delta | 0.23% |
+| Within ±1% | 62/103 |
+| Within ±2% | 66/103 |
+| `-jv` trace counts identical | 24/24 files, 144/144 runs |
+| `-jv` aborts | 0 |
 
-The raw per-benchmark table is in `BENCH_LOG.md`. The only non-trivial deltas
-are `refl/getmetatable` (+10.1%, but the upstream build's own three medians
-span 12.1%), `buffer/reserve` (+5.0%, ours span 5.5%) and
-`algorithms/comparator_sort` (-2.7%). None of them is attributable to the
-code, as the next section shows.
+The full 103-row table, the method and the raw reports are in `BENCH_LOG.md`
+("Upstream comparison, path-controlled (2026-12-14)"). Both interpreters were
+installed at equal-length paths with their own `jit/` directories, run
+interleaved three times each with `bench/run_bench.sh RUNS=5`, and compared
+as medians of medians. A third control build with pristine `b82d612`
+sources reproduces the upstream column, so the deltas are source effects.
 
-## Why per-benchmark numbers are not a scoreboard
+Per-optimization contributions, measured against the same baseline:
 
-The first version of this comparison (also in `BENCH_LOG.md`) reported
-`ffi/fill_big` as 5.5% faster in this tree. `src/` is identical, so that
-looked like noise — until the same binary was measured from a second path:
+| Change | Benchmark | Delta |
+| --- | --- | ---: |
+| `TNEW` range guard + sinking (ph39) | `table/new_var` | -97.9% |
+| buffer length folding (ph38) | `strfast/rep`, `rep_sep` | -96.9%, -95.7% |
+| integral + `k/8` number formatting (ph43/44) | `table/concat_num` | -59.2% |
+| ... same formatting path | `table/concat_bounds` | -51.5% |
+| cdata `div` reuse for `%` (ph42c) | `cdata/divmod` | -42.6% |
+| ... same formatting path | `conv/tostring` | -31.8% |
+| short-string arena (ph42) | `bit/hex`, `bit64/tohex` | -31.6%, -31.4% |
+| ... short-string arena | `buffer/codec`, `pattern/match` | -30.7%, -27.7% |
+| ... short-string arena | `conv/tonumber`, `fmt/int` | -28.4%, -18.4% |
+| `#` of `ffi.string()`/`buffer:get()` (ph40) | `ffi/string`, `buffer/get` | -14.7%, -15.8% |
+| ... short-string arena | `string/concat`, `pattern/gsub` | -12.9%, -12.2% |
 
-| Interpreter | `ffi/fill_big` median, 3 reports |
+## Two rows are not a speedup you can spend
+
+`table/new_var` and `strfast/rep` are allocation-elimination wins on
+deliberately minimal workloads: one stores and reloads a single value through
+a fresh table (the `TNEW` sinks, the loop becomes scalar code), the other only
+observes `#string.rep` (the length folds to arithmetic, the allocation is
+dropped). The official run_bench rows are honest measurements of those
+programs, and the optimizer change is real - `table.lua` drops from 832 to 826
+recorded IR instructions and `strfast.lua` from 699 to 685 - but a real
+program that consumes the table or the string bytes does not get 50x. The
+string-pool and formatting rows above are the ones backed by realistic work.
+
+## The one real regression
+
+`buffer/putf` is 39.433 ms versus upstream's 27.029 ms (+45.9%), stable
+within each process but bimodal across processes (31.3-32.6, 39.4-39.8, 49.4
+ms). Nine fresh processes per build put the blame on the phase-44 `k/8` block
+inside `lj_strfmt_wfnum`: removing only that block from this tree restores
+26.5-27.1 ms, while adding it to pristine upstream costs +3% (27.7-29.3 ms).
+`%.1f` never takes either fast path, so the cost is the extra call/frame the
+`strfmt_wfrac8()` call site imposes on `lj_strfmt_wfnum`, amplified by code
+layout in an already shifted binary. Dispatching the G14 fast path out of
+line, so `lj_strfmt_wfnum` keeps its upstream shape, is the first task in
+`TASKS.md`.
+
+The remaining slow rows (`refl/debug_getmetatable` +5.0%, `iter/next` +2.9%,
+`algorithms/sieve` +2.2%, `ffi/memcpy` +1.5%, `buffer/ref` +1.3%,
+`refl/type` +1.2%) are within or next to their own three-report spreads;
+`math/random`, this host's layout canary, is +0.0%.
+
+## Why the old file said "no speedup", and what that taught us
+
+The previous version of this page was a warning about microbenchmark
+arithmetic, and its central experiment is still the reason every number here
+is path-controlled. That version reported `ffi/fill_big` as 5.5% faster in
+this tree even though `src/` was byte-identical to upstream. Re-measuring the
+**same binary bytes** from two install paths:
+
+| Interpreter | `ffi/fill_big` median (ms), 3 reports |
 | --- | --- |
-| `src/luajit` in this repository (68-byte path) | 18.309 / 18.320 / 18.303 ms |
-| the same file copied to `/tmp/opencode/build-ours-26/src/luajit` (38-byte path) | 19.306 / 19.253 / 19.310 ms |
+| `src/luajit` in this repository (68-byte path) | 18.309 / 18.320 / 18.303 |
+| the same file at a 38-byte path | 19.306 / 19.253 / 19.310 |
 
-Identical bytes, 5.4% apart, purely from where the binary and its `jit/`
-modules were installed. The earlier "5.5% win" was exactly this artifact; at
-equal paths the same benchmark is -0.1%.
+Identical bytes, 5.4% apart. The JIT writes machine code into freshly mapped
+memory, and its placement/alignment moves a tight loop by several percent. So
+the rules this repository enforces are unchanged:
 
-That is not unusual for microbenchmarks: the JIT writes machine code into
-freshly mapped memory, and its layout, alignment and cache-colouring can move
-a tight loop by several percent. The suite already contains another instance:
-`refl/getmetatable` varies by more than 10% between runs on this host, and an
-earlier phase found a ~1.5% phantom difference in `ffi/memcpy` that vanished
-when the two scripts were compared under equal-length file names.
+- Differences below roughly 5% are not evidence of a code change *per row*;
+  the geometric mean over 103 rows is the signal, and the per-row spreads are
+  printed next to every delta.
+- Compare interleaved runs of both builds at equal-length install paths.
+- Treat a changed checksum as "the workload changed", never as a speedup.
+- Rebuild and re-run before believing a large win: `table/new_var` and
+  `strfast/rep` were re-verified with a separate control build for exactly
+  this reason.
 
-Practical consequences, which this repository enforces rather than just
-states:
+## CPU-side profiling of realistic workloads
 
-- Differences below roughly 5% are not evidence of a code change.
-- Compare interleaved runs of both builds, at equal-length install paths.
-- Never compare absolute numbers across machines, compilers or CPU governors.
-- `bench/run_bench.sh --baseline FILE` makes this concrete: it fails a run
-  only when a benchmark is slower than the recorded median by more than
-  `BASELINE_TOLERANCE` (default 20%) plus a small absolute slack, and it
-  treats a changed checksum as a hard failure because the workload itself
-  changed.
+The benchmark suite is useful but JIT-dominated: a 1 kHz SIGPROF sample of a
+full suite pass lands 59.8% in JIT mcode and 9.0% in libc, leaving little C
+headroom. A mixed macro workload (rxi `json.lua` encode/decode of 3,000
+nested records, `inspect.lua`, `dkjson`, Lua-source tokenizing, comparator
+sort, 20k `string.format` rows, 60k string-keyed inserts, small N-body) has a
+much larger C share, and profiling it (sampler + gprof -pg) is where the new
+`TASKS.md` entries come from:
 
-## What this repository actually adds
+| C hotspot | macro workload | whole suite |
+| --- | ---: | ---: |
+| `lj_str_new` + `hash_sparse` | 19.0% | 10.7% |
+| pattern matcher (`match`, `matchbracketclass`, `classend`, ...) | 14.3% | <1% |
+| GC (`gc_sweepstr`, `propagatemark`, `gc_sweep`) | 10.0% | <2% |
+| allocator (`lj_alloc_free`, `lj_alloc_malloc`) | 7.1% | 1.4% |
 
-The VM is upstream; the value is the ability to make claims about it and catch
-regressions in them.
+Same-runner A/B of that macro workload (seven interleaved fresh processes per
+build) is 633 ms vs 630 ms: **+0.5%, inside the ±1.5% spread**, because the
+JIT executes most of the real work. The interning, pattern-matching, string
+arena and integer-writer tasks in `TASKS.md` target the remaining C share.
 
-- **24 benchmark files** and **103 benchmarks** covering numeric loops, tables and
-  table allocation, iterators, strings and patterns, string fast functions,
-  string case/order, formatting, conversions, `unpack`, closures, coroutines,
-  calls (`pcall`/`xpcall`/vararg/tail call), metamethod dispatch, raw access,
-  reflection, bit operations (32- and 64-bit), FFI (structs, casts,
-  allocation, `memcpy`-family moves, reflection), I/O, the string buffer and
-  its serializer, int64 cdata arithmetic, and the standard algorithms.
-- Every benchmark has a **pinned checksum** and runs under `-jv` in the health
-  gate, with **per-file trace ceilings** and a **zero-unretried-abort budget**,
-  so a workload that silently stops compiling, or one that starts aborting,
-  fails `./check.sh`.
-- **38 regression files** (2,300+ assertions at the time of writing) check
-  JIT/interpreter parity, closed-form properties and dispatch behaviour of the
-  exact functions the benchmarks time, and the harness scripts are themselves
-  gated end to end: `check.sh`, the regression runner, the benchmark driver,
-  the report script, the `-jv` parser, the unit suite and the external corpus
-  wrapper all have tests that fail when they stop judging anything.
-- The unit suite (101 assertions) and the vendored external corpus
-  (505/508 passing, 3 allowlisted 2016-era expectations) run on every check.
+## What is in `src/` now
 
-### Things the harness found that are worth knowing
-
-These are real results from the trace diagnostics, not benchmark wins:
-
-- A three-way partition expressed as one flat loop keeps quicksort in a single
-  root trace with no aborts; splitting it into a partition function or a
-  flag-first state machine reintroduced aborts or cost 3–66%.
-- An explicit stack replaced recursive quicksort's ~120 side traces with ~50;
-  a small-range insertion sort did not reduce trace count and introduced new
-  aborts.
-- `table.sort` with a Lua comparator is stitched into the trace
-  (`stitch table.sort`), so it needs no `jit.off` and no allowlist entry.
-- Advancing an *array* cdata pointer one element at a time aborts recording
-  (`guard would always fail`); the benchmark casts to a typed pointer instead.
-  This is documented as a rejection, not papered over.
-- Creating a closure inside a traced loop (`FNEW`) and unwinding through
-  `pcall` are NYI in the recorder; `xpcall` with a hot Lua callee occasionally
-  aborts (`NYI: return to lower frame`), which is why the benchmark uses a C
-  fast-function callee.
-- A GC finalizer running during trace recording aborts and is retried at the
-  same origin. The gate distinguishes *retried* from *unretried* aborts so the
-  asynchronous case cannot hide a structural one.
-- `string.sub` results only survive if something observes the bytes (a key, a
-  length); otherwise the allocation is folded away. Checksums cannot catch
-  that, so the gate pins trace shapes too.
-- `bit.tobit(1.5) == 2` on this host: the double-to-int32 conversion rounds
-  half to even, in the interpreter and JIT alike.
-
-The harness has also caught itself: a stale checksum pair in the 64-bit bit
-benchmarks and a stale benchmark-file count in `BENCH_LOG.md` were both found
-and fixed by adding gates and cross-checks, which is the point.
+- Recorder/optimizer: `TNEW` bound analysis in `lj_ffrecord.c`, buffer-length
+  folding in `lj_opt_fold.c`, cdata `%`/`div` node reuse in `lj_crecord.c`.
+- Machine code: SSE2 `math.ldexp()` scaling in `lj_asm_x86.h`.
+- Runtime C: chunked `string.rep` fill, inline short-string compare,
+  bounded short-string arena with batched GC string-chain sweeps, integral
+  and `k/8` number-formatting fast paths.
+- Every change is paired with a regression file: the suite now has 47
+  regression files, the 101-assertion unit suite and the vendored external
+  corpus at 505/508 (3 allowlisted 2016-era expectations), all driven by
+  `./check.sh`.
+- The benchmark gate is unchanged and still fails on a checksum change, a
+  trace-count change, an unretried abort or a missing benchmark: `-jv`
+  reports exactly the same per-file trace counts as upstream in all 144 runs
+  of this comparison, and zero aborts.
 
 ## Reproduce it
 
@@ -157,30 +150,23 @@ and fixed by adding gates and cross-checks, which is the point.
 make -j"$(nproc)"
 ./check.sh                          # build, unit, regression, external corpus
 RUNS=5 ./bench/run_bench.sh         # full markdown report
-./bench/run_bench.sh numeric.lua    # one file while iterating
-./bench/run_bench.sh --append BENCH_LOG.md
+./bench/run_bench.sh --append BENCH_LOG.md --baseline BENCH_LOG.md
 ```
 
-For an upstream comparison, build the clone, copy both interpreters (with
-their sibling `jit/` directories) to equal-length paths, and run the harness
-interleaved with `LUAJIT=/path/to/build/src/luajit`. The exact commands and
-the 103-row table are in `BENCH_LOG.md`.
-
-## What a real win would look like
-
-Changing `src/`, keeping every checksum identical, adding no unretried trace
-abort, and then showing a delta that survives (a) repeated interleaved runs of
-both builds at equal-length paths and (b) a rebuild of each, because binary
-layout alone can move a microbenchmark by several percent. Until then, the
-honest number for this repository versus upstream LuaJIT is **+0.15%
-geometric mean over 103 benchmarks**, i.e. no measurable difference.
+For the upstream comparison: `git clone` LuaJIT at `b82d612`, `make` it, copy
+both interpreters (with their sibling `jit/` directories) to equal-length
+paths, then run `bench/run_bench.sh` interleaved with
+`LUAJIT=/path/to/build/src/luajit`. The exact commands, the 103-row table and
+the control-build checks are in `BENCH_LOG.md`.
 
 ## Non-goals and limitations
 
-- No VM changes; no claim of a speedup. Any statement to the contrary in the
-  history is a measurement note, not a patch to `src/`.
 - The suite measures single-threaded desktop x86-64 LuaJIT behavior with
   tens-of-milliseconds microbenchmarks. It says nothing about memory use,
   startup latency, GC throughput, ARM/MIPS/PowerPC, or large real programs.
 - Absolute times are host-specific; only checksums, trace shapes and
   same-host, same-path, interleaved comparisons are portable.
+- The geometric mean mixes two allocation-elimination microbenchmarks with
+  realistic ones; the per-row table is the honest unit of comparison, and the
+  macro-workload A/B is the honest check on real code.
+- One row regressed by 45.9%; it is listed rather than averaged away.
