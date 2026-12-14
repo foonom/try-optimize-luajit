@@ -8418,3 +8418,138 @@ symbolized: JIT mcode 13.3%, `lj_str_new` 13.1%, `lj_tab_len` 7.1%,
 allocator share halved; the short-string hash/interning path is now the single
 largest C-side cost (17.6% together with `hash_sparse`), which is the next
 `src/` target.
+
+## Phase 49: Inline the short-key string hash (2026-12-14)
+
+The phase-48 profile ended with `lj_str_new` at 13.1% and `hash_sparse` at
+4.5% of the realistic macro workload, and named the short-string hash/interning
+path as the next `src/` target. The tree already carried a length-specialized
+hash for 1..8 byte keys (`hash_short()`, committed with the interrupted quota
+iteration `7ca75d0`), but every call still entered the out-of-line
+`hash_sparse()`: each intern paid a call, re-tested the length range inside the
+callee, and only then reached the short-key code. For an intern hit -- the
+common case for concatenation pieces, formatted numbers and table keys -- that
+call is a large fraction of the C work in `lj_str_new()`.
+
+Phase 49 splits the function without changing a single hash value:
+
+1. `hash_sparse_slow()` is `LJ_NOINLINE` and contains only the sparse ARX body.
+   Its old `< 4` byte branch is gone: the wrapper routes 1..8 byte keys to
+   `hash_short()`, so the slow body is only reachable with `len > 8`.
+2. `hash_sparse()` is now a small `LJ_AINLINE` dispatcher. It inlines
+   `hash_short()` into `lj_str_new()`, `lj_str_resize()` and
+   `lj_str_rehash_chain()`, and only makes a call for keys longer than 8 bytes.
+
+The dispatcher takes exactly the branch the old function took, and
+`hash_short()` is byte-for-byte unchanged, so hashes, `sid`s, intern identity,
+chain placement and the `LUAJIT_SECURITY_STRHASH` secondary-hash behaviour are
+identical to phase 48. Only the call structure changed.
+
+### Same-runner A/B
+
+**C interning microbenchmark.** A small C harness links the static library,
+interns 4,096 pre-built keys with `lua_pushlstring()` in a tight loop and stops
+the GC, so the measurement is the hit path of `lj_str_new()` itself (hash,
+table probe, chain compare, return). Minimum of five interleaved runs,
+12,000,000 pushes per sample, `taskset -c 2`:
+
+| Key lengths | base `7ca75d0`/HEAD (ns/key) | phase 49 (ns/key) | delta |
+| --- | ---: | ---: | ---: |
+| 1..3  | 12.381 | 11.011 | -11.07% |
+| 1..8  | 9.091 | 7.719 | -15.09% |
+| 1..12 | 8.566 | 7.652 | -10.67% |
+| 1..16 | 8.716 | 7.842 | -10.03% |
+| 1..32 | 10.376 | 10.424 | +0.46% (noise) |
+
+The medians agree (1..8: 9.449 -> 7.844 ns/key), and lengths above the fast
+path are neutral: they still make the one long-key call, they only stop paying
+a short-key call on the way there.
+
+**Macro workload.** The phase-48 mixed workload (`jsonish`, `keyed`, `tostr`,
+`tokenize`; one process per sample, `taskset -c 2`, wall clock) with one clean
+31-pair interleaved campaign:
+
+| Metric | base (us) | phase 49 (us) | delta |
+| --- | ---: | ---: | ---: |
+| minimum | 716337 | 702175 | -1.98% |
+| median  | 727249 | 713469 | -1.89% |
+| per-pair median | | | -1.89% |
+| per-pair mean   | | | -2.10% |
+
+Three independent campaigns on the same runner gave per-session medians of
+-2.20%, -0.85% and -1.89% (minima -2.15%, -1.95%, -1.98%), so the effect is a
+real 1-2% on intern-heavy code, not a single quiet minute.
+
+**Full suite.** Seven interleaved rounds of `RUNS=5` per build, 103 benchmarks
+each, 14 reports:
+
+| Metric | result |
+| --- | ---: |
+| Checksums identical | 103/103 in all 14 reports |
+| Per-round geomean range | -2.927% .. +2.472% |
+| Per-round geomean, median | +0.074% |
+| Per-round total, median | -0.129% |
+| Geomean of round medians | +0.570% |
+| Total of round medians | +0.361% |
+
+That is neutral within this runner's noise: splitting the seven base reports
+in half gives +3.915%, splitting the seven phase-49 reports gives +3.125%.
+The whole suite is dominated by JIT mcode and non-string work, so a neutral
+result is expected.
+
+**String-heavy subset.** The seven string/format/buffer files (`conv`,
+`strfast`, `string`, `fmt`, `strops`, `table`, `buffer`; 38 benchmarks),
+nine interleaved rounds of `RUNS=9`:
+
+| Metric | result |
+| --- | ---: |
+| Per-round geomean range | -2.732% .. +0.566% |
+| Per-round geomean, median | -1.247% |
+| Geomean of round medians | -1.326% |
+| Total of round medians | -1.449% |
+
+Eight of the nine rounds are negative. The rows that move most are the
+interning-heavy ones: `strfast/sub` -4.83%, `strops/lower` -4.24%,
+`strops/reverse` -4.03%, `strops/upper` -3.88%, `fmt/int` -3.63%,
+`table/hash_sum` -3.54%, `fmt/str` -3.54%, `fmt/char` -3.43%,
+`conv/tonumber` -2.95%, `conv/tostring` -2.12%. The other signs are at the
+sub-2% level; the +4.7% `conv/tostring` row in the full-suite table does not
+reproduce here (it is -2.12% over nine focused rounds and was a JIT-layout
+artifact).
+
+### Deterministic checks
+
+- All 103 benchmark checksums are identical between the two builds in all 14
+  reports; `bench/run_bench.sh` fails on any changed workload and passed.
+- `-jv` on a deterministic short/long-key interning script produces the same
+  12-trace list under both builds. Traces 6 and 7 (both `hashdiag.lua:9`)
+  alternate order in *both* builds (base 6/10 one order, 4/10 the other;
+  phase 49 4/10 and 6/10), and the `-jdump=ir` listings are identical after
+  normalizing hex addresses and immediates.
+- `unpack.lua` has the same two known `-jv` layouts: the 4-trace layout, and
+  the 5-trace layout whose first trace is `unpack.lua:30 return`. The 5-trace
+  layout is a recorder race in both builds (base 1/50 runs, phase 49 6/50);
+  no trace line or side-trace target appears in one build only. The suite
+  reports show the same pre-existing races in `algorithms` (70/71) and
+  `strfast` (13/14), both visible *within* the base build.
+- New regression file `test/regression/tests/test_strhash.lua` (60,954
+  assertions, ~0.04 s): all lengths 0..24 built both from Lua and from a
+  non-string `ffi` buffer, every byte position of lengths 1..16 flipped,
+  two rounds of 30,000 unique 4..8 byte keys to grow the intern table and then
+  drop it for a sweep/shrink, JIT/interpreter parity, and identity of
+  `tostring`/`format`/`concat`/`rep` results with literals. It passes on the
+  phase-48 build as well, so it pins the invariants rather than the call
+  structure.
+- `./check.sh` passes: 53 regression files, the unit suite and the vendored
+  corpus at 505/508 (3 allowlisted 2016-era expectations).
+
+### What this changes in the profile
+
+`hash_sparse` no longer appears as a call in the intern-hit profile: the
+1..8 byte path is inlined into `lj_str_new`, and the long-key call remains.
+The C interning hit path is 15% faster for the common short keys and 11%
+faster for mixed 1..3 byte temporaries; the macro workload follows by about
+2%, and the string-heavy quarter of the benchmark suite by about 1.3%. The
+next `src/` target is the remaining `lj_str_new` body (chain compare and
+allocation/miss path), since the hash itself is no longer the dominant part
+of that function.

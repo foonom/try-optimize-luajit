@@ -20,12 +20,4 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph46 Pattern prefix scans + literal/class expansion fast paths (`7dd7ba6`)
 - [x] Ph47 Inline short-string payload copy, no `memcpy` call up to 32 B (`2d24ef3`)
 - [x] Ph48 Adaptive pool budget + peak-gated intern-table shrink (`0958c7d`)
-
-## Active Optimization Targets
-- [ ] Short-string hash/interning: `lj_str_new` 13.1% + `hash_sparse` 4.5% of
-  the macro profile (post-ph48; `lj_str_resize` is gone from it). Add a
-  length-specialized hash for 1-8 byte keys and keep the sparse/secondary
-  hash only for long or colliding keys, without changing `sid`s, the
-  `LUAJIT_SECURITY_STRHASH` secondary-hash behavior or intern identity.
-  Verify `test_strpool.lua`, `test_strbudget.lua`, the case/pattern/table
-  benchmarks and `-jv` trace counts.
+- [x] Ph49 Inline the 1-8 byte short-key hash in `lj_str_new` (`eff5217`)

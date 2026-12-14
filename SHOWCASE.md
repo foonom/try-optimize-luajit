@@ -21,9 +21,20 @@ same-build noise). It is an incremental result in the same sense: the headline
 numbers above still come from the phase-46 upstream run, and the suite does
 not exercise the churn pattern the phase targets.
 
+Phase 49 (inline the length-specialized 1..8 byte string hash into `lj_str_new`
+instead of calling the sparse hash out of line) is **-15.1% on a pure C
+`lua_pushlstring()` intern-hit microbenchmark for 1..8 byte keys** (9.09 ->
+7.72 ns/key), -10.7% for mixed 1..12 byte keys, about **-1.9% on the macro
+workload** (per-pair median, 31 interleaved pairs) and **-1.3% on the
+string-heavy 38-benchmark subset**, while the full 103-benchmark suite is
+neutral (+0.07% median per-round geometric mean, inside a +-3-4% split-half
+noise band). It changes no hash value, `sid` or intern identity, only the call
+structure. It is an incremental result in the same sense: the headline numbers
+above still come from the phase-46 upstream run.
+
 Earlier revisions of this file said the opposite: that "this repository does not contain a faster LuaJIT", which was correct at the time. `src/` was
 byte-identical to upstream and the only deltas were measurement artifacts.
-Since then, phases 36-48 changed `src/`; downstream sections keep the old
+Since then, phases 36-49 changed `src/`; downstream sections keep the old
 methodology and its lessons, and the numbers are new.
 
 ## The comparison
@@ -77,6 +88,9 @@ rows are incremental against the pre-change build):
 | adaptive pool budget + peak-gated shrink (ph48, vs phase 47) | macro JSON/inspect churn | -13.6% |
 | ... intern table, same macro run | 384 -> 7 resizes, 1.89M -> 16K rehashes | -99.1% |
 | ... short-string pool, same macro run | allocator misses 15.6% -> 1.1% | -93.4% |
+| inline short-key hash (ph49, vs phase 48) | C interning, 1..8 byte keys | -15.1% |
+| ... same inlining | macro JSON/keyed/tostr/tokenize | -1.9% |
+| ... same inlining | string-heavy subset (38 benchmarks) | -1.3% |
 
 ## Two rows are not a speedup you can spend
 
