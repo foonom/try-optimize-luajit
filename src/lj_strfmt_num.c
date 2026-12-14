@@ -66,9 +66,6 @@ static MSize ndigits_dec(uint32_t x)
   return t + (x > ndigits_dec_threshold[t]);
 }
 
-#define WINT_R(x, sh, sc) \
-  { uint32_t d = (x*(((1<<sh)+sc-1)/sc))>>sh; x -= d*sc; *p++ = (char)('0'+d); }
-
 /* Write 9-digit unsigned integer to buffer. */
 static char *lj_strfmt_wuint9(char *p, uint32_t u)
 {
@@ -77,17 +74,12 @@ static char *lj_strfmt_wuint9(char *p, uint32_t u)
   w = v / 10000;
   v -= w * 10000;
   *p++ = (char)('0'+w);
-  WINT_R(v, 23, 1000)
-  WINT_R(v, 12, 100)
-  WINT_R(v, 10, 10)
-  *p++ = (char)('0'+v);
-  WINT_R(u, 23, 1000)
-  WINT_R(u, 12, 100)
-  WINT_R(u, 10, 10)
-  *p++ = (char)('0'+u);
-  return p;
+  memcpy(p, lj_strfmt_digits2 + (v / 100)*2, 2);
+  memcpy(p+2, lj_strfmt_digits2 + (v % 100)*2, 2);
+  memcpy(p+4, lj_strfmt_digits2 + (u / 100)*2, 2);
+  memcpy(p+6, lj_strfmt_digits2 + (u % 100)*2, 2);
+  return p + 8;
 }
-#undef WINT_R
 
 /* -- Extended precision arithmetic --------------------------------------- */
 

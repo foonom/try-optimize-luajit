@@ -95,41 +95,71 @@ retlit:
 
 /* -- Raw conversions ----------------------------------------------------- */
 
-#define WINT_R(x, sh, sc) \
-  { uint32_t d = (x*(((1<<sh)+sc-1)/sc))>>sh; x -= d*sc; *p++ = (char)('0'+d); }
+/* Two decimal digits per byte pair: "00", "01", ..., "99". */
+LJ_DATADEF const char lj_strfmt_digits2[201] =
+  "00010203040506070809"
+  "10111213141516171819"
+  "20212223242526272829"
+  "30313233343536373839"
+  "40414243444546474849"
+  "50515253545556575859"
+  "60616263646566676869"
+  "70717273747576777879"
+  "80818283848586878889"
+  "90919293949596979899";
 
-/* Write integer to buffer. */
+/* Write u < 10000 with no leading zeroes. */
+static LJ_AINLINE char *strfmt_wint4(char *p, uint32_t u)
+{
+  uint32_t hi = u / 100;
+  if (u < 100) {
+    if (u < 10) { *p = (char)('0'+u); return p+1; }
+  } else if (hi >= 10) {
+    memcpy(p, lj_strfmt_digits2 + hi*2, 2);
+    memcpy(p+2, lj_strfmt_digits2 + (u - hi*100)*2, 2);
+    return p+4;
+  } else {
+    *p++ = (char)('0'+hi);
+  }
+  memcpy(p, lj_strfmt_digits2 + (u - hi*100)*2, 2);
+  return p+2;
+}
+
+/* Write u < 10000 as exactly four digits. */
+static LJ_AINLINE char *strfmt_wint4z(char *p, uint32_t u)
+{
+  uint32_t hi = u / 100;
+  memcpy(p, lj_strfmt_digits2 + hi*2, 2);
+  memcpy(p+2, lj_strfmt_digits2 + (u - hi*100)*2, 2);
+  return p+4;
+}
+
+/* Write integer to buffer. Two digits are emitted per step, from a table of
+** the 100 digit pairs. The value is split at 1e4 so the digit groups are
+** independent, which keeps the constant divisions off one dependency chain.
+*/
 char * LJ_FASTCALL lj_strfmt_wint(char *p, int32_t k)
 {
   uint32_t u = (uint32_t)k;
   if (k < 0) { u = ~u+1u; *p++ = '-'; }
-  if (u < 10000) {
-    if (u < 10) goto dig1;
-    if (u < 100) goto dig2;
-    if (u < 1000) goto dig3;
-  } else {
-    uint32_t v = u / 10000; u -= v * 10000;
-    if (v < 10000) {
-      if (v < 10) goto dig5;
-      if (v < 100) goto dig6;
-      if (v < 1000) goto dig7;
-    } else {
-      uint32_t w = v / 10000; v -= w * 10000;
-      if (w >= 10) WINT_R(w, 10, 10)
-      *p++ = (char)('0'+w);
-    }
-    WINT_R(v, 23, 1000)
-    dig7: WINT_R(v, 12, 100)
-    dig6: WINT_R(v, 10, 10)
-    dig5: *p++ = (char)('0'+v);
+  if (u < 100) {
+    if (u < 10) { *p = (char)('0'+u); return p+1; }
+    memcpy(p, lj_strfmt_digits2 + u*2, 2);
+    return p+2;
   }
-  WINT_R(u, 23, 1000)
-  dig3: WINT_R(u, 12, 100)
-  dig2: WINT_R(u, 10, 10)
-  dig1: *p++ = (char)('0'+u);
-  return p;
+  if (u < 10000) return strfmt_wint4(p, u);
+  {
+    uint32_t v = u / 10000, r = u - v * 10000;
+    if (v < 10000) {
+      p = strfmt_wint4(p, v);
+    } else {
+      uint32_t w = v / 10000;
+      p = strfmt_wint4(p, w);
+      p = strfmt_wint4z(p, v - w * 10000);
+    }
+    return strfmt_wint4z(p, r);
+  }
 }
-#undef WINT_R
 
 /* Write pointer to buffer. */
 char * LJ_FASTCALL lj_strfmt_wptr(char *p, const void *v)
