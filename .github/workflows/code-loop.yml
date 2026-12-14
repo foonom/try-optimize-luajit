@@ -14,7 +14,7 @@ on:
       state_branch:
         description: "Git branch used to persist autonomous progress and AI docs"
         required: false
-        default: "opencode-ralph-state"
+        default: "dev"
       max_chains:
         description: "Max runner handoffs in a single autonomous chain"
         required: false
@@ -32,7 +32,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: opencode-luajit-${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'opencode-ralph-state' }}
+  group: opencode-luajit-${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'dev' }}
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +43,7 @@ jobs:
     env:
       MAX_ITERATIONS: ${{ github.event.inputs.max_iterations || github.event.client_payload.max_iterations || '50' }}
       MAX_RUNTIME_SECONDS: ${{ github.event.inputs.max_runtime_seconds || github.event.client_payload.max_runtime_seconds || '18000' }}
-      STATE_BRANCH: ${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'opencode-ralph-state' }}
+      STATE_BRANCH: ${{ github.event.inputs.state_branch || github.event.client_payload.state_branch || 'dev' }}
       MAX_CHAINS: ${{ github.event.inputs.max_chains || github.event.client_payload.max_chains || '25' }}
       AUTO_REFILL_TASKS: ${{ github.event.inputs.auto_refill_tasks || github.event.client_payload.auto_refill_tasks || 'true' }}
       CHAIN_DEPTH: ${{ github.event.client_payload.chain_depth || '0' }}
