@@ -8135,3 +8135,124 @@ max-min over the three medians.
 | table/reuse | 23.715 | 23.734 | -0.1% | 0.0% | 0.0% | 14403600000 |
 | unpack/spread | 22.408 | 22.395 | +0.1% | 0.0% | 0.0% | 1500057000000 |
 | unpack/window | 23.502 | 23.505 | -0.0% | 0.0% | 0.0% | 2941096200000 |
+
+## Phase 47: Inline short-string payload copy (2026-12-14)
+
+`lj_str_alloc()` finished every new interned string with a 4-byte
+terminator/padding clear followed by `memcpy(strdatawr(s), str, len)`. The
+clear is one instruction, but `memcpy()` with a variable length is a libc call
+in every supported compiler, so every new string paid a call, a PLT hop and a
+size dispatch. That is the allocation part of `lj_str_new`, which phase 46's
+profile put at 15.6% of the macro workload and 6.9% of the suite, and it is
+paid exactly by the workloads that intern a lot: number formatting
+(`tostring`, `string.format("%d")`, `"k" .. i`), `string.sub`, `string.char`,
+`table.concat` and the buffer writers.
+
+`str_copy()` now copies payloads up to 32 bytes with overlapping unaligned
+limbs instead of calling out:
+
+- 8..16 bytes: one 64-bit limb at `0`, one at `len-8` (the block holds at
+  least `(len+4) & ~3` payload bytes, so the trailing limb is inside it),
+- 17..32 bytes: four limbs at `0`, `8`, `len-16`, `len-8`, which cover the
+  payload with two full head limbs and two overlapping tail limbs,
+- 4..7 bytes: two 32-bit limbs at `0` and `len-4`,
+- 2..3 bytes: two 16-bit limbs at `0` and `len-2`,
+- 1 byte: a single byte,
+- longer strings keep the `memcpy()` call.
+
+Every load stays inside the caller's `[str, str+len)` range - the source is
+often an `ffi` buffer, an SBuf or a stack buffer, not a NUL-terminated Lua
+string - and every store stays inside the freshly allocated block. The
+terminator/padding clear still runs first, so the copy only overwrites payload
+bytes it also writes; the last payload byte can never eat the terminator.
+`lj_getu64()` is the unaligned 64-bit load (built from two 32-bit loads where
+`LUAJIT_NO_UNALIGNED` forbids it, in which case `str_copy()` is a plain
+`memcpy()` for the whole range).
+
+The payload of a new string is not observable through the intern table: any
+lookup compares `len` bytes, and the terminator and padding are written by the
+same clear as before, so `lj_str_new` results, identity, hashes, `sid`s and
+`g->gc.total` accounting are unchanged. The change is one C function called
+from one place; the JIT/recorder is untouched.
+
+### Same-runner A/B
+
+Six interleaved full-suite rounds of the phase-46 build (`22c020a`) and this
+build at equal-length install paths, same bench files, same `LUA_PATH`. Each
+cell is the **minimum of the six rounds**: single rows on this shared runner
+are bimodal (phase 46's `buffer/putf`), and min-of-rounds does not lock onto a
+slow mode the way a median of three rounds can. All 103 checksums are
+identical (the harness fails the run on a checksum change) and `-jv` trace
+counts match in all 24 files.
+
+| Benchmark | base (ms) | this build (ms) | delta |
+| --- | ---: | ---: | ---: |
+| buffer/put | 15.456 | 14.584 | -5.6% |
+| table/concat_bounds | 12.388 | 11.838 | -4.4% |
+| fmt/int | 16.908 | 16.388 | -3.1% |
+| string/format | 11.813 | 11.452 | -3.1% |
+| table/concat_sepnum | 12.212 | 11.871 | -2.8% |
+| conv/tostring | 13.530 | 13.212 | -2.4% |
+| strfast/char | 24.695 | 24.139 | -2.3% |
+| string/concat | 18.038 | 17.637 | -2.2% |
+| buffer/encbuf | 18.061 | 17.675 | -2.1% |
+| pattern/match | 9.218 | 9.027 | -2.1% |
+| bit/hex | 14.408 | 14.118 | -2.0% |
+| table/concat_num | 11.496 | 11.276 | -1.9% |
+| bit64/tohex | 15.756 | 15.478 | -1.8% |
+| buffer/codec | 16.507 | 16.269 | -1.4% |
+| algorithms/sieve | 37.339 | 36.871 | -1.3% |
+| table/hash_sum | 37.599 | 37.134 | -1.2% |
+| fmt/str | 17.630 | 17.864 | +1.3% |
+| ffi/copy_big | 12.618 | 12.823 | +1.6% |
+| strfast/rep_sep | 0.660 | 0.674 | +2.1% |
+| ffi/string | 11.222 | 11.493 | +2.4% |
+| fmt/char | 21.442 | 22.299 | +4.0% |
+| **geometric mean (103 rows)** | | | **-0.32%** |
+
+Totals are 1708.5 ms -> 1703.4 ms (-0.30%). Rows that never intern a string
+still move by a few percent in both directions (`algorithms/sieve`,
+`ffi/copy_big`, `pattern/match`, `buffer/codec`, `fmt/char`): that is the
+per-process JIT mcode layout noise phase 46 documented, not a code effect, and
+it is why the per-row threshold in `SHOWCASE.md` is ~5%. The wins below that
+threshold repeat with the same sign in every focused run, which is the
+evidence that they are real:
+
+| Benchmark | min-of-7 run 1 | run 2 | full run (5 rounds) | full run (6 rounds) |
+| --- | ---: | ---: | ---: | ---: |
+| bit/hex | -2.1% | -1.9% | -1.5% | -2.0% |
+| conv/tostring | -2.0% | -2.2% | -1.7% | -2.4% |
+| conv/tonumber | -1.6% | -1.7% | -1.1% | -0.7% |
+| fmt/int | +0.8% | -1.8% | -2.0% | -3.1% |
+| string/format | +1.5% | -1.5% | -2.4% | -3.1% |
+| string/concat | -0.7% | -1.5% | -2.9% | -2.2% |
+| fmt/char | -1.5% | -0.4% | +2.2% | +4.0% |
+
+`fmt/char` and `strfast/char` build the same 1-byte strings and disagree in
+sign between runs, so the single-character path is at the noise floor; the
+number-formatting and `table.concat` rows, which build 8..16 byte strings, are
+the ones with a consistent gain. The macro workload (`jsonish`, `keyed`,
+`tostr`, `tokenize`) is 2.046-2.056 s for the base build and 2.055-2.081 s
+here (+0.5%, inside its own spread): the JIT executes most of that loop, the
+same result phase 46 measured for the profile-driven work.
+
+### Deterministic checks
+
+- All 103 benchmark checksums are identical between the two builds; the
+  benchmark gate (`bench/run_bench.sh`) fails on any change, and it passes.
+- `-jv` trace counts are identical for all 24 benchmark files (`algorithms`
+  71, `ffi` 25, `table` 32, `buffer` 21, `refl` 18, ...). `unpack.lua`
+  alternates between 4 and 5 traces with a *different* trace layout (trace 1
+  at `unpack.lua:30` in the 5-trace runs); twelve runs of the base build show
+  the same 4/5 alternation (4 4 4 4 4 4 5 4 4 4 5 4), so that is the
+  pre-existing recorder race, not this change.
+- The payload copy is exercised for every length 0..40 by the new regression
+  test (`test/regression/tests/test_strcopy.lua`, 837 assertions): strings
+  built from an `ffi` char array (a copy source that is not a Lua string and
+  not readable past `len`), from `concat`/`rep`/`sub`/`format`, across GC
+  sweeps that recycle longer blocks into shorter strings, as table keys, and
+  with the JIT on and off (`h.jit_consistent`). A mutation build whose
+  `str_copy()` keeps only the 4-byte head/tail limbs crashes the same test,
+  so it is sensitive to a truncated copy.
+- `./check.sh` passes: 51 regression files, the 101-assertion unit suite and
+  the vendored corpus at 505/508 (3 allowlisted 2016-era expectations).

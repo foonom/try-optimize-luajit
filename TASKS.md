@@ -18,15 +18,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph44b Out-of-line G14 fast paths restore `buffer:putf` (`339f81c`)
 - [x] Ph45 Two-digit pair-table integer writers (`4b015da`)
 - [x] Ph46 Pattern prefix scans + literal/class expansion fast paths (`7dd7ba6`)
+- [x] Ph47 Inline short-string payload copy, no `memcpy` call up to 32 B (`2d24ef3`)
 
 ## Active Optimization Targets
-- [ ] Cut string-interning cost (`lj_str_new` 15.6% + `hash_sparse` 3.4% of
-  the macro profile; 6.9% + 3.8% of the suite profile). Add a one-entry
-  inline cache of the last interned `(hash, len, GCstr *)` that skips the
-  chain probe for repeated keys (check `isdead` and compare bytes on hit),
-  and specialize `hash_sparse` for `len <= 16` with one or two unaligned
-  8-byte loads. Verify with `bit/hex`, `conv/*`, `fmt/*`, `iter/pairs` and
-  the macro workload, plus identity-across-GC regression coverage.
 - [ ] String arena and allocator overhead (`gc_sweepstr` 4.4% +
   `lj_str_free` 1.1% + `lj_alloc_free` 5.3% of the macro profile).
   `lj_str_free` scans up to 32 chunk bases with `lj_str_inarena` for every

@@ -9,6 +9,11 @@ dead-allocation elimination and GC/allocator work, not from a uniformly faster
 interpreter. The one large regression found by an earlier comparison
 (`buffer/putf`, +45.9%) is fixed: it now runs 7.0% faster than upstream.
 
+Phase 47 (inline short-string payload copies) is a further incremental
+-0.32% full-suite geometric mean, -0.30% totals, measured against the
+phase-46 build; it is reported below as an incremental row and is not folded
+into the headline figures, which come from the phase-46 upstream run.
+
 Earlier revisions of this file said the opposite: that "this repository does not contain a faster LuaJIT", which was correct at the time. `src/` was
 byte-identical to upstream and the only deltas were measurement artifacts.
 Since then, phases 36-46 changed `src/`; downstream sections keep the old
@@ -58,6 +63,10 @@ rows are incremental against the pre-change build):
 | two-digit writers (ph45, vs `339f81c`) | `buffer/putf`, `string/format` | -8.0%, -7.0% |
 | ... same writers | `buffer/put`, `conv/tostring` | -4.8%, -3.9% |
 | pattern prefix scans (ph46, vs phase 45) | `gsub`, `gmatch`, `match` | -24.8%, -22.2%, -7.2% |
+| inline short-string copy (ph47, vs phase 46) | `buffer/put` | -5.6% |
+| ... same copy, no libc call for <=32-byte payloads | `table/concat_bounds` | -4.4% |
+| ... same copy | `fmt/int`, `string/format` | -3.1%, -3.1% |
+| ... same copy | `bit/hex`, `conv/tostring` | -2.0%, -2.4% |
 
 ## Two rows are not a speedup you can spend
 
@@ -148,11 +157,12 @@ allocator tasks are in `TASKS.md`.
 - Recorder/optimizer: `TNEW` bound analysis in `lj_ffrecord.c`, buffer-length
   folding in `lj_opt_fold.c`, cdata `%`/`div` node reuse in `lj_crecord.c`.
 - Machine code: SSE2 `math.ldexp()` scaling in `lj_asm_x86.h`.
-- Runtime C: chunked `string.rep` fill, inline short-string compare,
+- Runtime C: chunked `string.rep` fill, inline short-string compare, inline
+  short-string payload copy (no `memcpy` call for payloads up to 32 bytes),
   bounded short-string arena with batched GC string-chain sweeps, integral
   and `k/8` number-formatting fast paths, pattern-prefix scans and class
   expansion loops, and direct capture copies in `gsub()` replacements.
-- Every change is paired with a regression file: the suite now has 50
+- Every change is paired with a regression file: the suite now has 51
   regression files, the 101-assertion unit suite and the vendored external
   corpus at 505/508 (3 allowlisted 2016-era expectations), all driven by
   `./check.sh`.
