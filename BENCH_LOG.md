@@ -8770,3 +8770,266 @@ under `TASKS.md` "Avoid" so the next iterations do not re-measure them.
   run near 0.5 s on this host.
 - `./check.sh` passes (the discovery run changes only docs, `TASKS.md` and
   the archive; `src/` is untouched).
+
+## Phase 50: constant integer modulo strength reduction (2026-12-14)
+
+The phase-49 profile named integer `%` as the clearest remaining VM-level gap:
+`i % 4` folds to `BAND`, but every other constant divisor still reached
+`asm_mod`/`lj_vm_modi` out of line (74.7 ms vs 18.8 ms for the same
+20M-iteration loop). The interrupted quota commit `ac98c26` had already added
+the recorder fold to `src/lj_opt_fold.c` (`simplify_intmod_k`,
+`fold_intmod_magic`), but it shipped with no test, no measurement and no log
+entry. Phase 50 adopts that fold and shortens its positive-divisor fixup:
+
+1. `i % (2^k)` still becomes `BAND` and `i % -1` becomes the constant `0`
+   (also for `INT_MIN`), so those cases keep their old code.
+2. Any other int32 constant divisor becomes a ceil-magic reciprocal in the
+   IR: `q = ((int64_t)i * m) >> (32+s)`, `r = i - q*|k|`, no `IR_MOD`, no
+   helper call. `r` lands in `[0, |k|]`; the `|k|` value occurs only for a
+   negative exact multiple (`-4 % 3`), so one sign fixup recovers Lua's floor
+   modulo (the result follows the divisor, not the dividend).
+3. The positive-divisor fixup is now three ops, `r & ((r - k) >> 31)`:
+   `(r - k) >> 31` is -1 for `r < k` and 0 for `r == k`, so the `BAND`
+   selects `r` or `0`. The previous form built the mask with a `BXOR` and a
+   second `SUB` (five ops). Negative divisors keep their five-op form.
+
+The magic is exact, not approximate: with `mm = ceil(2^(32+s)/ud)`,
+`e = mm*ud - 2^(32+s) < ud`, the quotient error is at most
+`|q|*e/2^(32+s) + r*e/(ud*2^(32+s))`, and the search's
+`(2^31-1)*(ud-1) < 2^(32+s)` keeps that below `r/ud` for every `r >= 1`. The
+only wrong quotient is therefore a negative exact multiple, which is exactly
+the `r == ud` value the fixup maps to zero. The fold is restricted to
+`IRT_INT` operands on 64-bit builds; 32-bit keeps `lj_vm_modi`, and 64-bit
+cdata `%` keeps the phase-42c quotient reuse.
+
+### Same-runner A/B
+
+**Full suite, against the pre-fold parent.** Five interleaved rounds of
+`RUNS=5` per build, 103 benchmarks, baseline `b08edbb` (the parent of
+`ac98c26`), both installed at equal-length paths
+(`/tmp/opencode/inc50/pre/src/luajit` and `/tmp/opencode/inc50/cur/src/luajit`):
+
+| Metric | result |
+| --- | ---: |
+| Checksums identical | 103/103 in all 10 reports |
+| Per-round geomean | -3.575% .. -3.808% (all five negative) |
+| Geomean of round medians | -3.659% |
+| Total of round medians | 1911.195 ms vs 1963.779 ms (-2.678%) |
+| Median \|delta\| | 0.169%; 87/103 within ±1%, 91/103 within ±2% |
+
+Every large row contains a constant `%`; the rows that do not are at the
+sub-1% level. The spread columns are each build's own max-min over its five
+medians. Rows from the phase-50 comparison table (`pre` -> `cur`):
+
+| Benchmark | pre (ms) | phase 50 (ms) | Delta | pre spread | phase 50 spread |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ffi/copy_str (`i % 11`) | 16.369 | 5.748 | -64.9% | 0.3% | 0.1% |
+| math/ldexp (`i % 10`) | 19.726 | 7.118 | -63.9% | 0.3% | 0.7% |
+| bit/shift (`i % 31`) | 22.930 | 11.135 | -51.4% | 1.0% | 0.8% |
+| math/clamp (`i % 100`) | 24.568 | 12.180 | -50.4% | 0.5% | 0.5% |
+| ffi/fill (`i % 253`) | 16.475 | 12.846 | -22.0% | 0.7% | 0.2% |
+| buffer/reserve (`i % 26`, `i % 10`) | 25.649 | 20.591 | -19.7% | 2.1% | 0.3% |
+| strfast/rep_sep | 0.729 | 0.665 | -8.8% | 1.1% | 0.8% |
+| fmt/char (`i % 26`, `i % 10`) | 20.602 | 20.046 | -2.7% | 1.4% | 0.6% |
+| refl/type (`% 5`) | 31.975 | 31.282 | -2.2% | 0.5% | 0.4% |
+| math/pow (`i % 20`) | 16.807 | 16.525 | -1.7% | 0.4% | 0.3% |
+
+**The three-op fixup, against `ac98c26`.** Two independent measurements:
+
+- 39 benchmarks in `bit`, `math`, `ffi`, `buffer`, `conv` and `algorithms`,
+  seven interleaved rounds of `RUNS=5`, equal-length paths: geomean -1.62%.
+  `ffi/copy_str` 7.711 -> 5.744 ms (-25.5%), `math/ldexp` 8.520 -> 7.078 ms
+  (-16.9%), `math/clamp` 14.495 -> 12.135 ms (-16.3%), `bit/shift`
+  12.377 -> 11.067 ms (-10.6%), `ffi/fill` -4.1%.
+- A pure `s = s + i % k` loop over 30,000,000 int32 iterations, 31
+  interleaved pairs: `k = 3` median 34,598 -> 30,929 us (-10.60%, minima
+  -10.81%), `k = 1000000007` median 34,647 -> 30,909 us (-10.79%).
+
+The fixup is a serial dependency (`r` -> `SUB` -> `BSAR` -> `BAND` -> `CONV`),
+which is why removing two of its five ops is worth more than 2/11 of the
+modulo chain in the loops where the modulo is the whole body.
+
+### Deterministic checks
+
+- `-jdump=ir` for `p[i] % 3` (the dividend is an int32 FFI load, so the trace
+  really records `int MOD` first): `CONV i64`, `MUL m=1431655766`, `BSAR 32`,
+  `CONV int`, `MUL 3`, `SUB`, then `ADD -3`, `BSAR 31`, `BAND` -- nine ops,
+  no `MOD`. The `ac98c26` listing has the same six magic ops followed by
+  `ADD -3`, `BSAR 31`, `BNOT`, `BAND 3`, `SUB` (eleven ops).
+- `% -3` keeps the five-op form (`ADD -1`, `BSAR 31`, `BNOT`, `BAND 3`,
+  `SUB`), and `% 4` is a single `BAND 3`, so the special cases did not change.
+- All 103 checksums are identical between the two builds in all 10 reports.
+  `-jv` totals are 303 traces / 0 aborts on both builds in rounds 2, 3 and 5;
+  the other rounds show only the pre-existing recorder races
+  (`algorithms` 69/71, `strfast` 13/14), both visible within one build.
+- New regression `test/regression/tests/test_intmod_fold.lua` (160
+  assertions): 49 divisor classes (1, -1, powers of two up to `INT_MIN`,
+  small non-powers of two, `INT_MAX`, `1000000007`, magic edges) against 308
+  dividends (both int32 boundaries, exact multiples and near multiples of
+  several divisors, and 200 random int32 values). It checks JIT/interpreter
+  parity, an independent double-arithmetic floor-modulo model, pinned C-vs-
+  Lua sign cases, that no constant-divisor trace contains `IR_MOD`, and that
+  a variable divisor still records one. The same file fails on `b08edbb` at
+  `no IR_MOD is left for any constant-divisor loop`, so it pins this change
+  rather than the interpreter's results.
+- `./check.sh` passes: 54 regression files, the unit suite and the vendored
+  corpus at 505/508 (3 allowlisted 2016-era expectations).
+
+## Upstream comparison, phase 50 (2026-12-14)
+
+Refresh run at `HEAD` (phase 50). Pristine upstream `b82d612` (the vendored
+commit, still upstream `HEAD`) was cloned and built with plain `make`; both
+builds were installed at equal-length paths (`/tmp/opencode/ab50/up` and
+`/tmp/opencode/ab50/me`) with their own `jit/` directories.
+`bench/run_bench.sh` (`RUNS=5`, all 24 files, 103 benchmarks) ran five
+interleaved rounds per build under `taskset -c 2`; each cell is the median of
+that build's five report medians at 3-decimal resolution, and `spread` is the
+build's own max-min over the five medians.
+
+### Result
+
+- All **103 benchmarks produced the same checksum** on both builds in all 10 reports.
+- Geometric mean of ours/upstream: **0.7985 (-20.15%)**.
+- Median |delta|: **0.460%**; 60/103 within ±1%, 65/103 within ±2%.
+- Total of the 103 medians: 1903.986 ms vs upstream 2185.595 ms (-12.88%).
+- `-jv`: 303 traces and 0 aborts on both builds in the canonical round, and
+  the trace counts are identical for all 24 benchmark files there. The other
+  rounds show only the pre-existing recorder races (`raw.lua` 13 -> 12,
+  `strfast.lua` 13 -> 14, `algorithms.lua` 71 -> 70, `unpack.lua` 4 -> 5),
+  each visible within one build or the other; no unretried abort.
+- `./check.sh` passes: 54 regression files, the 101-assertion unit suite and
+  the vendored corpus at 505/508 (3 allowlisted 2016-era expectations).
+
+The phase-50 fold is the largest single step in this comparison: it is
+-3.66% of the suite by itself (see the phase-50 section and its pre-fold A/B)
+and moves 60-65% of the modulo-dominated rows. The remaining shape is the
+same as phase 49: string creation/formatting, pattern matching, buffer
+lengths, `cdata` division and allocation elimination carry the rest.
+
+`iter/next` is still the one large regression (**+15.9%**, 19.007 vs
+16.401 ms, 0.5%/0.4% spreads). It is the phase-47 short-string locality cost,
+not this fold: the same row measured +15.4% in the phase-49 comparison, the
+incremental pre-fold A/B puts it at -0.26% (inside its spread), and it is the
+last item in `TASKS.md`. `ffi/string` (+4.7%) and `algorithms/comparator_sort`
+(+3.6%, with 4.0%/5.3% spreads in the two builds) are the layout-sensitive
+rows this run; `strops/reverse`, `buffer/ref`, `fmt/str`, `strfast/char` and
+`buffer/encbuf` are all within +2.5% with sub-2% spreads except where noted.
+`math/random`, the layout canary, is -0.3%.
+
+### Per-benchmark medians
+
+| Benchmark | Ours (ms) | Upstream (ms) | Delta | Ours spread | Upstream spread | Checksum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| algorithms/comparator_sort | 18.112 | 17.489 | +3.6% | 4.0% | 5.3% | 963484782 |
+| algorithms/fib | 31.922 | 31.918 | +0.0% | 0.1% | 0.2% | 25000000 |
+| algorithms/matmul | 13.278 | 13.392 | -0.9% | 2.8% | 2.9% | 5212 |
+| algorithms/quicksort | 15.360 | 15.409 | -0.3% | 1.6% | 1.0% | 106426113807872 |
+| algorithms/search | 21.606 | 21.573 | +0.2% | 0.2% | 0.1% | 59994 |
+| algorithms/sieve | 26.453 | 26.374 | +0.3% | 2.6% | 3.7% | 216816 |
+| bit/hex | 13.385 | 23.398 | -42.8% | 0.6% | 0.8% | 54308910816 |
+| bit/mix | 25.773 | 25.758 | +0.1% | 0.3% | 0.1% | 343364547264 |
+| bit/shift | 11.095 | 22.909 | -51.6% | 1.4% | 0.1% | 126242226395 |
+| bit64/mix | 24.553 | 24.557 | -0.0% | 0.1% | 0.1% | 37665272586475 |
+| bit64/shift | 24.807 | 24.791 | +0.1% | 0.3% | 0.5% | 225781289535667 |
+| bit64/tohex | 14.767 | 25.341 | -41.7% | 0.7% | 0.4% | 31621301 |
+| buffer/codec | 14.691 | 22.456 | -34.6% | 1.3% | 7.4% | 2565920000 |
+| buffer/encbuf | 19.827 | 19.609 | +1.1% | 4.3% | 4.1% | 5002000000 |
+| buffer/get | 22.658 | 26.690 | -15.1% | 1.4% | 3.8% | 412000000 |
+| buffer/put | 18.404 | 20.371 | -9.7% | 0.2% | 0.3% | 26178776000 |
+| buffer/putf | 17.862 | 20.714 | -13.8% | 1.6% | 0.5% | 3608759000 |
+| buffer/ref | 28.263 | 27.993 | +1.0% | 2.8% | 2.2% | 337941120 |
+| buffer/reserve | 20.598 | 28.800 | -28.5% | 0.4% | 0.2% | 7200012000000 |
+| buffer/set | 22.897 | 24.595 | -6.9% | 1.5% | 0.5% | 285525000 |
+| buffer/skip | 17.644 | 17.641 | +0.0% | 0.1% | 0.2% | 31992000000 |
+| call/assert | 17.674 | 17.681 | -0.0% | 0.1% | 0.2% | 6480032400000 |
+| call/pcall | 14.289 | 14.279 | +0.1% | 1.0% | 0.5% | 23520016800000 |
+| call/tailcall | 14.907 | 14.834 | +0.5% | 0.5% | 1.2% | 8640007200000 |
+| call/vararg | 18.348 | 18.350 | -0.0% | 0.3% | 0.2% | 46080144000000 |
+| call/xpcall | 20.195 | 20.181 | +0.1% | 0.1% | 0.1% | 84000000 |
+| cdata/arith | 18.490 | 18.467 | +0.1% | 0.2% | 0.2% | 256467208000000 |
+| cdata/divmod | 11.471 | 22.954 | -50.0% | 0.4% | 0.2% | 23497125644211 |
+| cdata/tonumber | 21.827 | 21.830 | -0.0% | 0.1% | 0.1% | 38388128 |
+| closure/iterator | 15.779 | 15.788 | -0.1% | 0.2% | 0.8% | 17280014400000 |
+| closure/upvalue | 19.668 | 19.674 | -0.0% | 0.1% | 0.2% | 24000000 |
+| conv/tonumber | 14.626 | 25.176 | -41.9% | 0.5% | 3.9% | 450001500000 |
+| conv/tostring | 12.287 | 22.364 | -45.1% | 0.2% | 0.2% | 1688895 |
+| conv/tostring_kinds | 8.981 | 14.255 | -37.0% | 0.2% | 0.8% | 2012223 |
+| coroutine/resume | 18.533 | 18.558 | -0.1% | 2.3% | 4.9% | 80000200000 |
+| coroutine/wrap | 18.177 | 18.261 | -0.5% | 1.4% | 1.9% | 320000400000 |
+| ffi/alloc | 19.643 | 19.632 | +0.1% | 0.0% | 0.2% | 2400024000000 |
+| ffi/cast | 16.767 | 16.768 | -0.0% | 0.2% | 0.3% | 2000980000000 |
+| ffi/copy | 16.163 | 16.158 | +0.0% | 0.5% | 0.8% | 386562440 |
+| ffi/copy_big | 15.769 | 15.627 | +0.9% | 4.7% | 0.7% | 49330201 |
+| ffi/copy_str | 5.752 | 16.375 | -64.9% | 0.2% | 0.2% | 461363675 |
+| ffi/fill | 12.832 | 16.472 | -22.1% | 0.2% | 0.2% | 571492261 |
+| ffi/fill_big | 14.196 | 15.305 | -7.2% | 1.0% | 1.6% | 50799146 |
+| ffi/memcpy | 18.173 | 17.898 | +1.5% | 0.1% | 0.2% | 120 |
+| ffi/string | 14.327 | 13.683 | +4.7% | 0.9% | 1.6% | 335750000 |
+| ffi/struct_sum | 15.742 | 15.746 | -0.0% | 0.6% | 0.4% | 1200000000000 |
+| ffi/typeof | 19.646 | 19.636 | +0.1% | 0.1% | 0.1% | 54000000 |
+| ffi/xof | 19.642 | 19.640 | +0.0% | 0.1% | 0.1% | 192000000 |
+| fmt/char | 20.079 | 19.895 | +0.9% | 0.8% | 1.8% | 133997300 |
+| fmt/int | 14.825 | 20.927 | -29.2% | 0.8% | 1.3% | 4215240 |
+| fmt/str | 18.995 | 18.862 | +0.7% | 1.0% | 0.7% | 18125000 |
+| io/flush | 35.391 | 35.364 | +0.1% | 0.2% | 0.1% | 7200000 |
+| io/write | 38.491 | 38.496 | -0.0% | 0.4% | 0.2% | 28800000 |
+| iter/ipairs | 20.527 | 20.531 | -0.0% | 0.1% | 0.3% | 12500012500000 |
+| iter/next | 19.007 | 16.401 | +15.9% | 0.5% | 0.4% | 64000800000 |
+| iter/pairs | 17.578 | 17.584 | -0.0% | 0.6% | 0.2% | 400002000000 |
+| math/clamp | 12.153 | 24.549 | -50.5% | 0.7% | 0.1% | 604800000 |
+| math/ldexp | 7.078 | 19.639 | -64.0% | 0.7% | 0.2% | 920700000 |
+| math/pow | 16.495 | 16.802 | -1.8% | 0.3% | 0.2% | 104857500000 |
+| math/random | 15.742 | 15.784 | -0.3% | 1.2% | 0.6% | 2001687077 |
+| math/round | 26.463 | 26.454 | +0.0% | 0.1% | 0.0% | 96000008000000 |
+| math/sqrt | 29.657 | 29.659 | -0.0% | 0.0% | 0.0% | 5329332000 |
+| numeric/bit_mix | 20.457 | 20.454 | +0.0% | 0.1% | 0.0% | 377065184 |
+| numeric/float_mix | 19.091 | 19.097 | -0.0% | 0.1% | 0.1% | 125000011250000 |
+| numeric/int_sum | 16.939 | 16.964 | -0.1% | 0.6% | 1.3% | 400000020000000 |
+| oop/arith | 13.764 | 13.754 | +0.1% | 0.1% | 0.2% | 16800000 |
+| oop/chain | 14.725 | 14.733 | -0.1% | 0.1% | 0.1% | 60000000 |
+| oop/method | 15.727 | 15.726 | +0.0% | 0.1% | 0.1% | 46080028800000 |
+| pattern/gmatch | 12.151 | 14.925 | -18.6% | 1.6% | 0.9% | 1200000 |
+| pattern/gsub | 11.454 | 15.541 | -26.3% | 1.4% | 1.1% | 1011850 |
+| pattern/match | 8.654 | 15.110 | -42.7% | 0.8% | 0.2% | 432700 |
+| raw/access | 17.610 | 17.612 | -0.0% | 0.4% | 0.4% | 156000000 |
+| raw/equal | 16.015 | 16.020 | -0.0% | 0.3% | 0.4% | 1500000 |
+| refl/debug_getmetatable | 21.563 | 21.392 | +0.8% | 0.9% | 1.1% | 21000000 |
+| refl/getfenv | 32.901 | 32.899 | +0.0% | 0.0% | 0.1% | 10000110000000 |
+| refl/getmetatable | 24.662 | 24.712 | -0.2% | 8.9% | 2.0% | 70000000 |
+| refl/setmetatable | 19.649 | 19.638 | +0.1% | 0.2% | 0.0% | 72000042000000 |
+| refl/type | 31.226 | 31.858 | -2.0% | 0.2% | 0.4% | 12000000 |
+| strfast/byte | 24.646 | 25.426 | -3.1% | 0.0% | 0.1% | 2970000000 |
+| strfast/byte_neg | 23.023 | 23.813 | -3.3% | 0.3% | 0.4% | 2376000000 |
+| strfast/bytes | 19.906 | 20.711 | -3.9% | 0.5% | 0.3% | 2375992872 |
+| strfast/char | 22.742 | 22.187 | +2.5% | 0.4% | 0.8% | 253499944 |
+| strfast/rep | 1.038 | 27.057 | -96.2% | 0.3% | 0.8% | 20400000 |
+| strfast/rep_sep | 0.668 | 14.675 | -95.4% | 13.2% | 0.7% | 12250000 |
+| strfast/sub | 24.514 | 27.959 | -12.3% | 0.4% | 0.9% | 311999980 |
+| string/concat | 17.282 | 19.473 | -11.3% | 1.6% | 0.6% | 4735200 |
+| string/find | 15.423 | 15.412 | +0.1% | 0.9% | 3.9% | 12000000 |
+| string/format | 11.175 | 20.385 | -45.2% | 1.1% | 0.7% | 3866680 |
+| strops/lower | 22.028 | 22.096 | -0.3% | 0.1% | 0.2% | 275400000 |
+| strops/reverse | 20.944 | 21.104 | -0.8% | 0.9% | 0.4% | 232800000 |
+| strops/upper | 22.068 | 22.130 | -0.3% | 0.1% | 0.8% | 198600000 |
+| table/alloc_sum | 32.730 | 32.732 | -0.0% | 0.0% | 0.1% | 2000040000000 |
+| table/array_sum | 24.781 | 24.775 | +0.0% | 0.1% | 0.2% | 200010000000 |
+| table/concat_bounds | 13.471 | 28.630 | -52.9% | 6.4% | 1.4% | 8710800 |
+| table/concat_num | 12.224 | 34.446 | -64.5% | 3.6% | 0.4% | 8933580 |
+| table/concat_sepnum | 13.288 | 28.806 | -53.9% | 3.2% | 1.6% | 8711440 |
+| table/hash_sum | 32.884 | 32.857 | +0.1% | 1.1% | 1.1% | 800400000 |
+| table/insert_remove | 23.977 | 24.461 | -2.0% | 2.6% | 0.8% | 360018000200000 |
+| table/new | 16.368 | 16.366 | +0.0% | 0.2% | 0.1% | 200000010000000 |
+| table/new_var | 0.508 | 19.990 | -97.5% | 1.4% | 2.2% | 180000300000 |
+| table/reuse | 21.085 | 21.078 | +0.0% | 0.1% | 0.3% | 14403600000 |
+| unpack/spread | 19.659 | 19.645 | +0.1% | 0.2% | 0.1% | 1500057000000 |
+| unpack/window | 20.626 | 20.629 | -0.0% | 0.1% | 0.1% | 2941096200000 |
+
+### What the phase-50 run adds to the picture
+
+The 103-row table above and the phase-50 pre-fold A/B are the two halves of
+the same measurement: the fold alone is -3.66% geomean / -2.68% totals against
+`b08edbb`, and its per-row wins (copy_str -64.9%, ldexp -63.9%, bit/shift
+-51.4%, clamp -50.4%) survive in the upstream comparison at nearly the same
+size (copy_str -64.9%, ldexp -64.0%, bit/shift -51.6%, clamp -50.5%), because
+upstream has no fold either. The three-op fixup adds -1.62% on a 39-benchmark
+modulo-heavy subset and -10.7% on a pure `i % k` loop over `ac98c26`.

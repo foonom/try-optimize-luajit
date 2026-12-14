@@ -9,20 +9,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph47 Inline short-string payload copy, no `memcpy` call up to 32 B (`2d24ef3`)
 - [x] Ph48 Adaptive pool budget + peak-gated intern-table shrink (`0958c7d`)
 - [x] Ph49 Inline the 1-8 byte short-key hash in `lj_str_new` (`eff5217`)
+- [x] Ph50 Const-int `%` magic fold + 3-op sign fixup (`5e9ab76`)
 
 ## Queue (discovery profile 2026-12-14: macro C profile, 15.4k samples)
-- [ ] **Inline integer `%`/`/` by an int constant in the x86/x64 backend.**
-  `asm_mod`/`asm_div` (`src/lj_asm_x86.h`) call `IRCALL_lj_vm_modi` /
-  `lj_carith_divi64` for every int op; a constant divisor allows a direct
-  `idiv` plus one side exit only for `INT_MIN / -1`, removing the C call from
-  hot integer loops. Evidence: `i % 4` (folded to `BAND`) 18.8 ms vs `i % 3`
-  (C helper) 74.7 ms per 20M iterations, same binary; `algorithms/matmul`,
-  `algorithms/fib`, `buffer/codec`, `bit/shift` all use int `% k`.
-- [ ] **Strength-reduce constant int `%`/`/` to multiply-shift in `lj_opt_fold.c`.**
-  After the inline lowering, turn `IR_MOD`/`IR_DIV` with an int constant into
-  `MUL`/shift/`SUB` (unsigned magic for a guarded non-negative dividend, or
-  signed magic), so `i % 3` approaches the 18.8 ms `BAND` cost instead of an
-  `idiv`. Add a checker over all int32 edges (`INT_MIN`, negatives, `-1`, 0).
 - [ ] **Stop NYI bytecodes from blacklisting closure-creating hot loops.**
   Handle `BC_UCLO` as a no-op when the current frame has no open upvalues, and
   record `BC_FNEW` for upvalue-free closures via a new alloc call/IR; otherwise
@@ -41,12 +30,13 @@ measurements, A/B tables and regression notes for every done item live in
   Layer size-class bump chunks under the phase-47 free lists (`lj_str.c` /
   `lj_obj.h`) so fresh short strings sit next to each other while recycled
   blocks still come from the pool. `iter/next` (explicit `next(t, stringkey)`)
-  is +15.4% vs upstream because key headers are now individually malloc'd;
-  phase 46's arena build measured 19.8 ms vs 22.2 ms today, with identical
-  trace counts and checksums. Keep the byte budget and `gc.total` accounting.
+  is +15.9% vs upstream because key headers are now individually malloc'd
+  (19.0 vs 16.4 ms today); phase 46's arena build measured 19.8 ms vs 22.2 ms
+  in the phase-49 layout, with identical trace counts and checksums. Keep the
+  byte budget and `gc.total` accounting.
 
 ## Avoid (already done or measured/rejected)
 - ph42c cdata int64 `%` node reuse; ph43/44/44b/45 number formatting; ph46
   pattern prefix scans; ph47 payload copy; ph48 pool/shrink; ph49 short-key
-  hash inline. Do not re-add a fixed pool budget or an eager `poolput` growth
-  (both regress `iter/next`/`iter/pairs`).
+  hash inline; ph50 const-int `%` fold. Do not re-add a fixed pool budget or
+  an eager `poolput` growth (both regress `iter/next`/`iter/pairs`).
