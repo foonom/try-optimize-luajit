@@ -260,6 +260,73 @@ static int singlematch(int c, const char *p, const char *ep)
   }
 }
 
+/* Description of the first item in a pattern that consumes input. The
+** pattern matcher calls match() at every input position. If a successful
+** match always has to consume an item that the current position cannot
+** satisfy, the caller can skip ahead without entering the recursive matcher.
+** Only anchors/captures that consume nothing are hoisted over, and an item
+** followed by '?', '*' or '-' is rejected because it may match empty.
+*/
+typedef struct PatternPrefix {
+  const char *p;	/* Start of the first consuming item. */
+  const char *ep;	/* End of that item (points at quantifier or next item). */
+  int c;		/* Literal byte for PAT_LITERAL. */
+  int kind;		/* PAT_NONE, PAT_LITERAL or PAT_SINGLE. */
+} PatternPrefix;
+
+#define PAT_NONE	0
+#define PAT_LITERAL	1
+#define PAT_SINGLE	2
+
+static void pattern_prefix(MatchState *ms, const char *p, PatternPrefix *pp)
+{
+  pp->kind = PAT_NONE;
+  while (*p == '(') {  /* Captures consume no input. */
+    if (*(p+1) == ')')
+      p += 2;  /* Position capture. */
+    else
+      p++;
+  }
+  if (*p == '\0' || *p == ')' || *p == '$')
+    return;
+  if (*p == L_ESC && (*(p+1) == 'b' || *(p+1) == 'f' ||
+		      lj_char_isdigit(uchar(*(p+1)))))
+    return;  /* Balanced match, frontier and backreferences are special. */
+  pp->p = p;
+  pp->ep = classend(ms, p);
+  switch (*(pp->ep)) {
+  case '?': case '*': case '-':
+    return;  /* Item may match empty: any start position is possible. */
+  default:
+    break;
+  }
+  if (*p == '.') {
+    return;  /* Any byte matches: nothing to skip. */
+  } else if (*p == L_ESC || *p == '[') {
+    pp->kind = PAT_SINGLE;  /* Single character class or bracket class. */
+  } else {
+    pp->kind = PAT_LITERAL;
+    pp->c = uchar(*p);
+  }
+}
+
+/* Return the next position at or after s where the leading pattern item can
+** match, or NULL if no such position exists in the rest of the source. */
+static LJ_AINLINE const char *pattern_find_start(const MatchState *ms,
+						 const PatternPrefix *pp,
+						 const char *s)
+{
+  const char *e = ms->src_end;
+  if (pp->kind == PAT_LITERAL) {
+    return (const char *)memchr(s, pp->c, (size_t)(e-s));
+  } else if (pp->kind == PAT_SINGLE) {
+    while (s < e && !singlematch(uchar(*s), pp->p, pp->ep))
+      s++;
+    return s < e ? s : NULL;
+  }
+  return s;
+}
+
 static const char *match(MatchState *ms, const char *s, const char *p);
 
 static const char *matchbalance(MatchState *ms, const char *s, const char *p)
@@ -287,8 +354,38 @@ static const char *max_expand(MatchState *ms, const char *s,
 			      const char *p, const char *ep)
 {
   ptrdiff_t i = 0;  /* counts maximum expand for item */
-  while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
-    i++;
+  if (p[0] == '.') {
+    i = ms->src_end - s;  /* Matches every byte. */
+  } else if (p[0] == L_ESC && ep == p+2) {
+    int t = 0;
+    switch (uchar(p[1])) {  /* Frequent single-character classes. */
+    case 'a': t = LJ_CHAR_ALPHA; break;
+    case 'c': t = LJ_CHAR_CNTRL; break;
+    case 'd': t = LJ_CHAR_DIGIT; break;
+    case 'g': t = LJ_CHAR_GRAPH; break;
+    case 'l': t = LJ_CHAR_LOWER; break;
+    case 'p': t = LJ_CHAR_PUNCT; break;
+    case 's': t = LJ_CHAR_SPACE; break;
+    case 'u': t = LJ_CHAR_UPPER; break;
+    case 'w': t = LJ_CHAR_ALNUM; break;
+    case 'x': t = LJ_CHAR_XDIGIT; break;
+    default: break;
+    }
+    if (t) {
+      while ((s+i)<ms->src_end && lj_char_isa(uchar(*(s+i)), t))
+	i++;
+    } else {
+      while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
+	i++;
+    }
+  } else if (p[0] != '[') {
+    int c = uchar(p[0]);  /* Single literal byte. */
+    while ((s+i)<ms->src_end && uchar(*(s+i)) == c)
+      i++;
+  } else {
+    while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
+      i++;
+  }
   /* keeps trying to match with the maximum repetitions */
   while (i>=0) {
     const char *res = match(ms, (s+i), ep+1);
@@ -401,8 +498,15 @@ static const char *match(MatchState *ms, const char *s, const char *p)
     if (s != ms->src_end) s = NULL;  /* check end of string */
     break;
   default: dflt: {  /* it is a pattern item */
-    const char *ep = classend(ms, p);  /* points to what is next */
-    int m = s<ms->src_end && singlematch(uchar(*s), p, ep);
+    const char *ep;
+    int m;
+    if (*p == L_ESC || *p == '[' || *p == '.') {
+      ep = classend(ms, p);  /* points to what is next */
+      m = s<ms->src_end && singlematch(uchar(*s), p, ep);
+    } else {
+      ep = p+1;  /* Single literal byte, no class to parse. */
+      m = s<ms->src_end && uchar(*s) == uchar(*p);
+    }
     switch (*ep) {
     case '?': {  /* optional */
       const char *res;
@@ -488,6 +592,7 @@ static int str_find_aux(lua_State *L, int find)
     }
   } else {  /* Search for pattern. */
     MatchState ms;
+    PatternPrefix pp;
     const char *pstr = strdata(p);
     const char *sstr = strdata(s) + st;
     int anchor = 0;
@@ -495,8 +600,13 @@ static int str_find_aux(lua_State *L, int find)
     ms.L = L;
     ms.src_init = strdata(s);
     ms.src_end = strdata(s) + s->len;
-    do {  /* Loop through string and try to match the pattern. */
+    pattern_prefix(&ms, pstr, &pp);
+    for (;;) {  /* Loop through string and try to match the pattern. */
       const char *q;
+      if (!anchor) {
+	sstr = pattern_find_start(&ms, &pp, sstr);
+	if (sstr == NULL) break;
+      }
       ms.level = ms.depth = 0;
       q = match(&ms, sstr, pstr);
       if (q) {
@@ -508,7 +618,9 @@ static int str_find_aux(lua_State *L, int find)
 	  return push_captures(&ms, sstr, q);
 	}
       }
-    } while (sstr++ < ms.src_end && !anchor);
+      if (anchor || sstr >= ms.src_end) break;
+      sstr++;
+    }
   }
   setnilV(L->top-1);  /* Not found. */
   return 1;
@@ -532,11 +644,15 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
   TValue *tvpos = lj_lib_upvalue(L, 3);
   const char *src = s + tvpos->u32.lo;
   MatchState ms;
+  PatternPrefix pp;
   ms.L = L;
   ms.src_init = s;
   ms.src_end = s + str->len;
+  pattern_prefix(&ms, p, &pp);
   for (; src <= ms.src_end; src++) {
     const char *e;
+    src = pattern_find_start(&ms, &pp, src);
+    if (src == NULL) break;
     ms.level = ms.depth = 0;
     if ((e = match(&ms, src, p)) != NULL) {
       int32_t pos = (int32_t)(e - s);
@@ -558,6 +674,29 @@ LJLIB_CF(string_gmatch)
   return 1;
 }
 
+static void add_capture(MatchState *ms, luaL_Buffer *b, int i,
+			const char *s, const char *e)
+{
+  if (i >= ms->level) {
+    if (i == 0)  /* ms->level == 0, too */
+      luaL_addlstring(b, s, (size_t)(e - s));
+    else
+      lj_err_caller(ms->L, LJ_ERR_STRCAPI);
+  } else {
+    ptrdiff_t l = ms->capture[i].len;
+    if (l == CAP_UNFINISHED) lj_err_caller(ms->L, LJ_ERR_STRCAPU);
+    if (l == CAP_POSITION) {
+      push_onecapture(ms, i, s, e);
+      luaL_addvalue(b);
+    } else {
+      /* Copy the captured bytes directly. Interning the substring only to
+      ** copy it into the output buffer just adds GC work to every gsub().
+      */
+      luaL_addlstring(b, ms->capture[i].init, (size_t)l);
+    }
+  }
+}
+
 static void add_s(MatchState *ms, luaL_Buffer *b, const char *s, const char *e)
 {
   size_t l, i;
@@ -572,8 +711,7 @@ static void add_s(MatchState *ms, luaL_Buffer *b, const char *s, const char *e)
       } else if (news[i] == '0') {
 	luaL_addlstring(b, s, (size_t)(e - s));
       } else {
-	push_onecapture(ms, news[i] - '1', s, e);
-	luaL_addvalue(b);  /* add capture to accumulated result */
+	add_capture(ms, b, news[i] - '1', s, e);
       }
     }
   }
@@ -621,6 +759,7 @@ LJLIB_CF(string_gsub)
   int anchor = (*p == '^') ? (p++, 1) : 0;
   int n = 0;
   MatchState ms;
+  PatternPrefix pp;
   luaL_Buffer b;
   if (!(tr == LUA_TNUMBER || tr == LUA_TSTRING ||
 	tr == LUA_TFUNCTION || tr == LUA_TTABLE))
@@ -629,8 +768,17 @@ LJLIB_CF(string_gsub)
   ms.L = L;
   ms.src_init = src;
   ms.src_end = src+srcl;
+  pattern_prefix(&ms, p, &pp);
   while (n < max_s) {
     const char *e;
+    if (!anchor) {
+      const char *q = pattern_find_start(&ms, &pp, src);
+      if (q == NULL) break;
+      if (q > src) {
+	luaL_addlstring(&b, src, (size_t)(q-src));
+	src = q;
+      }
+    }
     ms.level = ms.depth = 0;
     e = match(&ms, src, p);
     if (e) {
