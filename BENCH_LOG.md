@@ -8256,3 +8256,165 @@ same result phase 46 measured for the profile-driven work.
   so it is sensitive to a truncated copy.
 - `./check.sh` passes: 51 regression files, the 101-assertion unit suite and
   the vendored corpus at 505/508 (3 allowlisted 2016-era expectations).
+
+## Phase 48: Adaptive string-pool budget and peak-aware table shrink (2026-12-14)
+
+The phase-46 profile of the realistic macro workload (`jsonish`, `keyed`,
+`tostr`, `tokenize`) put `lj_str_new` at 11.9%, `lj_str_resize` at 9.9%,
+`gc_sweepstr` at 5.3% and the general allocator (`lj_alloc_malloc/free`) at
+5.4% of the run. The short-string pool and the intern table were each doing
+work that another part of the same cycle immediately undid:
+
+- The pool had a fixed 256 KB retention budget. The macro workload builds
+  roughly 450 KB of dead short strings per GC cycle, so ~16% of the swept
+  blocks missed the free lists and went back to `lj_alloc_free`, only to be
+  allocated again on the next cycle.
+- Intern-table shrink looked at the *live* string count only. A workload that
+  interns thousands of unique keys, drops them and collects has a tiny live
+  set but a large churn peak, so every cycle halved the table and the next
+  cycle re-grew it: instrumentation on the phase-47 build counted **384
+  resizes and 1,889,209 rehashed strings per macro run** -- the same strings
+  hashed twice per cycle.
+
+Two changes in the string/GC code:
+
+1. **Adaptive retention budget.** `LJ_STRPOOL_MINBYTES` (256 KB) is the
+   initial budget, `LJ_STRPOOL_MAXBYTES` (4 MB) the hard cap,
+   `LJ_STRPOOL_GROW_SWEEPS` (8) the number of consecutive overflowing sweeps
+   required before the budget doubles, and `global_State.strpoolcap` holds the
+   current value. `lj_str_poolput()` still turns a block away past the
+   budget, but records the demand in `StrInternState.poolfull`; at the end of a
+   complete string sweep the collector doubles the budget when the last eight
+   sweeps all overflowed and clears the streak when one fits. A one-shot spike
+   (the load phase of a program) never accumulates enough pressure to keep the
+   memory; steady churn (JSON/inspect-style temporaries) reaches a budget
+   that holds a cycle's dead blocks after one or two doublings. The two empty
+   `StrInternState` padding bytes became `poolfull` and `poolpressure`, so the
+   structure size is unchanged. Growth allocates nothing: it only decides how
+   many already-freed blocks stay in the free lists instead of being returned
+   to the allocator.
+2. **Peak-aware shrink.** `atomic()` records `g->str.num` in the new
+   `StrInternState.peak` before the sweep. The 1/8-load shrink gate now also
+   requires the cycle's peak occupancy to fit the halved table at 1/4 load
+   (`peak <= mask>>2`). The live set may be tiny, but if this cycle filled the
+   table with short-lived keys, halving it guarantees another re-grow; the
+   table is kept until a whole cycle's peak fits the smaller table with room
+   to spare.
+
+Neither change alters string contents, interning identity, hashes, `sid`s or
+`g->gc.total` accounting: recycled blocks are only handed to a request of the
+same `lj_str_size()` class, and a pooled block is accounted as freed exactly
+as before. The JIT/recorder is untouched.
+
+### Same-runner A/B
+
+Macro workload: 30 interleaved pairs over two campaigns on the same host,
+`taskset -c 2`, one `luajit macro.lua` process per sample (wall clock, us).
+Phase 48 is the clean phase-47 build (`68b04a7`) as base against this build.
+
+| Metric | base (us) | phase 48 (us) | delta |
+| --- | ---: | ---: | ---: |
+| minimum | 535351 | 495139 | -7.5% |
+| median | 605318 | 525594 | -13.6% |
+| mean | 607402 | 526737 | -13.0% |
+
+The per-pair delta (gated/base for the same interleaved slot) has median
+-13.6% and mean -13.0%, so the gain is not an artifact of one build getting a
+quiet minute. In the 13-run campaign that also carried the intermediate
+variant, the medians were: base 626936 us, adaptive pool without the peak gate
+614600 us (-2.0%), with the gate 535693 us (-14.6%) -- the shrink gate carries
+most of the win, the pool budget removes the remaining allocator round trips.
+
+Full suite, 7 interleaved rounds of `RUNS=5` per build (each cell is the
+minimum, or the median, of the seven reports):
+
+| Metric | base | phase 48 | delta |
+| --- | ---: | ---: | ---: |
+| geometric mean, min-of-7 | | | +0.285% |
+| total time, min-of-7 | 1365.3 ms | 1368.3 ms | +0.22% |
+| geometric mean, median-of-7 | | | +0.214% |
+| total time, median-of-7 | 1425.8 ms | 1429.1 ms | +0.24% |
+| rows faster (min-of-7) | | 45/103 | |
+
+That is inside this runner's same-build noise: splitting the seven base
+reports in half gives -0.916%, splitting the seven phase-48 reports gives
++1.343%. The suite does not exercise the churn pattern this phase targets, so
+a neutral result is the expected one; the per-process JIT mcode layout noise
+phase 46 documented dominates individual rows (worst `ffi/string` +6.1%,
+best `strops/reverse` -3.2%, both signs on both builds).
+
+### Internals, not just wall clock
+
+Counter builds (same source plus temporary counters, removed before the
+commit) on one macro run:
+
+| Counter | base (68b04a7) | phase 48 |
+| --- | ---: | ---: |
+| pool gets | 2,356,408 | 2,209,659 |
+| pool hits | 1,990,178 (84.5%) | 2,185,810 (98.9%) |
+| allocator misses | 366,726 (15.6%) | 24,156 (1.1%) |
+| blocks turned away / freed | not counted | 14,940 / 15,247 |
+| `lj_str_resize()` calls | 384 | 7 |
+| strings rehashed | 1,889,209 | 16,134 |
+
+The absolute request count moves a little between runs because GC timing
+changes which strings are still alive when a cycle starts; the ratios do not.
+The phase-48 run ends with a 524,288-byte budget and 455,164 bytes retained
+(one doubling), which is exactly the churn reservoir the fixed 256 KB budget
+was missing.
+
+Memory does not grow: maximum RSS over three macro runs is 4.18-4.44 MB for
+the base build and 4.14-4.54 MB here (`/usr/bin/time -v`). The budget only
+counts blocks that were already allocated and already accounted as freed; a
+program that never builds short strings never leaves the 256 KB initial
+budget (`bench/string.lua`, `bench/pattern.lua` and the rest of the suite stay
+at 262144 in the counter build).
+
+### Rejected variants
+
+- Static 1 MB / 4 MB caps make the suite neutral and recover only part of the
+  macro gain (4-5%), while a program with no string churn keeps the whole
+  budget resident. The phased doubling keeps that memory for the workloads
+  that reuse it.
+- Growing the budget inside `lj_str_poolput()` (eagerly, on the first miss)
+  was faster in isolation but produced a reproducible `iter/next` regression
+  (15.4 ms -> 22.6 ms in four consecutive runs) from the extra call/branch in
+  the sweep hot path. Moving the decision to the end of the sweep, where it
+  costs one predictable test per complete table sweep, removed it: `iter/next`
+  is 14.847 -> 14.401 ms (min-of-7, -3.0%).
+
+### Deterministic checks
+
+- All 103 benchmark checksums are identical between the two builds in all 14
+  full-suite reports (7 rounds each); the gate fails on any change and passes.
+- `-jv`/`-jdump`: a deterministic string-building script (loops that create,
+  concatenate and format strings, then collect) produces the same 7-trace
+  list and the same `-jdump=ir` listing under both builds (only the printed
+  buffer-header addresses differ, which is ASLR). On the 24 benchmark files
+  the known recorder race is visible *within* the base build too (`raw.lua`
+  12/13, `strfast.lua` 13/14, `algorithms.lua` 69/71), so a single-run diff is
+  not a signal; no file acquires a new trace shape that is not in the base
+  build's own distribution, and there are zero unretried aborts.
+- New regression file `test/regression/tests/test_strbudget.lua` (357,576
+  assertions, ~0.15 s): ten cycles of 6000 strings over lengths 0..40 plus the
+  pooled class boundaries up to 2 KB (~0.9 MB of dead strings per cycle, so the
+  budget doubles), every payload checked byte-for-byte against its generator,
+  fresh equal constructions required to intern to the same object after
+  recycling, retained strings kept as table keys across the resizes,
+  `collectgarbage("count")` required to stay flat after the churn, and a
+  150,000-entry one-shot live set required to let the table shrink back
+  afterwards. The same test passes on the phase-47 build, so it pins the
+  invariants rather than the policy.
+- `./check.sh` passes: 52 regression files, the unit suite and the vendored
+  corpus at 505/508 (3 allowlisted 2016-era expectations).
+
+### What the profile looks like now
+
+The same macro workload, SIGPROF-sampled with an unstripped build and
+symbolized: JIT mcode 13.3%, `lj_str_new` 13.1%, `lj_tab_len` 7.1%,
+`hash_sparse` 4.5%, `str_find_aux` 4.4%, `gc_sweepstr` 4.3%, `match_class`
+3.8%, `gc_onestep` 2.5%, `lj_tab_newkey` 2.2%, `lj_alloc_free` 2.0%,
+`lj_alloc_malloc` 1.2%. `lj_str_resize` has left the profile entirely and the
+allocator share halved; the short-string hash/interning path is now the single
+largest C-side cost (17.6% together with `hash_sparse`), which is the next
+`src/` target.

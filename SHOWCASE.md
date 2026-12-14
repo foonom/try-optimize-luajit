@@ -14,9 +14,16 @@ Phase 47 (inline short-string payload copies) is a further incremental
 phase-46 build; it is reported below as an incremental row and is not folded
 into the headline figures, which come from the phase-46 upstream run.
 
+Phase 48 (adaptive short-string pool budget, peak-aware intern-table shrink)
+is **-13.6% on the macro JSON/inspect workload** (median of 30 interleaved
+pairs) and neutral on this suite (+0.21% geometric mean, inside the +-1.3%
+same-build noise). It is an incremental result in the same sense: the headline
+numbers above still come from the phase-46 upstream run, and the suite does
+not exercise the churn pattern the phase targets.
+
 Earlier revisions of this file said the opposite: that "this repository does not contain a faster LuaJIT", which was correct at the time. `src/` was
 byte-identical to upstream and the only deltas were measurement artifacts.
-Since then, phases 36-46 changed `src/`; downstream sections keep the old
+Since then, phases 36-48 changed `src/`; downstream sections keep the old
 methodology and its lessons, and the numbers are new.
 
 ## The comparison
@@ -67,6 +74,9 @@ rows are incremental against the pre-change build):
 | ... same copy, no libc call for <=32-byte payloads | `table/concat_bounds` | -4.4% |
 | ... same copy | `fmt/int`, `string/format` | -3.1%, -3.1% |
 | ... same copy | `bit/hex`, `conv/tostring` | -2.0%, -2.4% |
+| adaptive pool budget + peak-gated shrink (ph48, vs phase 47) | macro JSON/inspect churn | -13.6% |
+| ... intern table, same macro run | 384 -> 7 resizes, 1.89M -> 16K rehashes | -99.1% |
+| ... short-string pool, same macro run | allocator misses 15.6% -> 1.1% | -93.4% |
 
 ## Two rows are not a speedup you can spend
 
@@ -159,10 +169,12 @@ allocator tasks are in `TASKS.md`.
 - Machine code: SSE2 `math.ldexp()` scaling in `lj_asm_x86.h`.
 - Runtime C: chunked `string.rep` fill, inline short-string compare, inline
   short-string payload copy (no `memcpy` call for payloads up to 32 bytes),
-  bounded short-string arena with batched GC string-chain sweeps, integral
-  and `k/8` number-formatting fast paths, pattern-prefix scans and class
-  expansion loops, and direct capture copies in `gsub()` replacements.
-- Every change is paired with a regression file: the suite now has 51
+  bounded short-string arena with batched GC string-chain sweeps, an adaptive
+  arena budget that doubles only under sustained churn, a cycle-peak guard on
+  intern-table shrink, integral and `k/8` number-formatting fast paths,
+  pattern-prefix scans and class expansion loops, and direct capture copies
+  in `gsub()` replacements.
+- Every change is paired with a regression file: the suite now has 52
   regression files, the 101-assertion unit suite and the vendored external
   corpus at 505/508 (3 allowlisted 2016-era expectations), all driven by
   `./check.sh`.
