@@ -306,45 +306,12 @@ static int nd_similar(uint32_t* nd, uint32_t ndhi, uint32_t* ref, MSize hilen,
 
 /* -- Formatted conversions to buffer ------------------------------------- */
 
-/* Out-of-line writer for the multiple-of-1/8 fast path of lj_strfmt_wfnum(). */
-static LJ_NOINLINE char *strfmt_wfrac8(char *p, int32_t k8);
-
 /* Write formatted floating-point number to either sb or p. */
 static char *lj_strfmt_wfnum(SBuf *sb, SFormat sf, lua_Number n, char *p)
 {
   MSize width = STRFMT_WIDTH(sf), prec = STRFMT_PREC(sf), len;
   TValue t;
   t.n = n;
-  /* Fast path for integral numbers in the shortest tostring() format. Small
-  ** integers dominate number-to-string conversions, but a non-dualnum build
-  ** stores every number as a double, so the generic digit-generation pipeline
-  ** below runs for all of them. For an integral value the shortest round-trip
-  ** representation is exactly the plain integer digits, so write those
-  ** directly: lj_num2int() plus an exact round-trip test rejects fractional
-  ** values, NaN, infinities and everything outside int32_t (2^31 and above
-  ** need the exponent form). The sign test keeps -0.0 on the generic path,
-  ** which prints "-0" where the integer form would print "0".
-  */
-  if (sf == STRFMT_G14) {
-    int32_t k = lj_num2int(n);
-    if ((lua_Number)k == n && (k != 0 || !(t.u32.hi & 0x80000000))) {
-      if (!p) p = lj_buf_more(sb, STRFMT_MAXBUF_INT);
-      return lj_strfmt_wint(p, k);
-    }
-    /* The generic pipeline below builds 64 base-1e9 digits, rounds them and
-    ** strips the trailing zeroes to recover a few digits for these values.
-    ** Scaling by 8 is exact, so the round-trip test proves n == k/8. The sign
-    ** test still routes -0.0 to the generic path (which prints "-0").
-    */
-    {
-      lua_Number n8 = n * 8;
-      int32_t k8 = lj_num2int(n8);
-      if ((lua_Number)k8 == n8 && (k8 != 0 || !(t.u32.hi & 0x80000000))) {
-	if (!p) p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 4);
-	return strfmt_wfrac8(p, k8);
-      }
-    }
-  }
   if (LJ_UNLIKELY((t.u32.hi << 1) >= 0xffe00000)) {
     /* Handle non-finite values uniformly for %a, %e, %f, %g. */
     int prefix = 0, ch = (sf & STRFMT_F_UPPER) ? 0x202020 : 0;
@@ -648,29 +615,13 @@ static char *lj_strfmt_wfnum(SBuf *sb, SFormat sf, lua_Number n, char *p)
   return p;
 }
 
-/* Add formatted floating-point number to buffer. */
-SBuf *lj_strfmt_putfnum(SBuf *sb, SFormat sf, lua_Number n)
-{
-  sb->w = lj_strfmt_wfnum(sb, sf, n, NULL);
-  return sb;
-}
-
-/* -- Conversions to strings ---------------------------------------------- */
-
-/* Convert number to string. */
-GCstr * LJ_FASTCALL lj_strfmt_num(lua_State *L, cTValue *o)
-{
-  char buf[STRFMT_MAXBUF_NUM];
-  MSize len = (MSize)(lj_strfmt_wfnum(NULL, STRFMT_G14, o->n, buf) - buf);
-  return lj_str_new(L, buf, len);
-}
+/* -- Fast paths for the default number format ---------------------------- */
 
 /* Write k8/8 in the default tostring() format. A multiple of 1/8 in int32_t
 ** range has an exact decimal form with at most three fractional digits
 ** (k/8 == k*125/1000) and at most 9 integer digits, so the 14-digit %g form
 ** neither rounds nor switches to exponential notation. Trailing zeroes of the
-** fraction are stripped, as %g does. Kept out of line, so that the integral
-** fast path in lj_strfmt_wfnum() stays compact.
+** fraction are stripped, as %g does.
 */
 static LJ_NOINLINE char *strfmt_wfrac8(char *p, int32_t k8)
 {
@@ -686,4 +637,62 @@ static LJ_NOINLINE char *strfmt_wfrac8(char *p, int32_t k8)
     }
   }
   return p;
+}
+
+/* Fast paths for the shortest round-trip number format (STRFMT_G14). Small
+** integers dominate number-to-string conversions, but a non-dualnum build
+** stores every number as a double, so lj_strfmt_wfnum() would run its generic
+** digit-generation pipeline for all of them. For an integral value the
+** shortest round-trip representation is exactly the plain integer digits, so
+** write those directly: lj_num2int() plus an exact round-trip test rejects
+** fractional values, NaN, infinities and everything outside int32_t (2^31 and
+** above need the exponent form). Scaling by 8 is exact, so the same round-trip
+** test on n * 8 proves n == k/8, whose decimal form strfmt_wfrac8() writes.
+** The sign test keeps -0.0 on the generic path, which prints "-0" where the
+** integer form would print "0".
+**
+** Returns NULL if n needs the generic pipeline. Kept out of line, and only
+** reached from the STRFMT_G14 entry points, so that lj_strfmt_wfnum() keeps
+** exactly the code shape (and stack frame) it has without these paths: with
+** them inlined, the %.Nf path was perturbed by code layout.
+*/
+static LJ_NOINLINE char *strfmt_g14(SBuf *sb, lua_Number n, char *p)
+{
+  TValue t;
+  int32_t k;
+  t.n = n;
+  k = lj_num2int(n);
+  if ((lua_Number)k == n && (k != 0 || !(t.u32.hi & 0x80000000))) {
+    if (!p) p = lj_buf_more(sb, STRFMT_MAXBUF_INT);
+    return lj_strfmt_wint(p, k);
+  }
+  {
+    lua_Number n8 = n * 8;
+    int32_t k8 = lj_num2int(n8);
+    if ((lua_Number)k8 == n8 && (k8 != 0 || !(t.u32.hi & 0x80000000))) {
+      if (!p) p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 4);
+      return strfmt_wfrac8(p, k8);
+    }
+  }
+  return NULL;
+}
+
+/* Add formatted floating-point number to buffer. */
+SBuf *lj_strfmt_putfnum(SBuf *sb, SFormat sf, lua_Number n)
+{
+  char *p = NULL;
+  if (sf == STRFMT_G14) p = strfmt_g14(sb, n, NULL);
+  sb->w = p ? p : lj_strfmt_wfnum(sb, sf, n, NULL);
+  return sb;
+}
+
+/* -- Conversions to strings ---------------------------------------------- */
+
+/* Convert number to string. */
+GCstr * LJ_FASTCALL lj_strfmt_num(lua_State *L, cTValue *o)
+{
+  char buf[STRFMT_MAXBUF_NUM];
+  char *p = strfmt_g14(NULL, o->n, buf);
+  MSize len = (MSize)((p ? p : lj_strfmt_wfnum(NULL, STRFMT_G14, o->n, buf)) - buf);
+  return lj_str_new(L, buf, len);
 }
