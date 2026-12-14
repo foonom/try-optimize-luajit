@@ -147,3 +147,22 @@ This is a draft and must be expanded upon and revised.
 - [ ] Re-analyze the previously completed tasks in TASKS.md and perhaps split the up into multiple files, maybe an old tasks file and a new TASKS.md which has the essential changes and long term tasks more clearly laid out.
 - [ ] Consider using PLAN.md to plan before acting, consider updating AGENTS.md to reflect such.
 - [ ] Consider using PROGRESS.md to show quick notes of progress, as TASKS.md is getting too verbose and BENCH_LOG.md was always verbose to begin with.
+
+## Archived `src/` optimization index (Ph36-Ph45)
+These entries were pruned from `TASKS.md` to keep the active queue short. Each
+one is a one-line pointer; the measurements, A/B tables and regression notes
+are in the matching `BENCH_LOG.md` phase section.
+
+- [x] Ph36 Chunked `string.rep` fill in `lj_buf_putstr_rep` (`547fb0c`)
+- [x] Ph37 Inline short-string compare in `lj_str_new` (`beedcab`)
+- [x] Ph38 Fold `#` of buffer construction chains in `lj_opt_fold` (`bbd22fb`)
+- [x] Ph39 Sink variable-size `table.new()` behind a range guard (`ee6db99`)
+- [x] Ph40 Fold `#` of `IR_XSNEW` (`ffi.string`, `buffer:get`) (`8601b18`)
+- [x] Ph41 SSE2 `math.ldexp()` for integer exponents (`7cb0629`)
+- [x] Ph42 Recycle swept short-string blocks through a bounded arena (`fa0ce98`)
+- [x] Ph42b Batch string-chain GC sweeps, 1/8 table-shrink hysteresis (`7b2ba25`)
+- [x] Ph42c Reuse a cdata `div` node for `%` (one 64-bit idiv less) (`76aa005`)
+- [x] Ph43 Integral fast path in `lj_strfmt_wfnum` (`fa7a7ad`)
+- [x] Ph44 Fast path for multiples of 1/8 in `lj_strfmt_wfnum` (`8026684`)
+- [x] Ph44b Out-of-line G14 fast paths restore `buffer:putf` (`339f81c`)
+- [x] Ph45 Two-digit pair-table integer writers (`4b015da`)
