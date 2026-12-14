@@ -623,11 +623,12 @@ typedef struct StrInternState {
   GCRef *tab;		/* String hash table anchors. */
   MSize mask;		/* String hash mask (size of hash table - 1). */
   MSize num;		/* Number of strings in hash table. */
+  MSize peak;		/* High-water mark of num since the last sweep. */
   StrID id;		/* Next string ID. */
   uint8_t idreseed;	/* String ID reseed counter. */
   uint8_t second;	/* String interning table uses secondary hashing. */
-  uint8_t unused1;
-  uint8_t unused2;
+  uint8_t poolfull;	/* Did the last string sweep overflow the pool? */
+  uint8_t poolpressure;	/* Consecutive string sweeps that overflowed it. */
   LJ_ALIGN(8) uint64_t seed;	/* Random string seed. */
 } StrInternState;
 
@@ -637,7 +638,9 @@ typedef struct StrInternState {
 ** JSON/table.concat/inspect/tostring away from the general allocator.
 */
 #define LJ_STRPOOL_N		257
-#define LJ_STRPOOL_MAXBYTES	262144	/* Bytes retained per global state. */
+#define LJ_STRPOOL_MINBYTES	262144	/* Initial retention budget. */
+#define LJ_STRPOOL_MAXBYTES	4194304	/* Grown on demand, never exceeded. */
+#define LJ_STRPOOL_GROW_SWEEPS	8	/* Overflowing sweeps before growing. */
 
 /* Global state, shared by all threads of a Lua universe. */
 typedef struct global_State {
@@ -672,6 +675,7 @@ typedef struct global_State {
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
   void *strpool[LJ_STRPOOL_N];	/* Recycled short-string block free lists. */
   MSize strpoolbytes;		/* Bytes retained in the free lists. */
+  MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

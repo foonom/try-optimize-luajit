@@ -653,6 +653,7 @@ static void atomic(global_State *g, lua_State *L)
   lj_buf_shrink(L, &g->tmpbuf);  /* Shrink temp buffer. */
 
   /* Prepare for sweep phase. */
+  g->str.peak = g->str.num;  /* High-water mark for the shrink decision. */
   g->gc.currentwhite = (uint8_t)otherwhite(g);  /* Flip current white. */
   g->strempty.marked = g->gc.currentwhite;
   setmref(g->gc.sweep, &g->gc.root);
@@ -694,8 +695,27 @@ static size_t gc_onestep(lua_State *L)
       cost += GCSWEEPCOST;
     } while (i <= e && cost < GCSWEEPSTRMAX*GCSWEEPCOST);
     g->gc.sweepstr = i;
-    if (i > e)
+    if (i > e) {
+      /* The whole intern table is swept: decide whether the block pool's
+      ** retention budget should grow. A single busy sweep can overflow it
+      ** (one-shot churn, the load phase of a program), and growing for that
+      ** would keep memory that the next cycles never reuse. Only sustained
+      ** demand -- several consecutive sweeps that had to turn blocks away --
+      ** doubles the budget, up to the hard cap. A sweep that fits resets the
+      ** streak, so an occasional spike does not accumulate over time.
+      */
+      if (g->str.poolfull) {
+	g->str.poolfull = 0;
+	if (++g->str.poolpressure >= LJ_STRPOOL_GROW_SWEEPS &&
+	    g->strpoolcap < LJ_STRPOOL_MAXBYTES) {
+	  g->strpoolcap <<= 1;
+	  g->str.poolpressure = 0;
+	}
+      } else {
+	g->str.poolpressure = 0;
+      }
       g->gc.state = GCSsweep;  /* All string hash chains sweeped. */
+    }
     lj_assertG(old >= g->gc.total, "sweep increased memory");
     g->gc.estimate -= old - g->gc.total;
     return cost;
@@ -711,8 +731,19 @@ static size_t gc_onestep(lua_State *L)
       ** sweep oscillated between two sizes, rehashing every string twice per
       ** GC cycle. The extra hysteresis leaves the table at its current size
       ** when the live set is between 1/8 and 1/4 full.
+      **
+      ** The high-water mark recorded at the start of the sweep guards the
+      ** other half of that oscillation: if the number of interned strings
+      ** during this cycle was more than half of the shrunk table, halving
+      ** would only make the next cycle grow it right back. That is exactly
+      ** the mutate-then-collect pattern (build thousands of unique keys,
+      ** drop them, collect), where the live set is small but the churn peak
+      ** fills the table. Keep the larger table until a whole cycle's peak
+      ** fits in the smaller one with room to spare.
       */
-      if (g->str.num <= (g->str.mask >> 3) && g->str.mask > LJ_MIN_STRTAB*2-1)
+      if (g->str.num <= (g->str.mask >> 3) &&
+	  g->str.peak <= (g->str.mask >> 2) &&
+	  g->str.mask > LJ_MIN_STRTAB*2-1)
 	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
       if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
 	g->gc.state = GCSfinalize;

@@ -284,7 +284,16 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
 **
 ** The free lists are capped in total retained bytes, so a program that
 ** allocates (but keeps) many short strings cannot make the pool grow without
-** bound: past the cap the blocks simply go back to the allocator.
+** bound: past the cap the blocks simply go back to the allocator. The cap
+** starts small and doubles after LJ_STRPOOL_GROW_SWEEPS consecutive sweeps
+** overflow it, up to LJ_STRPOOL_MAXBYTES: a state that only ever creates a
+** few short strings never holds more memory than the initial budget, and a
+** one-off spike (the load phase of a program) is not enough to keep the
+** memory. Only sustained churn -- the JSON/inspect-scale workloads that build
+** thousands of temporaries every cycle -- grows the budget until the dead
+** blocks fit. Growing the budget does not allocate anything by itself; it
+** only decides how many of the blocks that were freed anyway are kept for the
+** next cycle instead of round-tripping through the general allocator.
 */
 
 /* Grab a recycled block of the given lj_str_size(), or a fresh one. */
@@ -308,15 +317,19 @@ static LJ_AINLINE GCstr *lj_str_poolget(lua_State *L, MSize size)
 static LJ_AINLINE void lj_str_poolput(global_State *g, GCstr *s, MSize size)
 {
   MSize cls = size >> 2;
-  if (LJ_LIKELY(cls < LJ_STRPOOL_N &&
-		g->strpoolbytes + size <= LJ_STRPOOL_MAXBYTES)) {
-    *(void **)s = g->strpool[cls];  /* Recycle through the size class. */
-    g->strpool[cls] = s;
-    g->strpoolbytes += size;
-    g->gc.total -= size;  /* Pooled blocks count as freed. */
-  } else {
-    lj_mem_free(g, s, size);
+  if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
+    MSize need = g->strpoolbytes + size;
+    if (LJ_LIKELY(need <= g->strpoolcap)) {
+      *(void **)s = g->strpool[cls];  /* Recycle through the size class. */
+      g->strpool[cls] = s;
+      g->strpoolbytes = need;
+      g->gc.total -= size;  /* Pooled blocks count as freed. */
+      return;
+    }
+    if (g->strpoolcap < LJ_STRPOOL_MAXBYTES)
+      g->str.poolfull = 1;  /* Note the demand; grow at the next sweep end. */
   }
+  lj_mem_free(g, s, size);
 }
 
 /* Release all pooled blocks. Used when the state is closed. */
@@ -334,6 +347,7 @@ void lj_str_freepool(global_State *g)
     }
   }
   g->strpoolbytes = 0;
+  g->strpoolcap = LJ_STRPOOL_MINBYTES;
 }
 
 /* Copy a short string payload into a freshly allocated block. Overlapping
@@ -495,6 +509,7 @@ void LJ_FASTCALL lj_str_init(lua_State *L)
 {
   global_State *g = G(L);
   g->str.seed = lj_prng_u64(&g->prng);
+  g->strpoolcap = LJ_STRPOOL_MINBYTES;
   lj_str_resize(L, LJ_MIN_STRTAB-1);
 }
 
