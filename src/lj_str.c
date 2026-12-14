@@ -271,11 +271,102 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
 #define STRID_RESEED_INTERVAL	0
 #endif
 
+/* -- Short-string block pool --------------------------------------------- */
+/*
+** Interning makes short strings very short-lived: a concatenation or a
+** tostring() result is dead as soon as the next GC cycle sweeps it, and the
+** next allocation of the same length asks for an identically sized block.
+** Carving short strings from bounded arena chunks and recycling the swept
+** blocks through per-size-class free lists removes that malloc/free
+** round-trip from the hot path. A block that is put into a free list is
+** accounted as freed exactly like one returned to the allocator, so the
+** collector's pacing is unchanged.
+*/
+
+/* Is this block owned by one of the string arena chunks? */
+static LJ_AINLINE int lj_str_inarena(global_State *g, GCstr *s)
+{
+  uintptr_t p = (uintptr_t)s;
+  MSize i;
+  for (i = 0; i < g->strnchunks; i++) {
+    if (p - (uintptr_t)g->strchunks[i] < LJ_STRCHUNK_SIZE)
+      return 1;
+  }
+  return 0;
+}
+
+/* Add another arena chunk. Returns 0 if the pool is full or out of memory. */
+static LJ_NOINLINE int lj_str_arenafill(global_State *g)
+{
+  char *p;
+  if (g->strnchunks >= LJ_STRCHUNK_MAX)
+    return 0;
+  p = (char *)g->allocf(g->allocd, NULL, 0, LJ_STRCHUNK_SIZE);
+  if (p == NULL)
+    return 0;
+  g->strchunks[g->strnchunks++] = p;
+  g->strbump = p;
+  g->strend = p + LJ_STRCHUNK_SIZE;
+  return 1;
+}
+
+/* Grab a recycled block of the given lj_str_size(), or a fresh one. */
+static LJ_AINLINE GCstr *lj_str_poolget(lua_State *L, MSize size)
+{
+  global_State *g = G(L);
+  MSize cls = size >> 2;
+  if (cls < LJ_STRPOOL_N) {
+    GCstr *s = (GCstr *)g->strpool[cls];
+    if (LJ_LIKELY(s != NULL)) {
+      g->strpool[cls] = *(void **)s;  /* Reuse the block header as a link. */
+      g->gc.total += size;  /* The block is in use again. */
+      return s;
+    } else {
+      MSize bsize = (size + 7) & ~(MSize)7;  /* Keep blocks 8-byte aligned. */
+      if (LJ_UNLIKELY(g->strend - g->strbump < (ptrdiff_t)bsize) &&
+	  !lj_str_arenafill(g))
+	return lj_mem_newt(L, size, GCstr);
+      s = (GCstr *)g->strbump;
+      g->strbump += bsize;
+      g->gc.total += size;
+      return s;
+    }
+  }
+  return lj_mem_newt(L, size, GCstr);
+}
+
+/* Recycle a dead block into its size class, or free it. */
+static LJ_AINLINE void lj_str_poolput(global_State *g, GCstr *s, MSize size)
+{
+  MSize cls = size >> 2;
+  if (LJ_LIKELY(cls < LJ_STRPOOL_N && lj_str_inarena(g, s))) {
+    *(void **)s = g->strpool[cls];  /* Recycle inside the arena. */
+    g->strpool[cls] = s;
+    g->gc.total -= size;  /* Pooled blocks count as freed. */
+  } else {
+    lj_mem_free(g, s, size);
+  }
+}
+
+/* Release all pooled blocks. Used when the state is closed. */
+void lj_str_freepool(global_State *g)
+{
+  MSize i;
+  for (i = 0; i < g->strnchunks; i++) {
+    g->allocf(g->allocd, g->strchunks[i], LJ_STRCHUNK_SIZE, 0);
+    g->strchunks[i] = NULL;
+  }
+  g->strnchunks = 0;
+  g->strbump = g->strend = NULL;
+  for (i = 0; i < LJ_STRPOOL_N; i++)
+    g->strpool[i] = NULL;
+}
+
 /* Allocate a new string and add to string interning table. */
 static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
 			   StrHash hash, int hashalg)
 {
-  GCstr *s = lj_mem_newt(L, lj_str_size(len), GCstr);
+  GCstr *s = lj_str_poolget(L, lj_str_size(len));
   global_State *g = G(L);
   uintptr_t u;
   newwhite(g, s);
@@ -383,8 +474,9 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 
 void LJ_FASTCALL lj_str_free(global_State *g, GCstr *s)
 {
+  MSize size = lj_str_size(s->len);
   g->str.num--;
-  lj_mem_free(g, s, lj_str_size(s->len));
+  lj_str_poolput(g, s, size);
 }
 
 void LJ_FASTCALL lj_str_init(lua_State *L)

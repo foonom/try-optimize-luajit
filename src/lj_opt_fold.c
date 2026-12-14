@@ -2302,6 +2302,32 @@ LJFOLDF(fload_str_len_snew)
   return NEXTFOLD;
 }
 
+/* XSNEW is SNEW of an external (non-buffer) pointer range. lj_str_new()
+** stores the requested length, so the string length is the length operand.
+** This is the FFI string path (ffi.string) and the buffer read path
+** (buffer:get/:tostring), where the length is either a constant or an int.
+*/
+LJFOLD(FLOAD XSNEW IRFL_STR_LEN)
+LJFOLDF(fload_str_len_xsnew)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD)) {
+    PHIBARRIER(fleft);
+    if (irt_isint(IR(fleft->op2)->t)) {
+      IRIns *irl = IR(fleft->op2);
+      IRRef1 len = fleft->op2;
+      /* An in-range constant length never raises, so DCE may drop the
+      ** allocation when only the length is observed. Otherwise keep the
+      ** XSNEW alive: lj_str_new() raises "string length overflow" for an
+      ** out-of-range requested length and that error is observable.
+      */
+      if (!(irl->o == IR_KINT && (uint32_t)irl->i < LJ_MAX_STR))
+	emitir(IRTN(IR_USE), fins->op1, 0);
+      return len;
+    }
+  }
+  return NEXTFOLD;
+}
+
 LJFOLD(FLOAD TOSTR IRFL_STR_LEN)
 LJFOLDF(fload_str_len_tostr)
 {

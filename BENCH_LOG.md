@@ -7014,3 +7014,449 @@ does not escape.
 
 `./check.sh` passes: **42 regression files / 5,102 assertions**, unit suite
 101, external corpus 505/508 (3 known failures).
+
+## Phase 40: Fold `#` of `ffi.string()` / `buffer:get()` Strings (2026-12-13)
+
+`src/lj_opt_fold.c`: new `FLOAD XSNEW str.len` fold. `IR_XSNEW` is the string
+built from an external pointer range (`ffi.string(ptr, len)` and the buffer
+read path `buffer:get()` / `buffer:tostring()`), and `lj_str_new()` always
+stores exactly the requested length, so the length load is the length operand.
+`ffi.string(ptr)` without a length passes the `strlen()` result, which is
+pointer-typed and deliberately does not match the fold.
+
+`ffi/string` observes the window with `t:byte(1)`/`byte(-1)`, so the
+allocation stays and only the load and its length-derived index guards fold
+away. When the string is otherwise dead and the length is an in-range
+constant (`0 <= len < LJ_MAX_STR`) `lj_str_new()` cannot raise, so DCE drops
+the whole allocation; the length-only loop below then allocates nothing.
+
+Correctness detail: an out-of-range *runtime* length must still raise
+`"string length overflow"`. Folding the length without keeping the allocation
+would silently return it, so the fold emits `IR_USE` of the XSNEW for every
+non-provably-safe length. The probe below is a compiled trace warmed with
+`len = 4` and then called with `0x7fffffff`; HEAD raises, and this build still
+raises.
+
+### Verification
+
+New `test/regression/tests/test_xsnew_len.lua` (35 assertions):
+
+* byte models for `ffi.string(buf + off, len)` over a grid of offsets and
+  lengths crossing the 12/16/32-byte intern compare thresholds, plus the
+  first/last byte;
+* `ffi.string(ptr)` (strlen) with the NUL position moving each iteration: the
+  runtime length is preserved, JIT and interpreter agree;
+* length-only and content-observed hot loops, `buffer:get(n)` clamping and
+  zero-size reads, and a full buffer-drain loop, all JIT/interpreter parity;
+* `pcall` of an already-compiled loop with `len = 0x7fffffff` and
+  `len = LJ_MAX_STR`; both must still raise;
+* `jit.util.traceir` pins zero `FLOAD str.len` in the ffi and buffer traces,
+  the XSNEW staying alive for a runtime length, and the dead allocation being
+  elided for the constant length. Against the baseline binary the baseline
+  keeps two `str.len` loads, so the structural assertion fails there.
+
+`./check.sh` passes: **43 regression files / 5,238 assertions**, unit suite
+OK, external corpus 505/508 (3 known failures).
+
+### Same-runner A/B
+
+Three interleaved `bench/run_bench.sh ffi.lua buffer.lua` rounds, `RUNS=7`,
+baseline HEAD vs this build, medians:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| ffi/string | 18.579 | 18.386 | -1.0% |
+| buffer/get | 30.252 | 30.236 | -0.1% |
+
+The shipped `ffi/string` workload keeps the window alive with `byte()`, so its
+runtime is allocation-bound and the fold is neutral there. The allocation
+elision shows up in a length-only loop (20M iterations,
+`#ffi.string(buf + i % 16, 16)`): 203.1 ms -> 187.1 ms median, **-7.9%**.
+
+A full-suite `RUNS=5` baseline/modified pair in the same session has identical
+checksums for all 127 benchmark rows and no slowdown above +3%; the touched
+rows move within noise (`ffi/string` 17.892 -> 18.170, `buffer/get` 30.513 ->
+30.153, `buffer/set` -3.1%, `buffer/reserve` -3.3%).
+
+Deterministic metrics for the `bench/ffi.lua` `string_rounds` loop trace
+(trace 13): **76 -> 62 IR instructions** (`FLOAD str.len` 2 -> 0) and
+**749 -> 669 bytes of mcode** (medians of three dumps). `-jv` reports 25
+traces / 0 aborts for `ffi.lua` before and after. One full-suite run reported
+`buffer.lua`'s known intermittent "error thrown or hook called during
+recording" abort at `buffer.lua:107` (the `putf` workload, untouched by this
+fold); it did not reproduce in 12 re-runs on either binary.
+
+## Phase 41: SSE2 `math.ldexp()` for Integer Exponents (2026-12-13)
+
+### Problem
+
+`math.ldexp(m, e)` is recorded as `IR_LDEXP`, and the x86 assembler lowered it
+with the x87 sequence `FILD` (exponent) + `FLD` (mantissa) + `FSCALE` +
+`FSTP st1` + `FSTP [stack]` + `MOVSD`, because `FSCALE` handles the whole
+int32 exponent range. That is short, but it is a long-latency x87 chain (and
+round-trips the result through a stack slot) for the overwhelmingly common
+case of an exponent that is already a narrowed integer, like the
+`math.ldexp(1.5, i % 10)` loop in `bench/lib/math.lua`. `math/ldexp` was the
+slowest functional row of the suite (42.5 ms).
+
+### Change
+
+`src/lj_asm_x86.h:asm_ldexp` now pattern-matches the fused
+`IR_CONV(num.int)` exponent (the same predicate `asm_x87load` already uses,
+`LJ_64` only) and emits a fast path that builds the scaling factor in an FPR
+instead of the x87 stack:
+
+* `mov t, [exp]` / `add t, 1022` / `cmp t, 2045` / `ja slow` / `add t, 1`
+  (wrap-safe unsigned range check for `-1022 <= e <= 1023`);
+* `shl t, 52` / `movq xf, t` (the bit pattern of `2^e`) / `mulsd dest, xf`.
+
+The existing x87 sequence is kept verbatim as the out-of-line slow path, so
+exponents outside `[-1022, 1023]` (subnormal results, overflow to infinity)
+still get `FSCALE`'s exact full-range behaviour. Multiplying by an exact power
+of two is the same operation as `ldexp()` inside the normal double range, and
+both paths round once, so results are bit-identical. No IR, recorder or other
+architecture changes: targets without the pattern keep the portable path.
+
+### Verification
+
+New `test/regression/tests/test_ldexp.lua` (155 assertions):
+
+* interpreter (`jit.off`) vs compiled-trace parity, compared bit for bit
+  (explicit `-0` and NaN handling), for exponent shapes that stay in range
+  (`i % 2000 - 1000`), cross both limits (`i % 4000 - 2000`), alternate in and
+  out of range, cover the int32 extremes (`bit.band(...) - 0x40000000`), stay
+  far out of range and use a table-loaded integer exponent;
+* mantissas on every edge: normals, subnormals, `0`, `-0`, `±inf`, NaN,
+  `DBL_MAX`, `2^-1074`, `2^1023`;
+* fractional exponents keep the x87 truncation path and still agree;
+* `jit.util.tracemc` pins the `66 REX.W 0F 6E … F2 0F 59` (MOVQ+MULSD) fast
+  path in every `IR_LDEXP` trace and pins that the `FSCALE` fallback bytes are
+  still emitted.
+
+Mutation checks confirmed the test bites: an off-by-one in the exponent bias
+fails the in-range parity assertion (155 -> failure), and disabling the fast
+path fails the mcode assertion. A separate scratch harness compared 286,203
+`(mantissa, exponent)` pairs across `[-4000, 4000]`, the int32 limits and
+subnormal/overflow boundaries: 0 mismatches, and NaN payloads are preserved.
+`./check.sh` passes: **44 regression files / 5,393 assertions**, unit suite
+101, external corpus 505/508 (3 known failures).
+
+### Same-runner A/B
+
+Three interleaved `bench/run_bench.sh math.lua` rounds, `RUNS=7`, baseline
+HEAD vs this build, medians of the three round medians:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| math/ldexp | 42.48 | 12.48 | **-70.6%** |
+| math/sqrt | 21.49 | 21.51 | +0.1% |
+| math/round | 16.71 | 16.65 | -0.4% |
+| math/pow | 16.34 | 16.39 | +0.3% |
+| math/clamp | 15.65 | 15.66 | +0.1% |
+| math/random | 13.48 | 13.46 | +0.1% |
+
+`math/ldexp`'s checksum is unchanged (`920700000`): 6M iterations go from
+7.08 ns to 2.08 ns each, which is exactly the cost of the remaining
+`i % 10` + add, i.e. the `ldexp` itself is now free. A full-suite `RUNS=5`
+baseline/modified pair in the same session has identical checksums for all
+103 rows (total 1722.1 -> 1690.3 ms, -1.8%), no row above +1.8% (noise), and
+the two apparent non-ldexp deltas did not reproduce in the focused rerun
+(`refl/getmetatable` -0.3%, `pattern/gsub` -1.3%).
+
+### Deterministic metrics
+
+The `bench/lib/math.lua` `ldexp_sum` loop trace is unchanged in IR (32
+instructions) and grows in total mcode (366 -> 465 bytes) because the rarely
+taken x87 sequence is now out of line; the common path drops from 16 executed
+instructions (with `FSCALE` plus a store-forwarded reload) to 21 shorter-latency
+ones with no x87 traffic. `-jv` reports 6 traces / 0 aborts for `math.lua`
+before and after. One full-suite run reported `buffer.lua`'s documented
+intermittent "error thrown or hook called during recording" abort at
+`buffer.lua:108` (the `putf` workload, untouched by this change); it did not
+reproduce in 80 isolated `-jv bench/buffer.lua` runs on either binary.
+
+## Phase 42: Recycle Swept Short-String Blocks (2026-12-13)
+
+### Problem
+
+Interning makes short strings very short-lived: every `tostring()` result, every
+`..` and every `string.format` output is a fresh interned block that the next
+GC sweep hands straight back to the allocator. gprof over the whole suite
+already showed this traffic as the two largest self-time items (`lj_str_new`
+18.8% of 3.0M calls, `gc_sweepstr` 3.6% of 4.16M calls), plus 2.9% in
+`lj_alloc_malloc`. Counting allocator calls in an instrumented tree gives the
+size of the round-trip per bench run: `conv.lua` 1.44M, `fmt.lua` 481K,
+`string.lua` 418K, `pattern.lua` 329K, `buffer.lua` 1.14M.
+
+### Change
+
+`src/lj_str.c` now keeps a bounded short-string arena per global state:
+
+* `lj_str_alloc` takes its block from a per-size-class free list, else bump
+  allocates it from an arena chunk (`LJ_STRCHUNK_SIZE` 8KB, at most
+  `LJ_STRPOOL_MAXBYTES / LJ_STRCHUNK_SIZE` = 32 chunks, 256KB per state). Only
+  blocks below 128 bytes (32 four-byte classes, i.e. payloads up to 103 bytes)
+  are pooled; longer strings keep the plain allocator path.
+* `lj_str_free` pushes the swept block onto its class free list when the block
+  belongs to one of the arena chunks, using the block header itself as the
+  link. Blocks outside the arena (`cls >= LJ_STRPOOL_N`, or short strings
+  allocated after the arena cap was reached) still go to `lj_mem_free`.
+* Both paths keep `gc.total` in step with the allocator path: the block is
+  added when it is handed out and subtracted when it is recycled, so gc
+  pacing, `collectgarbage("count")` and the `gc.total == sizeof(GG_State)`
+  close assertion are unchanged.
+* `src/lj_obj.h` holds the pool in new fields at the tail of `global_State`,
+  so no existing field offset moves. `src/lj_gc.c` releases the arena chunks
+  in `lj_gc_freeall`, after the last string chain has been swept.
+
+### Verification
+
+New `test/regression/tests/test_strpool.lua` (1530 assertions): exact contents,
+length, `sub` boundaries and empty tail for rebuilt strings of every length
+0..100 plus 127/128/129/255/256/1000/4096 across four collect cycles,
+interning identity for equal bytes and distinctness for different bytes, table
+key lookups after recycling, `concat`/`format`/`rep` results, churn memory
+accounting, and interpreter vs JIT parity. `./check.sh` passes: **45 regression
+files**, unit suite 101, external corpus 505/508 (3 known failures).
+
+### Deterministic metrics
+
+IR and recorded code are untouched (this is an allocation change, not a JIT
+one): `-jdump=i` IR bodies are identical for `pattern`, `fmt`, `buffer`,
+`table`, `iter`, `string` and `conv`, and `-jv` reports the same 14/6/21 traces
+with 0 aborts for `pattern.lua`/`fmt.lua`/`buffer.lua` as HEAD.
+
+Allocator calls per bench run (same tree, `lj_alloc_malloc` counter, HEAD
+behaviour vs this build):
+
+| Bench | malloc calls HEAD | this build | Delta |
+| --- | ---: | ---: | ---: |
+| conv.lua | 1,440,977 | 421 | -99.97% |
+| fmt.lua | 480,839 | 405 | -99.9% |
+| pattern.lua | 328,670 | 10,462 | -96.8% |
+| string.lua | 418,240 | 49,355 | -88.2% |
+| table.lua | 3,547 | 1,225 | -65.5% |
+| buffer.lua | 1,142,271 | 821,823 | -28.0% |
+
+### Same-runner A/B
+
+Three interleaved full-suite rounds, `RUNS=5`, baseline HEAD vs this build,
+both binaries built from the same directory (medians of the three round
+medians), notable rows:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| ffi/memcpy | 24.89 | 18.17 | -27.0% |
+| bit64/tohex | 21.00 | 17.57 | -16.3% |
+| buffer/codec | 18.98 | 16.21 | -14.6% |
+| fmt/int | 20.00 | 17.08 | -14.6% |
+| bit/hex | 18.53 | 15.97 | -13.8% |
+| pattern/match | 12.90 | 11.19 | -13.3% |
+| buffer/reserve | 28.74 | 25.49 | -11.3% |
+| conv/tostring | 17.38 | 15.45 | -11.1% |
+| conv/tonumber | 20.11 | 18.05 | -10.2% |
+| conv/tostring_kinds | 12.43 | 11.58 | -6.8% |
+| string/concat | 17.48 | 16.52 | -5.5% |
+| string/format | 16.64 | 16.08 | -3.4% |
+| iter/next | 16.39 | 16.94 | +3.3% |
+| numeric/int_sum | 17.09 | 17.46 | +2.2% |
+| **total (103 rows)** | **2078.9** | **2046.0** | **-1.58%** |
+
+Every checksum is unchanged. The win is concentrated on the string-interning
+rows; the remaining rows move by less than 3%, which is the suite's heap-layout
+sensitivity: identical builds of the same source in a different directory move
+`math/random` by 12%, and a control build with the pool code compiled but the
+old `lj_mem_*` calls shows the same `math/random` shift, so those sub-3% rows
+are not attributable to the pooling mechanism. The trace-clean gate in
+`test/regression/tests/test_bench_suite.lua` also pins the recording state: the
+first arena chunk size tried (32KB) made `oop.lua`'s `__add` entry trace start
+before its call-site loop and abort with `NYI: return to lower frame`; 8KB
+chunks (the shipped size) pass 16/16 isolated runs and the full gate.
+
+## Phase 43: Integral Fast Path for Number Formatting (2026-12-13)
+
+### Problem
+
+`luajit -jv` over the whole suite reports no `NYI` trace aborts left: the only
+callees that cannot be recorded are the C-implemented `table_sort`, the pattern
+matchers and the coroutine resume/yield pair, and the matchers already stitch
+their results back into the caller. An inline array fast path for `next()` was
+implemented in `recff_next` (increment + `tab.asize` bound + typed `ALOAD`
+instead of the `lj_tab_keyindex` + `lj_vm_next` pair) and measured, then
+rejected: it only covers pure array traversals, the hash half of `iter/next`
+then pays a trace exit per element (`iter/next` also needs a `tref_isnumber`
+guard, so no win was measurable).
+
+The real remaining cost was number-to-string. In this build `LJ_DUALNUM == 0`,
+so `tvisint()` is never true and *every* number is stored as a double. All the
+conversion paths -- `tostring()` (`lj_strfmt_num` / `lj_strfmt_putnum`),
+number concatenation (`lj_meta_cat`), `string.format("%s")` and `"%.14g"`
+(`lj_strfmt_putfnum`), `table.concat` (`lj_buf_puttab`) and `buffer:put` -- end
+up in `lj_strfmt_wfnum(STRFMT_G14, n)`, which always runs the full 14
+significant digit dtoa pipeline. A `table.concat` microbenchmark priced that at
+16.1 ns per integral element vs 3.9 ns for a 5-byte string element, i.e. the
+generic conversion was ~4x the copy it was joined with.
+
+### Change
+
+`src/lj_strfmt_num.c` fast-paths the top of `lj_strfmt_wfnum`:
+
+* only for `sf == STRFMT_G14`, the encoding shared by `tostring()`, `%s`,
+  `%.14g`, number concat and `lj_buf_puttab`;
+* `int32_t k = lj_num2int(n)` followed by the exact round-trip test
+  `(lua_Number)k == n`. That accepts exactly the doubles that are integral and
+  representable in `int32_t`, whose `%g`-14 rendering is the plain integer
+  digits, and rejects fractional values, NaN, `+-inf` and everything at 2^31
+  or above (which needs the exponent form);
+* the accepted values are written with `lj_strfmt_wint`, the existing
+  reciprocal-multiply integer writer, into either the passed buffer or
+  `lj_buf_more(sb, STRFMT_MAXBUF_INT)`;
+* `-0.0` stays on the generic path (it prints `-0`, where the integer form
+  would print `0`).
+
+All five call sites benefit without touching them, and the recorder, IR and
+mcode are unchanged.
+
+### Verification
+
+New `test/regression/tests/test_tostr_num.lua` (167 assertions): pinned output
+literals for 40 boundary values (0, `0.0` vs `-0.0`, `+-1`, INT32_MIN/MAX, the
+first values above 2^31, `+-2^53`, fractional values that must not be
+truncated, `0.9999999999999999` rounding to `1`, `1e13`/`1e14`/`1e15`,
+`1e-300`/`1e300`, NaN and `+-inf`) through `tostring`, `%.14g`, `%s`, `..` and
+`table.concat` (full array and a windowed slice); the whole `-2000..2000` range
+and a deterministic 5000-value int32 spread compared against
+`string.format("%d")` by content (length plus first/last byte); and
+interpreter vs JIT parity for the spread and for a hot `tostring`/concat length
+loop.
+
+`./check.sh` passes: 46 regression files, unit suite, external corpus 505/508
+(3 known failures). A separate 18,099-line corpus (the same values through
+`tostring`, `%s`, `%.14g`, `%g`, `..`, a 50-round hot loop and `table.concat`)
+is byte-identical to HEAD.
+
+### Deterministic metrics
+
+IR and recorded code are untouched: after masking heap addresses, `-jdump=i`
+IR bodies are identical to HEAD for `table`, `conv`, `string` and `fmt`, and
+`-jv` reports the same trace counts with 0 aborts (`conv` 6, `table` 32,
+`string` 8, `fmt` 6).
+
+Marginal cost of `table.concat` (minimum of 7 runs, 200 rounds x 20000
+elements), same binary pair:
+
+| Element kind | HEAD | this build | Delta |
+| --- | ---: | ---: | ---: |
+| integral numbers (`i`) | 69.6 ms | 36.4 ms | -48% |
+| fractional numbers (`i + 0.5`) | 114.2 ms | 114.0 ms | 0% |
+
+### Same-runner A/B
+
+Three interleaved full-suite rounds, `RUNS=5`, HEAD vs this build:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| table/concat_bounds | 28.77 | 13.93 | -51.6% |
+| table/concat_sepnum | 28.39 | 14.30 | -49.6% |
+| conv/tostring_kinds | 11.54 | 10.61 | -8.1% |
+| table/concat_num | 34.51 | 34.83 | +0.9% |
+| **total (103 rows)** | **2050.2** | **2022.0** | **-1.37%** |
+
+Every checksum is unchanged. `table/concat_num` formats `i + 0.5`, so it pays
+the reject branch of the fast-path test; the +0.9% is at the edge of the
+suite's row-to-row noise (the same binary moves `refl/getmetatable` between
+22.7 and 24.0 ms across sessions), and a four-round re-measure of the rows that
+looked slower in the full run (`call/pcall`, `algorithms/comparator_sort`,
+`bit/hex`, `string/format`, `algorithms/sieve`) settled them all within
++-1.6%, i.e. noise. The win is concentrated on the two integer
+`table.concat` rows and on `conv/tostring_kinds`, which mixes integral and
+non-integral values through `tostring`.
+
+## Phase 44: Fast Path for Multiples of 1/8 in Number Formatting (2026-12-13)
+
+### Problem
+
+Phase 43 gave integral doubles a direct `lj_strfmt_wint()` path in
+`lj_strfmt_wfnum()`, but every non-integral value still ran the generic
+pipeline: `nd_mul2k()` / `nd_div2k()` build up to 64 base-1e9 digits, `%g` then
+decides between the `%f` and `%e` layouts, rounds with `nd_round()` and strips
+trailing zeroes. `table/concat_num` (60 rounds x 20000 elements of `i + 0.5`)
+is exactly that case, at ~35.8 ns per number the slowest `table.concat` row of
+the suite (43.0 ms).
+
+### Change
+
+`src/lj_strfmt_num.c`: after the integral fast-path test in
+`lj_strfmt_wfnum()`, a second round-trip test scales by 8 and proves
+`n == k / 8`: multiplying by a power of two is exact, so `(lua_Number)k8 ==
+n * 8` holds iff `n` really is that multiple, and fractional values, NaN,
+infinities, -0.0 and values outside int32_t after scaling all fail it (the
+sign test keeps -0.0 on the generic path, which prints "-0").
+
+The out-of-line `strfmt_wfrac8()` then writes the result directly: sign, the
+integer digits through `lj_strfmt_wint()`, and the fraction from
+`(k & 7) * 125` as three decimal digits with the trailing zeroes stripped, as
+`%g` does. The identity `k/8 == k*125/1000` is exact (1/8 is 0.125 in binary),
+so the digits need neither generation nor rounding. In int32_t range the value
+has at most 9 integer plus 3 fraction digits, comfortably inside the 14
+significant digits of `STRFMT_G14`, so the `%g` form never rounds and never
+switches to exponential notation. Everything else is untouched: the fast path
+only fires for the exact `tostring()` format (`sf == STRFMT_G14`), and
+`strfmt_wfrac8()` is `LJ_NOINLINE` so the integral fast path stays compact.
+
+### Verification
+
+`test/regression/tests/test_numfrac.lua` (126 assertions) checks all eight
+residues of `k` on both sides of zero, the boundaries `k = +-2147483647/8`
+(268435455.875) and just outside them, a dense `k = -4000..4000` sweep
+against a model built from integer arithmetic only, `%.14g`/`%s`/`..`/
+`table.concat` parity, and interpreter-vs-JIT parity of a hot loop.
+
+A 5,386,240-line corpus (each line: `tostring`, `%.14g`, `%s`, and the length
+of `"x" .. v`) is byte-identical to HEAD. It covers every multiple of 1/8 in
++-40000, every 977th multiple of 1/8 across the whole int32 range, the
+fast-path boundaries, non-multiples (`k/3`, `k/7`, `k/1024`), `0.1`, `1/3`,
+`1e-300`, `1e300`, `2^53`, +-inf, NaN, -0.0 and 900,000 random magnitudes.
+
+### Deterministic metrics
+
+`-jdump=i` IR bodies are identical to HEAD after masking heap addresses and
+hash slots (32/8/6/6 traces and 1543 IR instructions for `table`, `string`,
+`fmt`, `conv`), and `-jv` reports the same trace counts with 0 aborts. The win
+is entirely inside the C conversion, as expected for a C-call lowering.
+
+Marginal cost of `table.concat` (minimum of 7 runs, 60 rounds x 20000
+elements), same binary pair:
+
+| Element kind | HEAD | this build | Delta |
+| --- | ---: | ---: | ---: |
+| integral numbers (`i`) | 43.05 ms | 43.05 ms | 0% |
+| half-integers (`i + 0.5`) | 35.8 ns/number | 14.5 ns/number | -59.5% |
+
+### Same-runner A/B
+
+Five interleaved full-suite rounds (`RUNS=5`, three HEAD-first and two
+HEAD-last to cancel ordering effects), HEAD vs this build:
+
+| Benchmark | HEAD (ms) | Modified (ms) | Delta |
+| --- | ---: | ---: | ---: |
+| table/concat_num | 42.97 | 17.40 | -59.5% |
+| table/concat_bounds | 18.09 | 18.08 | -0.3% |
+| table/concat_sepnum | 18.65 | 18.59 | -0.0% |
+| conv/tostring | 17.87 | 17.87 | +0.0% |
+| **total (103 rows)** | **2382.9** | **2364.4** | **-0.8%** |
+
+Every checksum is unchanged. The two rows that looked ~2% slower in an
+earlier HEAD-first-only series (`table/concat_bounds`,
+`table/concat_sepnum`) are ordering artifacts: a focused ABBA re-measure
+(6 runs each way) puts them at +0.07% and -0.3%, and they take the integer
+fast path, which does not execute any of the new code. `string/format`
+(`"%d:%s:%.2f"`) is the one reproducible layout side effect: +1.2%
+(19.50 -> 19.75 ms) with a byte-identical instruction stream, since `%.2f`
+does not enter the new path at all; row-to-row noise of this suite is
+documented at +-1.6% for the same binary. An inline (non-`LJ_NOINLINE`)
+variant of the same code was measured and rejected: it shifted the integral
+fast path and cost the integer `table.concat` rows ~3%.
+
+`./check.sh` passes: 47 regression files, the unit suite and the external
+corpus at 505/508 (3 known failures).
