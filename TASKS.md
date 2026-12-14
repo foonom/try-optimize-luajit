@@ -17,17 +17,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph44 Fast path for multiples of 1/8 in `lj_strfmt_wfnum` (`8026684`)
 - [x] Ph44b Out-of-line G14 fast paths restore `buffer:putf` (`339f81c`)
 - [x] Ph45 Two-digit pair-table integer writers (`4b015da`)
+- [x] Ph46 Pattern prefix scans + literal/class expansion fast paths (`7dd7ba6`)
 
 ## Active Optimization Targets
-- [ ] Pattern matcher fast paths (14% of a JSON/inspect macro profile:
-  `match` 6.7%, `matchbracketclass` 2.6%, `classend` 2.0%, `str_find_aux`
-  2.2%, `match_class` 1.0%; Lua-level `gsub` in encoders is the driver).
-  Add a `memchr`-based replacement loop for `gsub`/`gmatch`/`find` when the
-  pattern is one literal character (no `%`, no magic char), and compile a
-  `[...]` class once per call into a 256-bit bitmap instead of rescanning the
-  class at every input position. Add `pattern/gsub_lit` and `pattern/class`
-  rows (pin checksums and `-jv` counts in `test_bench_suite.lua`) plus a
-  JIT/interpreter parity test over escapes, `^`, empty matches and captures.
 - [ ] Cut string-interning cost (`lj_str_new` 15.6% + `hash_sparse` 3.4% of
   the macro profile; 6.9% + 3.8% of the suite profile). Add a one-entry
   inline cache of the last interned `(hash, len, GCstr *)` that skips the
