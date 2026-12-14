@@ -322,6 +322,16 @@ static LJ_AINLINE uint32_t lj_getu32(const void *v)
 #error "missing defines for your compiler"
 #endif
 
+/* Unaligned 64 bit load. The halves are only stored back byte for byte (short
+** string payload copies), so their order need not match lj_getu32.
+*/
+#if defined(LUAJIT_NO_UNALIGNED)
+#define lj_getu64(p) \
+  ((uint64_t)lj_getu32(p) | ((uint64_t)lj_getu32((const char *)(p)+4) << 32))
+#else
+#define lj_getu64(p)	(*(uint64_t *)(p))
+#endif
+
 /* Optional defines. */
 #ifndef LJ_FASTCALL
 #define LJ_FASTCALL

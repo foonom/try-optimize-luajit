@@ -336,6 +336,44 @@ void lj_str_freepool(global_State *g)
   g->strpoolbytes = 0;
 }
 
+/* Copy a short string payload into a freshly allocated block. Overlapping
+** unaligned loads and stores cover the payload without a libc call: the block
+** holds at least len+1 bytes, so every store stays inside it, and every load
+** stays inside the input. Strings up to 32 bytes (single characters, formatted
+** numbers, short substrings, hex and date fields) never reach memcpy(), which
+** is a call for a variable length in every supported compiler.
+*/
+static LJ_AINLINE void str_copy(char *dst, const char *str, MSize len)
+{
+#if defined(LUAJIT_NO_UNALIGNED)
+  memcpy(dst, str, len);  /* No unaligned access on this target. */
+#else
+  if (LJ_LIKELY(len >= 8)) {
+    *(uint64_t *)dst = lj_getu64(str);
+    if (LJ_LIKELY(len <= 16)) {
+      *(uint64_t *)(dst+len-8) = lj_getu64(str+len-8);
+    } else if (LJ_LIKELY(len <= 32)) {
+      /* Two more limbs cover the middle without a size dispatch. */
+      *(uint64_t *)(dst+8) = lj_getu64(str+8);
+      *(uint64_t *)(dst+len-16) = lj_getu64(str+len-16);
+      *(uint64_t *)(dst+len-8) = lj_getu64(str+len-8);
+    } else {
+      memcpy(dst, str, len);
+    }
+  } else if (len >= 4) {
+    uint32_t w = lj_getu32(str);
+    *(uint32_t *)dst = w;
+    *(uint32_t *)(dst+len-4) = lj_getu32(str+len-4);
+  } else if (len >= 2) {
+    uint16_t w = lj_getu16(str);
+    *(uint16_t *)dst = w;
+    *(uint16_t *)(dst+len-2) = lj_getu16(str+len-2);
+  } else if (len != 0) {
+    *dst = *str;
+  }
+#endif
+}
+
 /* Allocate a new string and add to string interning table. */
 static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
 			   StrHash hash, int hashalg)
@@ -363,7 +401,7 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   s->hashalg = (uint8_t)hashalg;
   /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
   *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
-  memcpy(strdatawr(s), str, len);
+  str_copy(strdatawr(s), str, len);
   /* Add to string hash table. */
   hash &= g->str.mask;
   u = gcrefu(g->str.tab[hash]);
