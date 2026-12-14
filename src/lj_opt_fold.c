@@ -1447,16 +1447,73 @@ LJFOLDF(simplify_intmul_k64)
 #endif
 }
 
+#if LJ_64
+/* Emit x % ud for a non-power-of-two ud (2 <= ud < 2^31) with a ceil-magic
+** reciprocal: q = ((int64_t)x * m) >> (32+s); r = x - q*ud. The multiplier
+** is exact for all |x| <= 2^31-1 if (2^31-1)*(ud-1) < 2^(32+s), and the
+** resulting remainder is in [0, ud] for either sign of x (ud instead of 0
+** only for a negative exact multiple). Returns 0 when no magic is found.
+*/
+static IRRef fold_intmod_magic(jit_State *J, IRRef xref, uint32_t ud)
+{
+  int32_t s;
+  for (s = 0; s < 32; s++) {
+    uint64_t t = (uint64_t)1 << (32+s);
+    uint64_t mm = (t + (uint64_t)ud - 1) / ud;
+    if (mm <= 0xffffffffu && (uint64_t)0x7fffffffu * (ud-1) < t) {
+      IRRef q;
+      q = emitir(IRT(IR_CONV, IRT_I64), xref,
+		 (IRT_I64<<IRCONV_DSH)|IRT_INT|IRCONV_SEXT);
+      q = emitir(IRT(IR_MUL, IRT_I64), q, lj_ir_kint64(J, (int64_t)mm));
+      q = emitir(IRT(IR_BSAR, IRT_I64), q, lj_ir_kint(J, 32+s));
+      q = emitir(IRTI(IR_CONV), q,
+		 (IRT_INT<<IRCONV_DSH)|IRT_I64|IRCONV_NONE);
+      return emitir(IRTI(IR_SUB), xref,
+		    emitir(IRTI(IR_MUL), q, lj_ir_kint(J, (int32_t)ud)));
+    }
+  }
+  return 0;
+}
+#endif
+
 LJFOLD(MOD any KINT)
 LJFOLDF(simplify_intmod_k)
 {
   int32_t k = fright->i;
   lj_assertJ(k != 0, "integer mod 0");
+  if (k == -1)  /* i % -1 ==> 0 (always, even for INT_MIN) */
+    return INTFOLD(0);
   if (k > 0 && (k & (k-1)) == 0) {  /* i % (2^k) ==> i & (2^k-1) */
     fins->o = IR_BAND;
     fins->op2 = lj_ir_kint(J, k-1);
     return RETRYFOLD;
   }
+#if LJ_64
+  /* Strength-reduce to a multiply/shift instead of calling lj_vm_modi. */
+  if (irt_isint(fins->t)) {
+    uint32_t ud = k < 0 ? (uint32_t)(-(uint32_t)k) : (uint32_t)k;
+    IRRef r;
+    if ((ud & (ud-1)) == 0)  /* |k| is a power of two (k < -1 here). */
+      r = emitir(IRTI(IR_BAND), fins->op1, lj_ir_kint(J, (int32_t)(ud-1)));
+    else
+      r = fold_intmod_magic(J, fins->op1, ud);
+    if (r) {
+      IRRef mask;
+      if (k < 0)  /* r != 0 ==> r - ud (maps an exact multiple to 0, too). */
+	mask = emitir(IRTI(IR_BSAR),
+		      emitir(IRTI(IR_SUB), r, lj_ir_kint(J, 1)),
+		      lj_ir_kint(J, 31));
+      else  /* r == ud ==> 0 (negative exact multiple). */
+	mask = emitir(IRTI(IR_BSAR),
+		      emitir(IRTI(IR_SUB), r, lj_ir_kint(J, (int32_t)ud)),
+		      lj_ir_kint(J, 31));
+      mask = emitir(IRTI(IR_BXOR), mask, lj_ir_kint(J, -1));
+      return emitir(IRTI(IR_SUB), r,
+		    emitir(IRTI(IR_BAND), mask,
+			   lj_ir_kint(J, (int32_t)ud)));
+    }
+  }
+#endif
   return NEXTFOLD;
 }
 
