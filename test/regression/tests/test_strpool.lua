@@ -1,20 +1,23 @@
 -- Regression: short-string block recycling (src/lj_str.c string pool, whose
--- arena chunks are released by src/lj_gc.c).
+-- free lists are released by src/lj_gc.c).
 --
 -- Strings are interned, so a string that the collector sweeps is gone from the
 -- intern table and its block can be handed to the next interning request. The
--- pool carves short strings from bounded arena chunks and recycles the swept
--- blocks per exact lj_str_size() class instead of calling the general
--- allocator. A bug here would be a use-after-free or a recycled block being
--- reused for a *smaller* size class: the new string would then overwrite the
--- old one's bytes or read stale payload, so the test rebuilds strings of many
--- lengths across GC cycles and checks contents, length, identity (interning)
--- and table-key lookups.
+-- pool recycles swept blocks through per-exact-lj_str_size() free lists
+-- instead of calling the general allocator, and it does so for *every* short
+-- block, not only for blocks that happen to live in a dedicated arena: a
+-- workload whose live set is large (JSON/inspect/table.concat temporaries)
+-- allocates most of its short blocks from the general allocator, and only the
+-- bounded retention cap decides when a freed block goes back to it.
 --
--- It also pins the memory accounting: a pooled block is counted as freed (it
--- is reusable memory, exactly like a chunk the allocator keeps), so a churn
--- loop must not grow the reported in-use memory, and only a fraction of the
--- pool's bounded arena may be retained.
+-- A bug here would be a use-after-free or a recycled block being reused for a
+-- *smaller* size class: the new string would then overwrite the old one's
+-- bytes or read stale payload, so the test rebuilds strings of many lengths
+-- across GC cycles and checks contents, length, identity (interning) and
+-- table-key lookups. It also pins the memory accounting: a pooled block is
+-- counted as freed (it is reusable memory, exactly like a block the allocator
+-- keeps), so a churn loop must not grow the reported in-use memory, and the
+-- retained-but-free bytes are capped.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 
@@ -48,9 +51,9 @@ end
 
 -- 1. Churn strings of every length around the size-class boundaries, dropping
 -- them and forcing full collections between rounds so the sweep (and its
--- recycling) really runs. Lengths 0..100 cover the pooled classes (sizes 28
--- to 124 bytes are sizes 0..100: lj_str_size is 4-byte granulated) and the
--- large-string path that bypasses the pool.
+-- recycling) really runs. Lengths 0..100 cover the small pooled classes
+-- (lj_str_size is 4-byte granulated: 36 to 136 bytes are classes 9..34) and
+-- the lengths at the end cover the large-string path that bypasses the pool.
 local lengths = {}
 for len = 0, 100 do lengths[#lengths + 1] = len end
 for _, len in ipairs({127, 128, 129, 255, 256, 1000, 4096}) do
@@ -136,7 +139,7 @@ h.eq(make(0, 1), "", "empty argument is the empty string")
 h.ok(rawequal(make(0, 1), ""), "empty string identity")
 
 -- 5. Memory accounting: a churn loop must not leak. Swept blocks are recycled
--- into the bounded arena, and the pool never reports more than its cap of
+-- into the bounded free lists, and the pool never retains more than its cap of
 -- retained-but-free bytes, so the reported in-use memory returns to the same
 -- level every round.
 local function churn(n)
@@ -180,5 +183,75 @@ for r = 1, 3 do
 end
 h.eq(checksum(3), cs_model, "churn checksum model")
 h.jit_consistent(checksum, "string churn", 200)
+
+-- 7. The pool recycles blocks that the general allocator provided, not only
+-- blocks from a dedicated arena: a burst of short-lived records larger than
+-- the retention cap is mostly allocated from the allocator, is swept, and the
+-- surviving blocks must be handed back out for the same size class. Rebuilding
+-- the exact same bytes after the sweep exercises that path for every small
+-- size class (payloads 1..120 bytes).
+local function burst(n, seed)
+  local t = {}
+  for i = 1, n do
+    local len = (i * 7) % 120 + 1
+    t[i] = make(len, seed + i)
+  end
+  for i = 1, n do
+    local len = (i * 7) % 120 + 1
+    check(t[i], len, seed + i, ("burst %d/%d"):format(seed, i))
+  end
+  return t
+end
+local cap
+for round = 1, 3 do                    -- ~240 KB of payload per pass
+  local t = burst(4000, 1000)
+  t = nil
+  collectgarbage("collect")            -- sweep: blocks enter the free lists
+  if round == 2 then cap = collectgarbage("count") end
+end
+h.ok(collectgarbage("count") <= cap + 32, "burst does not grow in-use memory")
+
+-- 7b. Around the 1 KB class boundary the pool must either recycle the block
+-- with its exact payload or bypass it entirely; a block recycled for a smaller
+-- class would corrupt the string. Recreate the boundary lengths after a full
+-- sweep so both paths run, and check interning identity too.
+local lens = {992, 996, 1000, 1008, 1012, 1016, 1020, 1024, 1028, 1032, 2048}
+local boundary = {}
+for _, len in ipairs(lens) do
+  boundary[len] = make(len, 40 + len)
+end
+boundary = nil
+collectgarbage("collect")
+for _, len in ipairs(lens) do
+  local s = make(len, 40 + len)
+  check(s, len, 40 + len, "boundary " .. len)
+  h.ok(rawequal(s, make(len, 40 + len)), "boundary identity at len " .. len)
+  boundary = s                          -- anchor, then let the next round drop it
+end
+boundary = nil
+collectgarbage("collect")
+
+-- 7c. The retention cap still bounds the pool when every class is in play:
+-- churning strings of 0..1100 bytes (more distinct lengths than the pool can
+-- retain) must not let the reported in-use memory drift.
+local function wide_churn(n)
+  local acc = 0
+  for i = 1, n do
+    local s = make(i % 1100, i)
+    acc = acc + #s
+  end
+  collectgarbage("collect")
+  return acc
+end
+wide_churn(2200)                         -- warm up / fill every free list
+local widebase = collectgarbage("count")
+local widegrew = 0
+for round = 1, 4 do
+  wide_churn(2200)
+  local after = collectgarbage("count")
+  if after > widebase + 32 then widegrew = widegrew + 1 end
+  widebase = after
+end
+h.eq(widegrew, 0, "wide string churn keeps in-use memory flat")
 
 h.done()
