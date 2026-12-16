@@ -920,6 +920,32 @@ static int check_downrec_unroll(jit_State *J, GCproto *pt)
 
 static TRef rec_cat(jit_State *J, BCReg baseslot, BCReg topslot);
 
+/* Sync a recorded local slot to its interpreter stack slot. Used before a
+** recorded UCLO so open upvalues are closed with the current SSA values.
+*/
+static void rec_syncslot(jit_State *J, BCReg slot)
+{
+  TRef tr = J->base[slot];
+  TRef tmp, dst;
+  if (!tr) return;
+  if (!LJ_DUALNUM && tref_isinteger(tr))
+    tr = emitir(IRTN(IR_CONV), tr, IRCONV_NUM_INT);
+  tmp = emitir(IRT(IR_TMPREF, IRT_PGC), tr, IRTMPREF_IN1);
+  dst = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
+	       lj_ir_kintpgc(J, ((int32_t)J->baseslot - 1 - LJ_FR2 +
+				 (int32_t)slot) * 8));
+  lj_ir_call(J, IRCALL_lj_func_jitset, tref_ref(dst), tref_ref(tmp));
+}
+
+static void rec_uclo_slot(jit_State *J, BCReg slot, uint64_t done[4])
+{
+  if (slot >= LJ_MAX_SLOTS || (done[slot >> 6] & (1ull << (slot & 63))))
+    return;
+  done[slot >> 6] |= (1ull << (slot & 63));
+  if (slot < J->maxslot && J->base[slot])
+    rec_syncslot(J, slot);
+}
+
 /* Record return. */
 void lj_record_ret(jit_State *J, BCReg rbase, ptrdiff_t gotresults)
 {
@@ -2762,15 +2788,22 @@ void lj_record_ins(jit_State *J)
     goto nyibc;
 
   case BC_UCLO: {
-    /* Closing is a no-op if no open upvalue is at/above the level.
-    ** Check both the current frame and all child prototypes: a trace is
-    ** shared between invocations, and another invocation may have created
-    ** an open upvalue from a child closure before reaching this bytecode.
+    /* Close open upvalues at/above the level, including those created by a
+    ** child closure in another invocation of this shared trace. Sync the
+    ** current SSA values of potentially captured slots into the interpreter
+    ** stack first, since lj_func_closeuv() copies from the stack slots.
     */
+    uint64_t done[4] = { 0, 0, 0, 0 };
+    int needclose = 0;
     GCupval *uv = gcref(J->L->openupval) ?
 		  gco2uv(gcref(J->L->openupval)) : NULL;
-    if (uv && uvval(uv) >= J->L->base + ra)
-      goto nyibc;
+    while (uv && uvval(uv) >= J->L->base + ra) {
+      ptrdiff_t slot = uvval(uv) - J->L->base;
+      if (slot >= 0 && slot < (ptrdiff_t)J->pt->framesize)
+	rec_uclo_slot(J, (BCReg)slot, done);
+      needclose = 1;
+      uv = gcref(uv->nextgc) ? gco2uv(gcref(uv->nextgc)) : NULL;
+    }
     if ((J->pt->flags & PROTO_CHILD)) {
       ptrdiff_t i, n = (ptrdiff_t)J->pt->sizekgc;
       GCRef *kr = mref(J->pt->k, GCRef) - 1;
@@ -2781,31 +2814,32 @@ void lj_record_ins(jit_State *J)
 	  MSize j, nuv = cpt->sizeuv;
 	  for (j = 0; j < nuv; j++) {
 	    uint32_t v = proto_uv(cpt)[j];
-	    if ((v & PROTO_UV_LOCAL) && (v & 0xff) >= ra)
-	      goto nyibc;
+	    if ((v & PROTO_UV_LOCAL) && (v & 0xff) >= ra) {
+	      rec_uclo_slot(J, (BCReg)(v & 0xff), done);
+	      needclose = 1;
+	    }
 	  }
 	}
       }
     }
-    if (ra < J->maxslot) J->maxslot = ra;  /* Shrink used slots. */
+    if (needclose) {
+      TRef lvl = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
+	       lj_ir_kintpgc(J, ((int32_t)J->baseslot - 1 - LJ_FR2 +
+				 (int32_t)ra) * 8));
+      lj_ir_call(J, IRCALL_lj_func_closeuv, tref_ref(lvl));
+    } else if (ra < J->maxslot) {
+      J->maxslot = ra;  /* Shrink used slots. */
+    }
     break;
     }
 
   case BC_FNEW: {
     GCproto *pt = gco2pt(proto_kgc(J->pt, ~(ptrdiff_t)rc));
-    /* Upvalue-capturing closures can be created when all captured upvalues
-    ** are inherited from the parent closure: sharing the parent's upvalue
-    ** objects needs no address of a local stack slot. Local captures stay
-    ** on the NYI fallback. */
-    if (pt->sizeuv != 0) {
-      MSize i, nuv = pt->sizeuv;
-      const uint16_t *uv = proto_uv(pt);
-      for (i = 0; i < nuv; i++)
-	if ((uv[i] & PROTO_UV_LOCAL))
-	  goto nyibc;
-    }
+    TRef base = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
+	      lj_ir_kintpgc(J, ((int32_t)J->baseslot - 1 - LJ_FR2) * 8));
     rc = lj_ir_call(J, IRCALL_lj_func_newL_jit,
-		    lj_ir_kgc(J, obj2gco(pt), IRT_PROTO), getcurrf(J));
+		    lj_ir_kgc(J, obj2gco(pt), IRT_PROTO), getcurrf(J),
+		    tref_ref(base));
     break;
     }
 
