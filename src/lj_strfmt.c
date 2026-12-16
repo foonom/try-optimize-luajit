@@ -353,9 +353,61 @@ static LJ_AINLINE char *strfmt_copy(char *w, const char *q, MSize n)
   return (char *)memcpy(w, q, n) + n;
 }
 
-/* Write decimal u != 0 in reverse, two digits at a time. */
+/* Write exactly eight decimal digits of r < 100000000 in reverse at q-8. */
+static LJ_AINLINE char *strfmt_wdec8zrev(char *q, uint32_t r)
+{
+  uint32_t q2 = r / 100;
+  uint32_t q4 = r / 10000;
+  uint32_t q6 = r / 1000000;
+  q -= 8;
+  memcpy(q, lj_strfmt_digits2 + q6*2, 2);
+  memcpy(q + 2, lj_strfmt_digits2 + (q4 - q6*100)*2, 2);
+  memcpy(q + 4, lj_strfmt_digits2 + (q2 - q4*100)*2, 2);
+  memcpy(q + 6, lj_strfmt_digits2 + (r - q2*100)*2, 2);
+  return q;
+}
+
+/* Write large 32-bit decimal values with independent digit-pair quotients. */
+static LJ_NOINLINE char *strfmt_wdec32revbig(char *q, uint32_t u)
+{
+  uint32_t q2 = u / 100;
+  uint32_t q4 = u / 10000;
+  uint32_t q6 = u / 1000000;
+  if (q6 < 100) {
+    q -= 6;
+    memcpy(q, lj_strfmt_digits2 + (q4 - q6*100)*2, 2);
+    memcpy(q + 2, lj_strfmt_digits2 + (q2 - q4*100)*2, 2);
+    memcpy(q + 4, lj_strfmt_digits2 + (u - q2*100)*2, 2);
+    if (q6 >= 10) {
+      q -= 2;
+      memcpy(q, lj_strfmt_digits2 + q6*2, 2);
+    } else {
+      *--q = (char)('0' + q6);
+    }
+  } else {
+    uint32_t q8 = u / 100000000;
+    q -= 8;
+    memcpy(q, lj_strfmt_digits2 + (q6 - q8*100)*2, 2);
+    memcpy(q + 2, lj_strfmt_digits2 + (q4 - q6*100)*2, 2);
+    memcpy(q + 4, lj_strfmt_digits2 + (q2 - q4*100)*2, 2);
+    memcpy(q + 6, lj_strfmt_digits2 + (u - q2*100)*2, 2);
+    if (q8 >= 10) {
+      q -= 2;
+      memcpy(q, lj_strfmt_digits2 + q8*2, 2);
+    } else {
+      *--q = (char)('0' + q8);
+    }
+  }
+  return q;
+}
+
+/* Write decimal u != 0 in reverse. Small values use the compact pair loop;
+** large values are split into independent digit-pair groups.
+*/
 static LJ_AINLINE char *strfmt_wdec32rev(char *q, uint32_t u)
 {
+  if (LJ_UNLIKELY(u >= 1000000u))
+    return strfmt_wdec32revbig(q, u);
   while (u >= 100) {
     uint32_t v = u / 100;
     uint32_t r = u - v * 100;
@@ -374,20 +426,13 @@ static LJ_AINLINE char *strfmt_wdec32rev(char *q, uint32_t u)
 
 static LJ_AINLINE char *strfmt_wdec64rev(char *q, uint64_t u)
 {
-  while (u >= 100) {
-    uint64_t v = u / 100;
-    uint32_t r = (uint32_t)(u - v * 100);
-    q -= 2;
-    memcpy(q, lj_strfmt_digits2 + r*2, 2);
+  while (u >= 100000000ull) {
+    uint64_t v = u / 100000000ull;
+    uint32_t r = (uint32_t)(u - v * 100000000ull);
+    q = strfmt_wdec8zrev(q, r);
     u = v;
   }
-  if (u >= 10) {
-    q -= 2;
-    memcpy(q, lj_strfmt_digits2 + u*2, 2);
-  } else {
-    *--q = (char)('0' + u);
-  }
-  return q;
+  return strfmt_wdec32rev(q, (uint32_t)u);
 }
 
 /* Add formatted signed/unsigned integer to buffer. */
