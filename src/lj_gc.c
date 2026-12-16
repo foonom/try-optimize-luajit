@@ -428,8 +428,11 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
   return p;
 }
 
-/* Sweep one string interning table chain. Preserves hashalg bit. */
-static void gc_sweepstr(global_State *g, GCRef *chain)
+/* Sweep one string interning table chain. Preserves hashalg bit.
+** Inline, so the sweep step walks a batch of chains without a call per chain;
+** the per-dead-string recycling is inline as well.
+*/
+static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain)
 {
   /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
   int ow = otherwhite(g);
@@ -448,7 +451,7 @@ static void gc_sweepstr(global_State *g, GCRef *chain)
       lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
 		 "sweep of unlive string");
       setgcrefr(*p, o->gch.nextgc);
-      lj_str_free(g, gco2str(o));
+      lj_str_recycle(g, gco2str(o));  /* Inline: keep chain sweep call-free. */
     }
   }
   setgcrefp(*chain, (gcrefu(q) | (u & 1)));
@@ -683,13 +686,16 @@ static size_t gc_onestep(lua_State *L)
   case GCSsweepstring: {
     GCSize old = g->gc.total;
     MSize i = g->gc.sweepstr, e = g->str.mask;
+    GCRef *tab = g->str.tab;
     size_t cost = 0;
     /* Sweep a batch of chains, skipping the many empty ones without a call
     ** into gc_sweepstr(). Charging the same cost per chain keeps the step
-    ** accounting unchanged; batching only lowers the per-chain overhead.
+    ** accounting unchanged; batching only lowers the per-chain overhead. The
+    ** table pointer stays in a local because nothing in the sweep can resize
+    ** or rehash the intern table.
     */
     do {
-      GCRef *chain = &g->str.tab[i++];
+      GCRef *chain = &tab[i++];
       if (LJ_UNLIKELY(gcrefu(*chain) != 0))
 	gc_sweepstr(g, chain);  /* Sweep a non-empty chain. */
       cost += GCSWEEPCOST;

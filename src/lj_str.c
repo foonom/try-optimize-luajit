@@ -13,12 +13,9 @@
 #include "lj_char.h"
 #include "lj_prng.h"
 
-/* The low bit of GCstr.hashalg selects the dense hash; bit 7 marks a block
-** carved from an arena chunk, so lj_str_free() never hands such a block to
-** the general allocator. Every hash-algorithm test must mask off the arena
-** bit, and every assignment must preserve it.
+/* The low bit of GCstr.hashalg selects the dense hash. The arena bit is
+** STR_ARENA in lj_str.h, next to the recycler that tests it.
 */
-#define STR_ARENA		0x80
 #define STR_HASHALG(s)		((s)->hashalg & 1)
 
 /* -- String helpers ------------------------------------------------------ */
@@ -425,33 +422,6 @@ fallback:
   return s;
 }
 
-/* Recycle a dead block into its size class, or free it. */
-static LJ_AINLINE void lj_str_poolput(global_State *g, GCstr *s, MSize size)
-{
-  MSize cls = size >> 2;
-  if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
-    if (LJ_UNLIKELY(s->hashalg & STR_ARENA)) {
-      /* An arena block cannot be handed back individually: its chunk stays
-      ** charged, so pooling it adds no retained bytes. */
-      *(void **)s = g->strpool[cls];
-      g->strpool[cls] = s;
-      g->gc.total -= size;  /* Pooled blocks count as freed. */
-      return;
-    }
-    if (LJ_LIKELY(g->strpoolbytes + g->strchunkbytes + size <=
-		  g->strpoolcap)) {
-      *(void **)s = g->strpool[cls];  /* Recycle through the size class. */
-      g->strpool[cls] = s;
-      g->strpoolbytes += size;
-      g->gc.total -= size;  /* Pooled blocks count as freed. */
-      return;
-    }
-    if (g->strpoolcap < LJ_STRPOOL_MAXBYTES)
-      g->str.poolfull = 1;  /* Note the demand; grow at the next sweep end. */
-  }
-  lj_mem_free(g, s, size);
-}
-
 /* Release all pooled blocks and arena chunks. Used when the state is closed. */
 void lj_str_freepool(global_State *g)
 {
@@ -635,11 +605,12 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
   }
 }
 
+/* Recycle a dead block into its size class, or free it. The work is inline
+** in lj_str.h, so the GC sweep can recycle a whole chain in place.
+*/
 void LJ_FASTCALL lj_str_free(global_State *g, GCstr *s)
 {
-  MSize size = lj_str_size(s->len);
-  g->str.num--;
-  lj_str_poolput(g, s, size);
+  lj_str_recycle(g, s);
 }
 
 void LJ_FASTCALL lj_str_init(lua_State *L)

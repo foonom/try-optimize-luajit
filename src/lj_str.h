@@ -9,6 +9,7 @@
 #include <stdarg.h>
 
 #include "lj_obj.h"
+#include "lj_gc.h"
 
 /* String helpers. */
 LJ_FUNC int32_t LJ_FASTCALL lj_str_cmp(GCstr *a, GCstr *b);
@@ -28,5 +29,44 @@ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
 #define lj_str_newz(L, s)	(lj_str_new(L, s, strlen(s)))
 #define lj_str_newlit(L, s)	(lj_str_new(L, "" s, sizeof(s)-1))
 #define lj_str_size(len)	(sizeof(GCstr) + (((len)+4) & ~(MSize)3))
+
+/* Bit 7 of GCstr.hashalg marks a block carved from an arena chunk, so the
+** recycler never hands such a block to the general allocator on its own.
+** Every hash-algorithm test masks it off, every assignment preserves it.
+*/
+#define STR_ARENA		0x80
+
+/* Free a dead string and recycle its block through the size-class pool.
+** Kept inline since the GC sweeps whole hash chains: an out-of-line call per
+** dead string refetches the global state and the pool bookkeeping for every
+** block. The pool rules are unchanged: an arena block always goes back on its
+** class list (its chunk stays charged), a heap block only while the retention
+** budget allows it, and otherwise the general allocator gets the block back.
+*/
+static LJ_AINLINE void lj_str_recycle(global_State *g, GCstr *s)
+{
+  MSize size = lj_str_size(s->len);
+  MSize cls = size >> 2;
+  g->str.num--;
+  if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
+    if (LJ_UNLIKELY(s->hashalg & STR_ARENA)) {
+      *(void **)s = g->strpool[cls];
+      g->strpool[cls] = s;
+      g->gc.total -= size;  /* Pooled blocks count as freed. */
+      return;
+    }
+    if (LJ_LIKELY(g->strpoolbytes + g->strchunkbytes + size <=
+		  g->strpoolcap)) {
+      *(void **)s = g->strpool[cls];  /* Recycle through the size class. */
+      g->strpool[cls] = s;
+      g->strpoolbytes += size;
+      g->gc.total -= size;  /* Pooled blocks count as freed. */
+      return;
+    }
+    if (g->strpoolcap < LJ_STRPOOL_MAXBYTES)
+      g->str.poolfull = 1;  /* Note the demand; grow at the next sweep end. */
+  }
+  lj_mem_free(g, s, size);
+}
 
 #endif
