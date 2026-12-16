@@ -35,6 +35,15 @@
 #define GCFINALIZECOST	100
 #define GCSWEEPSTRMAX	16  /* String hash chains swept per step. */
 
+/* Prefetch hint for the linked GC lists walked by sweep. Non-GCC compilers
+** just skip the hint.
+*/
+#if defined(__GNUC__) || defined(__clang__)
+#define GC_PREFETCH(p)		__builtin_prefetch((const void *)(p), 0, 1)
+#else
+#define GC_PREFETCH(p)		((void)0)
+#endif
+
 /* Macros to set GCobj colors and flags. */
 #define white2gray(x)		((x)->gch.marked &= (uint8_t)~LJ_GC_WHITES)
 #define gray2black(x)		((x)->gch.marked |= LJ_GC_BLACK)
@@ -472,6 +481,7 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 	setgcrefr(g->gc.root, nextr);  /* Adjust list anchor. */
       gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
     }
+    if (next) GC_PREFETCH(next);  /* Pipeline the next list node. */
     o = next;
   }
   return p;
@@ -506,6 +516,7 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
       setgcrefr(*p, nextr);
       lj_str_recycle(g, gco2str(o));  /* Inline: keep chain sweep call-free. */
     }
+    if (next) GC_PREFETCH(next);  /* Pipeline the next chain node. */
     o = next;
   }
   setgcrefp(*chain, (gcrefu(q) | (u & 1)));
