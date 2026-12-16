@@ -618,6 +618,26 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
     {
       GCobj *o = gcref(g->str.tab[hash & g->str.mask]);
 #if LUAJIT_SECURITY_STRHASH
+      if (LJ_LIKELY(!g->str.second)) {  /* Primary-only table: no marker test. */
+	while (o != NULL) {
+	  GCstr *sx = gco2str(o);
+	  if (sx->hash == hash && sx->len == len) {
+	    if ((len <= 32 ? str_streq_short(str, strdata(sx), len) :
+			     memcmp(str, strdata(sx), len) == 0)) {
+	      if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
+	      sx->hashalg |= STR_CACHED;
+	      *hs = sx;
+	      return sx;  /* Return existing string. */
+	    }
+	    coll++;
+	  }
+	  coll++;
+	  o = gcnext(o);
+	}
+	if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL))
+	  return lj_str_rehash_chain(L, hash, str, len);
+	return lj_str_alloc(L, str, len, hash, 0);
+      }
       if (LJ_UNLIKELY((uintptr_t)o & 1)) {  /* Secondary hash for this chain? */
 	hashalg = 1;
 	hash = hash_dense(g->str.seed, hash, str, len);
