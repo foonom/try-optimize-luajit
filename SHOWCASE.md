@@ -1,25 +1,25 @@
 # Showcase
 
 **TL;DR:** measured against pristine upstream LuaJIT `b82d612` on this host,
-this tree is **0.7758 geometric mean (-22.42%)** over **103 benchmarks** in
+this tree is **0.7743 geometric mean (-22.57%)** over **103 benchmarks** in
 **24 benchmark files**, with all 103 checksums identical and 0 `-jv` aborts on
 this build. The gain is real but concentrated: it
 comes from string creation/formatting, pattern matching, dead-allocation
 elimination, integer modulo lowering, `table.sort`, `table.insert`/`remove`
 length lookups and GC/allocator work, not from a uniformly faster interpreter.
 The one large regression found by an
-earlier comparison (`buffer/putf`, +45.9%) is fixed: it now runs 12.5% faster
+earlier comparison (`buffer/putf`, +45.9%) is fixed: it now runs 12.6% faster
 than upstream. The `iter/next` locality regression of the phase-47 string
-pool (+15.9%) was fixed by phase 52; the current refresh reads +1.0% (16.572
-vs 16.400 ms, 0.4%/0.9% spreads), no longer a double-digit regression, and
-`buffer/putf` reads -12.5% (18.095 vs 20.691 ms, 1.5%/0.4% spreads).
+pool (+15.9%) was fixed by phase 52; the current refresh reads +0.7% (16.606
+vs 16.492 ms, 2.8%/4.2% spreads), no longer a double-digit regression, and
+`buffer/putf` reads -12.6% (18.079 vs 20.683 ms, 1.2%/0.3% spreads).
 
 Read the headline as a whole-tree number, not as per-phase attribution: two
 refreshes of the *same* upstream source differ by a median of 7% per row, with
 a few layout-sensitive rows moving 2-2.3x, so the step from the phase-54
 refresh's 0.7912 (-20.88%) to phase 55's 0.7772 (-22.28%) is mostly that
 refresh-to-refresh drift and not any single phase's change; the latest
-phase-60 refresh reads 0.7758 (-22.42%). Each phase is attributed by the
+phase-61 refresh reads 0.7743 (-22.57%). Each phase is attributed by the
 same-runner A/B tables in `BENCH_LOG.md`.
 
 Phase 47 (inline short-string payload copies) was a further incremental
@@ -173,18 +173,36 @@ within ±1%, every round negative); `GCtab` grows 64 -> 72 bytes and the
 allocation rows stay flat within 0.2%. All checksums and per-file `-jv` trace
 counts are identical.
 
-The 2026-12-16 refresh after phase 60 re-ran the whole upstream comparison at
+Phase 61 (batched intern-table chain sweep) keeps phase 57's 16-chain batch and
+`GCSWEEPCOST` accounting exactly, but turns the cost budget into one exclusive
+end index per step, loads four chain heads and sweeps the non-empty ones from
+those registers, and passes the head plus the per-batch `otherwhite()` mask into
+`gc_sweepstr()`. It replaces HEAD's all-empty four-chain group test, whose
+premise does not hold: instrumented runs put real intern tables at 50-76%
+non-empty chains, so the group test mostly paid three extra loads. Against HEAD
+(`74bacad`) the GC churn row (100k interned strings, 100 full collections) is
+**-8.36%** and a 100k-live-key table with per-cycle churn is **-10.46%** (medians
+of 9 interleaved rounds), phase-57's short-string churn row is -3.73%, and the
+full 103-benchmark suite is neutral (+0.03% geometric mean, -0.04% totals, all
+checksums identical). The instruments agree that nothing else moved: `-jv`
+trace/abort counts and all 24 per-file checksums match HEAD, `-jdump` output is
+identical after masking ASLR addresses, and an instrumented build pair prints
+the same sweep accounting per intern-table pass (64/256/512/1024 steps of 16
+chains).
+
+The 2026-12-16 refresh after phase 61 re-ran the whole upstream comparison at
 that tree with five interleaved `RUNS=5` reports per build. The headline
-numbers above are that run. Phases 51-60 move bracket-class work,
+numbers above are that run. Phases 51-61 move bracket-class work,
 the `iter/next` locality row, closure recording, `table.sort`, string intern,
 fixed-width/hex integer formatting, the string sweep, cached pattern
 prefixes, buffer COW/self-set handling and `#t`-driven insert/remove in
 realistic code; the
 macro workload measured **-7.47%** paired median at phase 53, phase 54's
 internalized sort is measured separately above, phase 56's format row is
--4.93%, phase 57's churn target is -4.07%, phase 58's gmatch target is
--3.45%, phase 59's buffer/set target is -12.11%, and phase 60's insert/remove
-target is -76.60%, so phases 46-60 show up in realistic code as well as in the
+-4.93%, phase 57's churn target is -4.07%, phase 61's GC churn and live-key
+sweep targets are -8.36% and -10.46%, phase 58's gmatch target is -3.45%,
+phase 59's buffer/set target is -12.11%, and phase 60's insert/remove target is
+-76.60%, so phases 46-61 show up in realistic code as well as in the
 microbenchmarks.
 
 Earlier revisions of this file said the opposite: that this repository does not contain a faster LuaJIT,
@@ -199,28 +217,28 @@ methodology and its lessons, and the numbers are new.
 | --- | ---: |
 | Benchmarks compared | 103 |
 | Checksums identical | 103/103 |
-| Geometric mean (ours / upstream) | 0.7758 (-22.42%) |
-| Median absolute delta | 0.639% |
-| Within ±1% | 53/103 |
-| Within ±2% | 63/103 |
-| `-jv` trace counts identical | 2 of 5 rounds, 24/24 files in each (other rounds our `raw.lua` 12 vs upstream 13) |
-| `-jv` aborts | 0 on our build in all five rounds; upstream 1 abort in `buffer.lua` (round 1) |
+| Geometric mean (ours / upstream) | 0.7743 (-22.57%) |
+| Median absolute delta | 0.679% |
+| Within ±1% | 54/103 |
+| Within ±2% | 62/103 |
+| `-jv` trace counts identical | 4 of our 5 rounds, 24/24 files in each (`closure.lua` 7 vs 6 in every round; our `strfast.lua` toggles 13/14 in round 5) |
+| `-jv` aborts | 0 on both builds in all five rounds |
 
 The full 103-row table, the method and the raw reports are in `BENCH_LOG.md`
-("Upstream comparison, phase 60 refresh (2026-12-16)"). Pristine
+("Upstream comparison, phase 61 refresh (2026-12-16)"). Pristine
 `b82d612` was cloned and built with plain `make`; both builds were installed at
 equal-length paths with their own `jit/` directories, and
 `bench/run_bench.sh` (`RUNS=5`, all 24 files) ran five interleaved rounds per
 build under `taskset -c 2`. Each cell is the median of that build's five report
 medians, and the spread columns in the log are its own max-min as a percentage
 of its median, so a row that moves with process layout cannot masquerade as a
-win. Our build aborted no recording in any round; upstream aborted one
-recording in `buffer.lua` in round 1. The only per-file trace-count difference
-in the set is `raw.lua`'s 12/13 toggle, which occurs on both builds (302 vs
-303 traces), and every checksum agrees.
+win. Neither build aborted a recording in any round. `closure.lua` records 7
+traces on our build versus 6 upstream in every round (the phase-53 FNEW/UCLO
+recording change), and our `strfast.lua` toggles 13/14 traces in round 5 (1521
+vs 1515 traces over five rounds); every checksum agrees.
 
 Per-optimization contributions. Percentages in the first block are this
-`HEAD`'s row medians from the latest phase-60 refresh, so they are
+`HEAD`'s row medians from the latest phase-61 refresh, so they are
 cumulative versus upstream, and the phase column names the change that produced
 most of that gap; the phase-47-60 rows are incremental A/B measurements against
 the pre-change build named in the log.
@@ -290,6 +308,10 @@ the pre-change build named in the log.
 | ... same phase, full suite | 103-benchmark geomean / totals | -0.238% / -0.276% |
 | per-table `#t` border hint (ph60, vs `9acbfe3`) | `table/insert_remove` | -76.60% |
 | ... same phase, full suite | 103-benchmark geomean / totals | -1.364% / -0.875% |
+| batched chain sweep without per-chain budget tests (ph61, vs `74bacad`) | GC churn, 100k interned strings | -8.36% |
+| ... same phase | 100k live keys + churn sweep | -10.46% |
+| ... same phase | short-string churn (`churn57`) | -3.73% |
+| ... same phase, full suite | 103-benchmark geomean / totals | +0.03% / -0.04% (neutral) |
 
 ## Two rows are not a speedup you can spend
 

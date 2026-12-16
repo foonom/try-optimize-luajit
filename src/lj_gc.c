@@ -430,13 +430,14 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 
 /* Sweep one string interning table chain. Preserves hashalg bit.
 ** Inline, so the sweep step walks a batch of chains without a call per chain;
-** the per-dead-string recycling is inline as well.
+** the per-dead-string recycling is inline as well. The head value and the
+** other-white mask are passed in: the step already loaded the head to skip
+** empty chains and computes the mask once per batch.
 */
-static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain)
+static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
+				   uintptr_t u, int ow)
 {
   /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
-  int ow = otherwhite(g);
-  uintptr_t u = gcrefu(*chain);
   GCRef q;
   GCRef *p = &q;
   GCobj *o;
@@ -616,7 +617,7 @@ void lj_gc_freeall(global_State *g)
   g->gc.currentwhite = LJ_GC_WHITES | LJ_GC_SFIXED;
   gc_fullsweep(g, &g->gc.root);
   for (i = g->str.mask; i != ~(MSize)0; i--)  /* Free all string hash chains. */
-    gc_sweepstr(g, &g->str.tab[i]);
+    gc_sweepstr(g, &g->str.tab[i], gcrefu(g->str.tab[i]), otherwhite(g));
   lj_str_freepool(g);  /* Now release the recycled short-string blocks. */
 }
 
@@ -685,32 +686,51 @@ static size_t gc_onestep(lua_State *L)
     return 0;
   case GCSsweepstring: {
     GCSize old = g->gc.total;
-    MSize i = g->gc.sweepstr, e = g->str.mask;
+    MSize start = g->gc.sweepstr, i = start, e = g->str.mask;
     GCRef *tab = g->str.tab;
-    size_t cost = 0;
-    /* Sweep a batch of chains, skipping the many empty ones without a call
-    ** into gc_sweepstr(). Most chains are empty, so test four GCRef slots at
-    ** once and skip an all-empty group with one branch. Charging the same
-    ** GCSWEEPCOST per chain keeps the step accounting (and the batch size)
-    ** unchanged; this only lowers the per-chain overhead. The table pointer
-    ** stays in a local because nothing in the sweep can resize or rehash the
-    ** intern table.
+    MSize end;
+    size_t cost;
+    /* Sweep at most GCSWEEPSTRMAX chains per step. Turn the cost budget into
+    ** an exclusive end index once, so the inner loop only compares against
+    ** one bound instead of re-testing the budget per chain. Charging the same
+    ** GCSWEEPCOST per chain after the batch keeps the step accounting, the
+    ** batch size and the shrink decisions unchanged; this only lowers the
+    ** per-chain overhead.
+    **
+    ** The main loop loads four chain heads at once and then sweeps the
+    ** non-empty ones. With the intern table at its usual 50-75% load factor
+    ** most four-slot groups contain a chain, so an all-empty-group test would
+    ** nearly always fail, but the already-loaded heads need no reload and the
+    ** loop-bound test runs once per four chains. The tail keeps the plain
+    ** one-chain path for the last (up to three) slots of the table. The table
+    ** pointer stays in a local because nothing in the sweep can resize or
+    ** rehash the intern table.
     */
-    while (i <= e && cost < GCSWEEPSTRMAX*GCSWEEPCOST) {
-      if (LJ_LIKELY(e - i >= 3 &&
-		    cost + 4*GCSWEEPCOST <= GCSWEEPSTRMAX*GCSWEEPCOST &&
-		    (gcrefu(tab[i]) | gcrefu(tab[i+1]) |
-		     gcrefu(tab[i+2]) | gcrefu(tab[i+3])) == 0)) {
-	i += 4;  /* Four empty chains: no calls, no per-chain branches. */
-	cost += 4*GCSWEEPCOST;
-      } else {
+    end = e - i + 1;
+    if (end > GCSWEEPSTRMAX) end = GCSWEEPSTRMAX;
+    end += i;
+    {
+      int ow = otherwhite(g);
+      while (i + 4 <= end) {
+	uintptr_t u0 = gcrefu(tab[i]);
+	uintptr_t u1 = gcrefu(tab[i+1]);
+	uintptr_t u2 = gcrefu(tab[i+2]);
+	uintptr_t u3 = gcrefu(tab[i+3]);
+	if (LJ_UNLIKELY(u0 != 0)) gc_sweepstr(g, &tab[i], u0, ow);
+	if (LJ_UNLIKELY(u1 != 0)) gc_sweepstr(g, &tab[i+1], u1, ow);
+	if (LJ_UNLIKELY(u2 != 0)) gc_sweepstr(g, &tab[i+2], u2, ow);
+	if (LJ_UNLIKELY(u3 != 0)) gc_sweepstr(g, &tab[i+3], u3, ow);
+	i += 4;
+      }
+      while (i < end) {
 	GCRef *chain = &tab[i++];
-	if (LJ_UNLIKELY(gcrefu(*chain) != 0))
-	  gc_sweepstr(g, chain);  /* Sweep a non-empty chain. */
-	cost += GCSWEEPCOST;
+	uintptr_t u = gcrefu(*chain);
+	if (LJ_UNLIKELY(u != 0))
+	  gc_sweepstr(g, chain, u, ow);  /* Sweep a non-empty chain. */
       }
     }
     g->gc.sweepstr = i;
+    cost = (size_t)(i - start) * GCSWEEPCOST;
     if (i > e) {
       /* The whole intern table is swept: decide whether the block pool's
       ** retention budget should grow. A single busy sweep can overflow it
