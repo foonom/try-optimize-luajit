@@ -46,14 +46,33 @@
 #define gc_marktv(g, tv) \
   { lj_assertG(!tvisgcv(tv) || (~itype(tv) == gcval(tv)->gch.gct), \
 	       "TValue and GC type mismatch"); \
-    if (tviswhite(tv)) gc_mark(g, gcV(tv)); }
+    if (tviswhite(tv)) gc_mark_fast(g, gcV(tv)); }
 
 /* Mark a GCobj (if needed). */
 #define gc_markobj(g, o) \
-  { if (iswhite(obj2gco(o))) gc_mark(g, obj2gco(o)); }
+  { if (iswhite(obj2gco(o))) gc_mark_fast(g, obj2gco(o)); }
 
 /* Mark a string object. */
 #define gc_mark_str(s)		((s)->marked &= (uint8_t)~LJ_GC_WHITES)
+
+static void gc_mark(global_State *g, GCobj *o);
+
+/* Mark tables and strings inline; other GC object types take the slow path. */
+static LJ_AINLINE void gc_mark_fast(global_State *g, GCobj *o)
+{
+  int gct = o->gch.gct;
+  lj_assertG(iswhite(o), "mark of non-white object");
+  lj_assertG(!isdead(g, o), "mark of dead object");
+  if (LJ_LIKELY(gct == ~LJ_TTAB)) {
+    white2gray(o);
+    setgcrefr(o->gch.gclist, g->gc.gray);
+    setgcref(g->gc.gray, o);
+  } else if (gct == ~LJ_TSTR) {
+    white2gray(o);
+  } else {
+    gc_mark(g, o);
+  }
+}
 
 /* Mark a white GCobj. */
 static void gc_mark(global_State *g, GCobj *o)
@@ -199,6 +218,24 @@ static int gc_traverse_tab(global_State *g, GCtab *t)
 	setgcref(g->gc.weak, obj2gco(t));
       }
     }
+  }
+  if (weak == 0) {  /* Common strong table: hoist all weak tests out. */
+    MSize i, asize = t->asize;
+    for (i = 0; i < asize; i++)
+      gc_marktv(g, arrayslot(t, i));
+    if (t->hmask > 0) {  /* Mark hash part. */
+      Node *node = noderef(t->node);
+      MSize hmask = t->hmask;
+      for (i = 0; i <= hmask; i++) {
+	Node *n = &node[i];
+	if (!tvisnil(&n->val)) {
+	  lj_assertG(!tvisnil(&n->key), "mark of nil key in non-empty slot");
+	  gc_marktv(g, &n->key);
+	  gc_marktv(g, &n->val);
+	}
+      }
+    }
+    return 0;
   }
   if (weak == LJ_GC_WEAK)  /* Nothing to mark if both keys/values are weak. */
     return 1;
@@ -416,8 +453,10 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 {
   /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
   int ow = otherwhite(g);
-  GCobj *o;
-  while ((o = gcref(*p)) != NULL && lim-- > 0) {
+  GCobj *o = gcref(*p);
+  while (o != NULL && lim-- > 0) {
+    GCRef nextr = o->gch.nextgc;  /* Load next link before sweeping. */
+    GCobj *next = gcref(nextr);
     if (o->gch.gct == ~LJ_TTHREAD)  /* Need to sweep open upvalues, too. */
       gc_fullsweep(g, &gco2th(o)->openupval);
     if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* Black or current white? */
@@ -428,11 +467,12 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
     } else {  /* Otherwise value is dead, free it. */
       lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
 		 "sweep of unlive object");
-      setgcrefr(*p, o->gch.nextgc);
+      setgcrefr(*p, nextr);
       if (o == gcref(g->gc.root))
-	setgcrefr(g->gc.root, o->gch.nextgc);  /* Adjust list anchor. */
+	setgcrefr(g->gc.root, nextr);  /* Adjust list anchor. */
       gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
     }
+    o = next;
   }
   return p;
 }
@@ -451,7 +491,10 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
   GCRef *p = &q;
   GCobj *o;
   setgcrefp(q, (u & ~(uintptr_t)1));
-  while ((o = gcref(*p)) != NULL) {
+  o = gcref(q);
+  while (o != NULL) {
+    GCRef nextr = o->gch.nextgc;  /* Load next link before sweeping. */
+    GCobj *next = gcref(nextr);
     if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* Black or current white? */
       lj_assertG(!isdead(g, o) || (o->gch.marked & LJ_GC_FIXED),
 		 "sweep of undead string");
@@ -460,9 +503,10 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
     } else {  /* Otherwise string is dead, free it. */
       lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
 		 "sweep of unlive string");
-      setgcrefr(*p, o->gch.nextgc);
+      setgcrefr(*p, nextr);
       lj_str_recycle(g, gco2str(o));  /* Inline: keep chain sweep call-free. */
     }
+    o = next;
   }
   setgcrefp(*chain, (gcrefu(q) | (u & 1)));
 }
