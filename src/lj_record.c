@@ -2793,9 +2793,17 @@ void lj_record_ins(jit_State *J)
 
   case BC_FNEW: {
     GCproto *pt = gco2pt(proto_kgc(J->pt, ~(ptrdiff_t)rc));
-    /* Only upvalue-free closures can be created from inside a trace. */
-    if (pt->sizeuv != 0)
-      goto nyibc;
+    /* Upvalue-capturing closures can be created when all captured upvalues
+    ** are inherited from the parent closure: sharing the parent's upvalue
+    ** objects needs no address of a local stack slot. Local captures stay
+    ** on the NYI fallback. */
+    if (pt->sizeuv != 0) {
+      MSize i, nuv = pt->sizeuv;
+      const uint16_t *uv = proto_uv(pt);
+      for (i = 0; i < nuv; i++)
+	if ((uv[i] & PROTO_UV_LOCAL))
+	  goto nyibc;
+    }
     rc = lj_ir_call(J, IRCALL_lj_func_newL_jit,
 		    lj_ir_kgc(J, obj2gco(pt), IRT_PROTO), getcurrf(J));
     break;

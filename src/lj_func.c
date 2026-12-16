@@ -183,13 +183,27 @@ GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
 }
 
 #if LJ_HASJIT
-/* Create a new upvalue-free Lua function for an FNEW recorded into a trace.
+/* Create a new Lua function for an FNEW recorded into a trace. Upvalues that
+** capture enclosing-function upvalues are shared with the parent closure, so
+** open/closed state, identity and mutation visibility are preserved. Closures
+** that capture locals of the running frame are still rejected by the recorder.
 ** The GC check is performed by the trace at the next safe point (IR_CALLA).
 */
 GCfunc *lj_func_newL_jit(lua_State *L, GCproto *pt, GCfuncL *parent)
 {
-  lj_assertL(pt->sizeuv == 0, "FNEW with upvalues is not recorded");
-  return func_newL(L, pt, tabref(parent->env));
+  GCfunc *fn = func_newL(L, pt, tabref(parent->env));
+  MSize i, nuv = pt->sizeuv;
+  /* NOBARRIER: The GCfunc is new (marked white). */
+  for (i = 0; i < nuv; i++) {
+    uint32_t v = proto_uv(pt)[i];
+    GCupval *uv;
+    lj_assertL(!(v & PROTO_UV_LOCAL), "FNEW with local upvalue is not recorded");
+    lj_assertL(v < parent->l.nupvalues, "bad inherited upvalue index");
+    uv = &gcref(parent->uvptr[v])->uv;
+    setgcref(fn->l.uvptr[i], obj2gco(uv));
+  }
+  fn->l.nupvalues = (uint8_t)nuv;
+  return fn;
 }
 #endif
 
