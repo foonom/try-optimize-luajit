@@ -25,7 +25,7 @@ Phase 47 (inline short-string payload copies) was a further incremental
 -0.32% full-suite geometric mean, -0.30% totals, measured against the
 phase-46 build; it is reported below as an incremental row and is not part of
 the headline figure, which is a direct upstream run at phase 57 (phase 58's
-incremental A/B is also reported separately below).
+and phase 59's incremental A/Bs are also reported separately below).
 
 Phase 48 (adaptive short-string pool budget, peak-aware intern-table shrink)
 is **-13.6% on the macro JSON/inspect workload** (median of 30 interleaved
@@ -149,22 +149,33 @@ mean -0.31%). The full 103-row suite is neutral within layout noise (+0.42%
 geometric mean, +0.47% totals, with the three pattern rows faster by
 1.4-2.8%); all checksums and all 24 per-file `-jv` trace counts are identical.
 
+Phase 59 (COW/self-set fast paths in `buffer:set`) skips the free/reset/init
+sequence when `buffer:set` replaces an already-borrowed string, restores only
+the read pointer when re-setting the same anchored string, and emits a single
+two-argument `lj_bufx_setstr` helper call from the recorder instead of a
+`STRREF`/`FLOAD` pair plus four-argument `lj_bufx_set`. Against the pre-change
+HEAD (`1744206`) the targeted five-round interleaved `buffer.lua` A/B moves
+`buffer/set` **-12.11% median** (15.455 -> 13.584 ms, paired mean -13.39%,
+range -16.47% .. -10.95%), and the full 103-row suite is neutral-to-faster
+(-0.238% geometric mean, -0.276% totals, 58/103 rows faster); all checksums
+and `-jv` trace counts are identical.
+
 The 2026-12-16 refresh after phase 57 re-ran the whole upstream comparison at
 that tree with five interleaved `RUNS=5` reports per build. The headline
-numbers above are that run. Phases 51-58 move bracket-class work,
+numbers above are that run. Phases 51-59 move bracket-class work,
 the `iter/next` locality row, closure recording, `table.sort`, string intern,
-fixed-width/hex integer formatting, the string sweep and cached pattern
-prefixes in realistic code; the
+fixed-width/hex integer formatting, the string sweep, cached pattern
+prefixes and buffer COW/self-set handling in realistic code; the
 macro workload measured **-7.47%** paired median at phase 53, phase 54's
 internalized sort is measured separately above, phase 56's format row is
--4.93%, phase 57's churn target is -4.07%, and phase 58's gmatch target is
--3.45%, so phases 46-58 show up in realistic code as well as in the
-microbenchmarks.
+-4.93%, phase 57's churn target is -4.07%, phase 58's gmatch target is
+-3.45%, and phase 59's buffer/set target is -12.11%, so phases 46-59 show up
+in realistic code as well as in the microbenchmarks.
 
 Earlier revisions of this file said the opposite: that this repository does not contain a faster LuaJIT,
 which was correct at the time. `src/` was
 byte-identical to upstream and the only deltas were measurement artifacts.
-Since then, phases 36-58 changed `src/`; downstream sections keep the old
+Since then, phases 36-59 changed `src/`; downstream sections keep the old
 methodology and its lessons, and the numbers are new.
 
 ## The comparison
@@ -260,6 +271,8 @@ the pre-change build named in the log.
 | ... same phase, full suite | 103-benchmark geomean / totals | -0.30% / -0.14% (neutral) |
 | cached pattern prefixes + inline capture stack check (ph58, vs `f60dd07`) | `pattern/gmatch`, `pattern/match` | -3.45%, -2.11% |
 | ... same phase, full suite | 103-benchmark geomean / totals | +0.42% / +0.47% (neutral drift; pattern rows -1.4%..-2.8%) |
+| COW/self-set fast paths in `buffer:set` (ph59, vs `1744206`) | `buffer/set` | -12.11% (full suite -14.81%) |
+| ... same phase, full suite | 103-benchmark geomean / totals | -0.238% / -0.276% |
 
 ## Two rows are not a speedup you can spend
 
@@ -394,8 +407,9 @@ so the profile uses the sampler/gprof pair.
 Phase 56 closes the fixed-width/hex integer-writer item with -4.93% on that
 format row (`%06d:%s:%.2f:%x`, trace 64) and -14.00% on a five-`putfxint`
 fixed-width/hex row; phase 57 closes the dead-string sweep item, phase 58
-closes the `gmatch_aux` setup item, and the post-phase-57 discovery turn ranks
-the remaining tasks in `TASKS.md`.
+closes the `gmatch_aux` setup item, phase 59 closes the `buffer:set` fast-path
+item, and the post-phase-57 discovery turn ranks the remaining tasks in
+`TASKS.md`.
 
 The macro trace diagnostics were the other half of the profile: in the
 phase-46 workload 64 recordings aborted, including 21 `NYI: bytecode UCLO`
@@ -428,9 +442,10 @@ upvalue-capturing closure) and zero blacklists in all five runs.
   pattern matcher, direct capture copies in `gsub()` replacements, an inlined sparse
   string hash for every key over eight bytes with an inline compare up to 32
   bytes, two-digit decimal and byte-pair hex integer formatting with inline
-  short-field padding/copy, and an internalized `table.sort` with GC-rooted
-  scratch slots and a direct comparator path.
-- Every change is paired with a regression file: the suite now has 62
+  short-field padding/copy, COW/self-set fast paths for `buffer:set`, and an
+  internalized `table.sort` with GC-rooted scratch slots and a direct
+  comparator path.
+- Every change is paired with a regression file: the suite now has 63
   regression files, the 101-assertion unit suite and the vendored external
   corpus at 505/508 (3 allowlisted 2016-era expectations), all driven by
   `./check.sh`.

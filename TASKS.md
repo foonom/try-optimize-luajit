@@ -4,12 +4,11 @@ measurements, A/B tables and regression notes for every done item live in
 `BENCH_LOG.md` (section per phase); this file only keeps the index.
 
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
-- [x] Ph36-58: 23 string/buffer/format/pattern/JIT/GC/sort phases (`547fb0c`..`7d345f9`, details in `TASKS_OLD.md`)
+- [x] Ph36-59: 24 string/buffer/format/pattern/JIT/GC/sort phases (`547fb0c`..`9ae0ee2`, details in `TASKS_OLD.md`)
 
 ## Queue
 - [ ] Extend compiled bracket-class bitmaps to `singlematch`, `min_expand`, default `match` tests and `%f` frontier in `src/lib_string.c` (keep short-subject/long-class fallbacks). Profile: macro `matchbracketclass`/`classend`/`singlematch` ~4.0% with 19.8M/26.1M/58.2M calls.
 - [ ] Skip runs of empty intern-table chains with wider zero scanning in `GCSweepstring` (`src/lj_gc.c`) while keeping per-chain `GCSWEEPCOST`, `GCSWEEPSTRMAX`, pool pressure and shrink behavior. Profile: suite `gc_onestep` 5.57% (2.96M calls), macro `gc_sweepstr` lines ~6%.
-- [ ] Add a fast path for the `buffer:set` copy-on-write/self-set sequence across `src/lj_buf.c`, `src/lib_buffer.c` and `src/lj_ffrecord.c`. Profile: suite `lj_bufx_set` 4.95%; `buffer/set` reads 22.907 vs 24.676 ms (-7.2%).
 - [ ] Tighten table hash-part setup/clearing and `lj_tab_newkey`/`rehashtab` paths in `src/lj_tab.c` (touch only used nodes, fuse rehash scan). Profile: suite `lj_tab_newkey` 1.86% (1.25M calls), macro `newtab`/`clearhpart`/`lj_tab_newkey` ~7.5%.
 
 ## Avoid (already done or measured/rejected)

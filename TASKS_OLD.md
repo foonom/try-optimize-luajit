@@ -177,9 +177,10 @@ are in the matching `BENCH_LOG.md` phase section.
 - [x] Ph52 Per-class bump chunks for fresh short strings (`0b67a4b`)
 - [x] Ph53 Upvalue-free FNEW closures + safe UCLO in traces (`0f52948`)
 
-## Archived `src/` optimization index (Ph54-Ph58)
+## Archived `src/` optimization index (Ph54-Ph59)
 - [x] Ph54 Internalized `table.sort` comparator and array access (`0c31345`)
 - [x] Ph55 Inline sparse ARX hash for all >8 B keys + 32-byte inline compare (`86887bb`)
 - [x] Ph56 Two-digit decimal + byte-pair hex integer formatting (`9549343`)
 - [x] Ph57 Inline dead-string recycling in the GC string sweep (`08ff0b8`)
 - [x] Ph58 Cache parsed pattern prefixes + inline capture stack check (`7d345f9`)
+- [x] Ph59 COW/self-set fast paths in `buffer:set` (`9ae0ee2`)

@@ -11054,3 +11054,95 @@ The per-round geomeans were +0.40%, +0.56%, +1.33%, +0.56% and -1.14%.
 * Final `./check.sh` exits 0: **62 regression files** (including the new file),
   the unit suite, and the vendored external corpus at 505/508 (3 allowlisted
   2016-era expectations).
+
+## Phase 59: `buffer:set` COW/self-set fast paths (2026-12-16)
+
+The `buffer:set` hot path in `bench/buffer.lua` repeatedly sets an interned
+short string on a buffer that is already in copy-on-write mode, and its
+recorded loop still emitted `STRREF`/`FLOAD` for the string bytes/length before
+a four-argument `lj_bufx_set` call. The generic helper always ran
+`lj_bufx_free()` + `lj_bufx_set_cow()` + reference store + GC barrier, even
+though replacing a COW reference only needs new range pointers and the barrier;
+setting the same anchored string after `skip`/`get` only needs to restore the
+read pointer. Suite profiling had attributed 4.95% self time to `lj_bufx_set`.
+
+Three changes in `src/lj_buf.c`, `src/lj_buf.h`, `src/lib_buffer.c`,
+`src/lj_ffrecord.c` and `src/lj_ircall.h`:
+
+1. `lj_bufx_set()` now branches on `sbufiscow()`, updating `r/b/w/e` directly
+   for an existing COW borrow instead of freeing and reinitializing; the owned
+   path keeps `lj_bufx_free()` + `lj_bufx_set_cow()`. New `lj_bufx_setstr()`
+   derives `strdata(s)`/`s->len` from the anchored string, takes the same COW
+   range update, and short-circuits a self-set (`cowref == s`) by restoring
+   `r = b` with no barrier. Both helpers are available under `LJ_HASBUFFER` so
+   `lib_buffer.c` also covers builds without the JIT; `lj_bufx_more()` remains
+   JIT+FFI-only.
+2. `buffer_method_set()` uses `buffer_tobufw()` once and routes string sets
+   through `lj_bufx_setstr()` and cdata sets through `lj_bufx_set()`, removing
+   the duplicate free/COW/barrier sequence.
+3. The trace recorder emits a single two-argument `IRCALL_lj_bufx_setstr` for
+   string sets (the helper derives the pointer and length), dropping the
+   `STRREF`/`FLOAD` pair and argument from the trace; the cdata branch keeps
+   `IRCALL_lj_bufx_set`.
+
+### Same-runner A/B
+
+Targeted `bench/run_bench.sh buffer.lua`, five interleaved `RUNS=5` reports
+per build under `taskset -c 2` (alternating build order), base `1744206` vs
+phase 59; each cell is the median of that build's five report medians and the
+paired columns are the five matched report pairs. All checksums are identical:
+
+| Benchmark | base (`1744206`) | phase 59 | median delta | paired mean | paired range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| buffer/set | 15.455 ms | 13.584 ms | **-12.11%** | -13.39% | -16.47% .. -10.95% |
+| buffer/codec | 10.718 ms | 10.728 ms | +0.09% | +0.44% | -2.56% .. +4.12% |
+| buffer/encbuf | 14.965 ms | 15.194 ms | +1.53% | +1.96% | -0.70% .. +4.20% |
+| buffer/get | 14.328 ms | 14.487 ms | +1.11% | +0.33% | -4.41% .. +2.21% |
+| buffer/put | 15.496 ms | 15.501 ms | +0.03% | +0.55% | -3.22% .. +4.52% |
+| buffer/putf | 12.782 ms | 13.061 ms | +2.18% | +0.08% | -6.15% .. +3.93% |
+| buffer/ref | 22.047 ms | 22.226 ms | +0.81% | +0.29% | -4.09% .. +3.64% |
+| buffer/reserve | 17.270 ms | 17.367 ms | +0.56% | +0.26% | -2.10% .. +3.50% |
+| buffer/skip | 18.338 ms | 18.676 ms | +1.84% | +1.22% | -1.15% .. +4.16% |
+
+The eight non-target buffer rows are within the layout-sensitive noise band
+(no shared code changed in their hot paths); `buffer/set` is faster in 5/5
+matched pairs. Full suite, five interleaved `RUNS=5` reports per build (103
+benchmarks, 24 files), all 103 checksums identical in all 10 reports:
+
+| Metric | base (`1744206`) | phase 59 | delta |
+| --- | ---: | ---: | ---: |
+| geometric mean | | | **-0.238%** (phase 59 / base) |
+| total of the 103 medians | 1389.470 ms | 1385.629 ms | -0.276% |
+| rows faster | | 58/103 | |
+| within ±1% / ±2% | | 56/103, 90/103 | |
+
+The full-suite `buffer/set` row is 16.055 -> 13.677 ms (**-14.81%**, paired
+mean -12.66%, range -16.10% .. -5.50%); unrelated rows drift both ways
+(`table/concat_num` +5.1%, `algorithms/sieve` +3.3% against `ffi/copy_big`
+-5.5%, `ffi/string` -4.3%). Per-round suite geomeans were -0.64%, +1.99%,
++1.06%, -0.47% and -1.84%.
+
+### Deterministic checks and the regression file
+
+* `test/regression/tests/test_buffer_set.lua` adds 41 assertions and passes on
+  both `1744206` and phase 59: owned -> COW -> self-set after `skip`/`get` ->
+  different COW string -> owned append -> COW transitions, empty strings, the
+  cdata pointer/length branch, full-GC string anchoring, fresh-long-string COW
+  churn parity, and recorded `set`/self-set loops checked against arithmetic
+  models and traced under `-jv`.
+* `-jv` on `bench/buffer.lua` produces identical normalized stderr on both
+  builds (21 traces, 0 aborts). `-jdump=i` over a probe looping string and cdata
+  `set`s has identical stdout/checksum (`986001 hotel CDEF`); string traces
+  replace `STRREF`+`FLOAD`+four-argument `CALLS lj_bufx_set` with the
+  two-argument `CALLS lj_bufx_setstr`, while cdata traces keep the old call.
+* A 20,000-iteration fresh-long-string `set`/`skip`/self-set churn script with
+  GC steps gives identical output (`2918840 69`) and a flat
+  `collectgarbage("count")` delta (9.230 KB base vs 7.125 KB phase 59); max RSS
+  over three runs stays around 2.5-2.6 MB (2524-2572 KB base, 2592-2604 KB
+  phase 59).
+* A `LUA_USE_ASSERT` build passes the new 41-assertion regression file, and a
+  `LUAJIT_DISABLE_JIT` build compiles and passes a string/cdata `buffer:set`
+  smoke test (verifying the helper guards).
+* Final `./check.sh` exits 0: **63 regression files** (including the new file),
+  the unit suite, and the vendored external corpus at 505/508 (3 allowlisted
+  2016-era expectations).
