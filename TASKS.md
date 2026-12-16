@@ -6,16 +6,9 @@ measurements, A/B tables and regression notes for every done item live in
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
 - [x] Ph36-59: 24 string/buffer/format/pattern/JIT/GC/sort phases (`547fb0c`..`9ae0ee2`)
 - [x] Ph60-67: `#t` hint, 4-wide intern sweep, compiled class descriptors, dense concat, GC prefetch, gsub setup, intern hit cache, FNEW upvalue resolution (`78b09fd`..`140b4a6`)
+- [x] Ph68: reuse probed main hash node in table insertion (`984ad63`)
 
 ## Queue
-- [ ] Table insertion: pass the already-probed main hash node from
-  `lj_tab_setstr()`/`lj_tab_setinth()`/`lj_tab_set()` into an internal
-  `lj_tab_newkey` entry point instead of calling `hashkey()`/`hashstr()`/
-  `hashnum()` a second time on every miss. Profile: `lj_tab_setstr` +
-  `lj_tab_newkey` + `hashkey` are ~17% of the keys macro (full macro 1.75% +
-  1.52% + 0.73%, suite `lj_tab_newkey` 0.55%). Keep Brent rechain/rehash
-  semantics; do not repeat the rejected ph60 fast/slow split. Add a
-  collision/rehash regression test.
 - [ ] String intern miss: guard the secondary-hash low-bit test on the existing
   `g->str.second` flag and split out a primary-only chain walk when it is
   clear, so the common lookup never branches on the loaded bucket pointer's
