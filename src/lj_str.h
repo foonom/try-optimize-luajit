@@ -32,9 +32,11 @@ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
 
 /* Bit 7 of GCstr.hashalg marks a block carved from an arena chunk, so the
 ** recycler never hands such a block to the general allocator on its own.
-** Every hash-algorithm test masks it off, every assignment preserves it.
+** Bit 1 marks a string that was placed in the intern hit cache; every
+** hash-algorithm test masks it off and every reassignment preserves it.
 */
 #define STR_ARENA		0x80
+#define STR_CACHED		0x02
 
 /* Free a dead string and recycle its block through the size-class pool.
 ** Kept inline since the GC sweeps whole hash chains: an out-of-line call per
@@ -47,6 +49,13 @@ static LJ_AINLINE void lj_str_recycle(global_State *g, GCstr *s)
 {
   MSize size = lj_str_size(s->len);
   MSize cls = size >> 2;
+  if (s->hashalg & STR_CACHED) {  /* Drop cached entry before reusing block. */
+    StrHitSlot *hs = &g->strhit[s->hash & LJ_STRHIT_MASK];
+    if (hs->s == s) {
+      hs->s = NULL;
+      hs->key = 0;
+    }
+  }
   g->str.num--;
   if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
     if (LJ_UNLIKELY(s->hashalg & STR_ARENA)) {
