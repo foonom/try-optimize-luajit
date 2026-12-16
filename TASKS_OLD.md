@@ -187,3 +187,13 @@ are in the matching `BENCH_LOG.md` phase section.
 
 ## Archived `src/` optimization index (Ph60)
 - [x] Ph60 Per-table `#t` border hint in `GCtab` (`78b09fd`)
+
+
+## Archived `src/` optimization index (Ph61-Ph67)
+- [x] Ph61 4-wide intern-chain sweep batching, no per-chain budget test (`c916391`)
+- [x] Ph62 compiled class descriptors for single tests, min-expand, default items and `%f` frontier (`de80b9c`)
+- [x] Ph63 dense-array `table.concat` fast path in `lj_buf_puttab()` (`325efb0`)
+- [x] Ph64 GC sweep prefetch + strong-table traverse split (`217730a`, part 1 `eee917f`)
+- [x] Ph65 pattern call-setup/slot caching + gsub replacement setup hoist (`8efba54`)
+- [x] Ph66 signature-indexed direct-mapped intern hit cache in `lj_str_new()` (`4faafb7`)
+- [x] Ph67 upvalue-capturing `BC_FNEW` recording + direct local-upvalue resolution (`140b4a6`)
