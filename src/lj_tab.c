@@ -434,10 +434,14 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
 
 /* -- Table setters ------------------------------------------------------- */
 
-/* Insert new key. Use Brent's variation to optimize the chain length. */
-TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
+/* Insert new key into the main hash node already found by the caller. Use
+** Brent's variation to optimize the chain length. The main node n was
+** located with hashkey()/hashstr()/hashnum() before the caller probed the
+** chain for an existing key, so a miss does not hash the key a second time.
+*/
+static TValue *lj_tab_newkey_node(lua_State *L, GCtab *t, cTValue *key,
+				  Node *n)
 {
-  Node *n = hashkey(t, key);
   if (!tvisnil(&n->val) || t->hmask == 0) {
     Node *nodebase = noderef(t->node);
     Node *collide, *freenode = getfreetop(t, nodebase);
@@ -510,29 +514,35 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   return &n->val;
 }
 
+TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
+{
+  return lj_tab_newkey_node(L, t, key, hashkey(t, key));
+}
+
 TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
 {
   TValue k;
-  Node *n;
+  Node *n, *p;
   k.n = (lua_Number)key;
-  n = hashnum(t, &k);
+  n = p = hashnum(t, &k);
   do {
-    if (tvisnum(&n->key) && n->key.n == k.n)
-      return &n->val;
-  } while ((n = nextnode(n)));
-  return lj_tab_newkey(L, t, &k);
+    if (tvisnum(&p->key) && p->key.n == k.n)
+      return &p->val;
+  } while ((p = nextnode(p)));
+  return lj_tab_newkey_node(L, t, &k, n);
 }
 
 TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
 {
   TValue k;
   Node *n = hashstr(t, key);
+  Node *p = n;
   do {
-    if (tvisstr(&n->key) && strV(&n->key) == key)
-      return &n->val;
-  } while ((n = nextnode(n)));
+    if (tvisstr(&p->key) && strV(&p->key) == key)
+      return &p->val;
+  } while ((p = nextnode(p)));
   setstrV(L, &k, key);
-  return lj_tab_newkey(L, t, &k);
+  return lj_tab_newkey_node(L, t, &k, n);
 }
 
 TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
@@ -555,11 +565,14 @@ TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
     lj_err_msg(L, LJ_ERR_NILIDX);
   }
   n = hashkey(t, key);
-  do {
-    if (lj_obj_equal(&n->key, key))
-      return &n->val;
-  } while ((n = nextnode(n)));
-  return lj_tab_newkey(L, t, key);
+  {
+    Node *p = n;
+    do {
+      if (lj_obj_equal(&p->key, key))
+	return &p->val;
+    } while ((p = nextnode(p)));
+  }
+  return lj_tab_newkey_node(L, t, key, n);
 }
 
 /* -- Table traversal ----------------------------------------------------- */
