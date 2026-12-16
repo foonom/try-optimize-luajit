@@ -12,21 +12,16 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph50 Const-int `%` magic fold + 3-op sign fixup (`5e9ab76`)
 - [x] Ph51 Compiled bracket classes in the pattern matcher (`c8ab398`)
 - [x] Ph52 Per-class bump chunks for fresh short strings (`0b67a4b`)
+- [x] Ph53 Upvalue-free FNEW closures + safe UCLO in traces (`0f52948`)
 
-## Queue (discovery profile 2026-12-14: macro C profile, 15.4k samples)
-- [ ] **Stop NYI bytecodes from blacklisting closure-creating hot loops.**
-  Handle `BC_UCLO` as a no-op when the current frame has no open upvalues, and
-  record `BC_FNEW` for upvalue-free closures via a new alloc call/IR; otherwise
-  realistic loops hit `NYI: bytecode FNEW/UCLO` and the enclosing function is
-  blacklisted. Macro evidence: 17 FNEW + 21 UCLO aborted recordings, `enc`
-  blacklisted at its first line; hoisting one callback out of the loop is
-  -10% on the macro workload.
+## Queue
+(empty - next iteration starts with a discovery profile.)
 
 ## Avoid (already done or measured/rejected)
 - ph42c cdata int64 `%` node reuse; ph43/44/44b/45 number formatting; ph46
   pattern prefix scans; ph47 payload copy; ph48 pool/shrink; ph49 short-key
   hash inline; ph50 const-int `%` fold; ph51 bracket classes; ph52 bump
-  chunks. Do not re-add a fixed pool budget or an eager `poolput` growth
-  (both regress `iter/next`/`iter/pairs`), and do not drop the per-class
-  chunk charge from the retention budget (variant C measured `iter/next`
-  +15% and `string/format` +10% against phase 52).
+  chunks; ph53 FNEW/UCLO recording. Do not re-add a fixed pool budget or an
+  eager `poolput` growth (both regress `iter/next`/`iter/pairs`), and do not
+  drop the per-class chunk charge from the retention budget (variant C
+  measured `iter/next` +15% and `string/format` +10% against phase 52).

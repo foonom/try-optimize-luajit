@@ -1,21 +1,21 @@
 # Showcase
 
 **TL;DR:** measured against pristine upstream LuaJIT `b82d612` on this host,
-this tree is **0.7913 geometric mean (-20.87%)** over **103 benchmarks** in
+this tree is **0.7993 geometric mean (-20.07%)** over **103 benchmarks** in
 **24 benchmark files**, with all 103 checksums identical and `-jv` recording
 303 traces / 0 aborts on both builds. The gain is real but concentrated: it
 comes from string creation/formatting, pattern matching, dead-allocation
 elimination, integer modulo lowering and GC/allocator work, not from a
 uniformly faster interpreter. The one large regression found by an earlier
-comparison (`buffer/putf`, +45.9%) is fixed: it now runs 15.2% faster than
+comparison (`buffer/putf`, +45.9%) is fixed: it now runs 11.3% faster than
 upstream. The `iter/next` locality regression of the phase-47 string pool
-(+15.9%) is fixed by phase 52 and now sits at +0.4%, inside its own spread;
-the full suite is neutral.
+(+15.9%) was fixed by phase 52; the current refresh reads +1.2% (16.592 vs
+16.399 ms, 0.4%/0.7% spreads), no longer a double-digit regression.
 
 Phase 47 (inline short-string payload copies) was a further incremental
 -0.32% full-suite geometric mean, -0.30% totals, measured against the
 phase-46 build; it is reported below as an incremental row and is not part of
-the headline figure, which is a direct upstream run at phase 52.
+the headline figure, which is a direct upstream run at phase 53.
 
 Phase 48 (adaptive short-string pool budget, peak-aware intern-table shrink)
 is **-13.6% on the macro JSON/inspect workload** (median of 30 interleaved
@@ -69,12 +69,24 @@ ownership lives in bit 7 of `hashalg`, so recycled blocks never reach the
 general allocator, and the phase-48 byte budget now covers chunks plus
 non-arena free-list blocks.
 
-The 2026-12-14 refresh re-ran the whole upstream comparison at `HEAD`
-(phase 52) with five interleaved `RUNS=5` reports per build. The headline
-numbers above are that run. Phases 51-52 move bracket-class work and the
-`iter/next` locality row; the macro workload was last measured at phase 50
-(**-5.6%**), so phases 46-50 show up in realistic code as well as in the
-microbenchmarks.
+Phase 53 (record upvalue-free `BC_FNEW` closures and safe `BC_UCLO` no-ops)
+removes the trace-abort/blacklist wall in closure-creating hot loops. Against
+the pre-change build it is **-7.47% paired median (-5.90% mean)** on the macro
+workload over 20 pinned interleaved pairs (identical checksum), and a direct
+callback probe replaces 9 `NYI: bytecode FNEW` aborts with one recorded loop
+trace and 0 aborts. Across five fresh macro `-jv` runs, FNEW aborts drop from
+23-32 to 3 (the remaining upvalue-capturing closure, still conservative) and
+the observed encoder blacklisting (18 blacklist aborts in 1/5 base runs)
+disappears. The 103-benchmark suite is neutral (+0.15% geometric mean,
++0.07% totals against the pre-change build, all checksums and trace counts
+identical), so it does not move the headline delta.
+
+The 2026-12-16 refresh re-ran the whole upstream comparison at the phase-53
+worktree with five interleaved `RUNS=5` reports per build. The headline
+numbers above are that run. Phases 51-53 move bracket-class work, the
+`iter/next` locality row and closure recording in realistic code; the macro
+workload is now measured at phase 53 (**-7.47%** paired median, -5.90% mean),
+so phases 46-53 show up in realistic code as well as in the microbenchmarks.
 
 Earlier revisions of this file said the opposite: that this repository does not contain a faster LuaJIT,
 which was correct at the time. `src/` was
@@ -88,15 +100,15 @@ methodology and its lessons, and the numbers are new.
 | --- | ---: |
 | Benchmarks compared | 103 |
 | Checksums identical | 103/103 |
-| Geometric mean (ours / upstream) | 0.7913 (-20.87%) |
-| Median absolute delta | 1.250% |
-| Within ±1% | 45/103 |
-| Within ±2% | 62/103 |
+| Geometric mean (ours / upstream) | 0.7993 (-20.07%) |
+| Median absolute delta | 0.790% |
+| Within ±1% | 52/103 |
+| Within ±2% | 64/103 |
 | `-jv` trace counts identical | 24/24 files, upstream vs this build |
 | `-jv` aborts | 0 on both builds, 303 traces each |
 
 The full 103-row table, the method and the raw reports are in `BENCH_LOG.md`
-("Upstream comparison, phase 52"). Pristine `b82d612` was cloned and built
+("Upstream comparison, phase 53"). Pristine `b82d612` was cloned and built
 with plain `make`; both builds were installed at equal-length paths with their
 own `jit/` directories, and `bench/run_bench.sh` (`RUNS=5`, all 24 files) ran
 five interleaved rounds per build under `taskset -c 2`. Each cell is the
@@ -110,22 +122,22 @@ against the pre-change build named in the log.
 
 | Change | Benchmark | Delta |
 | --- | --- | ---: |
-| `TNEW` range guard + sinking (ph39) | `table/new_var` | -97.4% |
-| buffer length folding (ph38) | `strfast/rep`, `rep_sep` | -96.5%, -95.4% |
-| integral + `k/8` number formatting (ph43/44) | `table/concat_num` | -67.6% |
-| ... same formatting path | `table/concat_bounds` | -57.6% |
-| ... same formatting path | `table/concat_sepnum` | -57.6% |
-| cdata `div` reuse for `%` (ph42c) | `cdata/divmod` | -49.7% |
-| pattern prefix scans + expansion (ph46) | `pattern/match` | -45.3% |
-| ... same matcher | `pattern/gsub`, `gmatch` | -31.9%, -16.2% |
-| number formatting + short-string arena | `conv/tostring` | -47.0% |
-| short-string arena (ph42) | `bit/hex`, `bit64/tohex` | -43.3%, -42.7% |
-| ... short-string arena | `conv/tonumber` | -42.6% |
-| ... short-string arena | `buffer/codec` | -37.3% |
-| short-string copy + recycling (ph47-49) | `buffer/get`, `buffer/set` | -14.2%, -8.8% |
-| ... same phases | `strfast/sub`, `string/concat` | -13.7%, -13.0% |
-| out-of-line G14 fast paths (ph44b) | `buffer/putf` | +45.9% -> -15.2% |
-| two-digit writers (ph45) | `string/format`, `buffer/put` | -46.4%, -0.7% |
+| `TNEW` range guard + sinking (ph39) | `table/new_var` | -97.5% |
+| buffer length folding (ph38) | `strfast/rep`, `rep_sep` | -96.2%, -95.5% |
+| integral + `k/8` number formatting (ph43/44) | `table/concat_num` | -63.4% |
+| ... same formatting path | `table/concat_bounds` | -51.9% |
+| ... same formatting path | `table/concat_sepnum` | -52.1% |
+| cdata `div` reuse for `%` (ph42c) | `cdata/divmod` | -49.9% |
+| pattern prefix scans + expansion (ph46) | `pattern/match` | -44.7% |
+| ... same matcher | `pattern/gsub`, `gmatch` | -28.6%, -18.4% |
+| number formatting + short-string arena | `conv/tostring` | -45.7% |
+| short-string arena (ph42) | `bit/hex`, `bit64/tohex` | -42.9%, -41.6% |
+| ... short-string arena | `conv/tonumber` | -42.1% |
+| ... short-string arena | `buffer/codec` | -34.4% |
+| short-string copy + recycling (ph47-49) | `buffer/get`, `buffer/set` | -15.1%, -7.0% |
+| ... same phases | `strfast/sub`, `string/concat` | -12.6%, -11.9% |
+| out-of-line G14 fast paths (ph44b) | `buffer/putf` | +45.9% -> -11.3% |
+| two-digit writers (ph45) | `string/format`, `buffer/put` | -45.4%, -4.9% |
 | inline short-string copy (ph47, vs phase 46) | `buffer/put` | -5.6% |
 | ... same copy, no libc call for <=32-byte payloads | `table/concat_bounds` | -4.4% |
 | ... same copy | `fmt/int`, `string/format` | -3.1%, -3.1% |
@@ -149,6 +161,10 @@ against the pre-change build named in the log.
 | contiguous short-string chunks (ph52, vs phase 51) | `iter/next` | -12.0% |
 | ... same phase | `iter/pairs`, `iter/ipairs` | -0.3%, -0.1% |
 | ... same phase, full suite | 103-benchmark geomean / totals | +0.21%/+0.71%, +0.08%/+0.58% (neutral) |
+| upvalue-free closure + safe UCLO recording (ph53, vs `1ac8fc7`) | macro workload, paired median | -7.47% (mean -5.90%) |
+| ... same phase | direct callback probe | 9 `NYI FNEW` aborts -> 1 loop trace, 0 aborts |
+| ... same phase | macro `-jv`, five fresh runs | FNEW aborts 23-32 -> 3; 0 blacklists |
+| ... same phase, full suite | 103-benchmark geomean / totals | +0.15% / +0.07% (neutral) |
 
 ## Two rows are not a speedup you can spend
 
@@ -179,33 +195,36 @@ on both sides, which rules out machine-code placement.
 
 Phase 52 fixes it by carving fresh blocks from an 8 KB per-class bump chunk
 placed under the free lists (the free list is still tried first, so recycling
-is unchanged). The phase-52 upstream comparison measures `iter/next` at
-13.906 vs 13.851 ms (**+0.4%**, spreads 4.5%/3.9%), and the targeted A/B is
+is unchanged). The phase-52 upstream comparison measured `iter/next` at
+13.906 vs 13.851 ms (+0.4%, spreads 4.5%/3.9%), and the targeted A/B was
 12.0% faster than the phase-51 build. That is the whole point of the phase:
 the string keys built by `"k"..i` are contiguous again, so re-hashing them
 walks a sequential run. Nothing else in the suite moved systematically; the
 suite-level difference is inside the invocation/build noise band measured by a
-same-binary control.
+same-binary control. The phase-53 refresh reads 16.592 vs 16.399 ms (+1.2%,
+0.4%/0.7% spreads), still far below the old +15.9% regression.
 
 The one real regression found earlier, `buffer/putf`, used to be 39.433 ms
 versus upstream's 27.029 ms (+45.9%), stable within each process but bimodal
 across processes (31.3-32.6, 39.4-39.8, 49.4 ms). Nine fresh processes per
 build put the blame on the phase-44 `k/8` block inside `lj_strfmt_wfnum`:
 removing only that block restored 26.5-27.1 ms, while adding it to pristine
-upstream cost +3%. Phase 44b moved both G14 fast paths out of line, and the
-row now runs 15.2% faster than upstream (13.321 vs 15.713 ms, 2.2%/3.1%
-spreads); its earlier 23.6-28.4 ms bimodality is shared with the base build
-and is not a code change.
+upstream cost +3%. Phase 44b moved both G14 fast paths out of line; the phase
+52 comparison had it 15.2% faster and the phase-53 refresh reads -11.3%
+(18.338 vs 20.684 ms, 0.9%/0.4% spreads), still well clear of the old +45.9%.
+Its earlier 23.6-28.4 ms bimodality is shared with the base build and is not
+a code change.
 
-The remaining slow rows against upstream are `ffi/fill_big` +30.5% (the
-invocation-layout canary, discussed below: it is bimodal at 6.2-6.7 vs
-8.2-12.4 ms and runs fast in 16/20 isolated processes), `table/new` +1.8%,
-`algorithms/comparator_sort` +1.5% (4.0%/3.4% spreads), `strops/reverse` +1.3%
-(11.7% spread), `table/alloc_sum` +1.3%, `table/array_sum` +1.2% and
-`unpack/window` +1.2%. `ffi/string` is -2.8% with 9.2%/14.7% spreads,
-`buffer/ref` +0.7%, `ffi/memcpy` -0.6% and `buffer/encbuf` -1.0%, so the
-earlier +4.7%/+3.6% readings do not reproduce. `math/random`, this host's
-layout canary, is -0.2%.
+In the phase-53 refresh the positive rows are mostly small or spread-driven:
+`ffi/string` +8.0% (6.3%/1.3% spreads), `refl/getmetatable` +5.1%
+(8.8%/10.3%), `algorithms/comparator_sort` +3.0% (4.1%/4.3%), `strops/upper`
++2.3%, `strfast/char` +1.9%, `strops/lower` +1.9% and `algorithms/matmul`
++1.5% (7.7%/0.7%), followed by 12 rows between +1.2% and +1.3%.
+`ffi/fill_big` is -2.2% (0.3%/0.9%) this round after +30.5% in phase 52; the
+invocation-layout canary is bimodal at 6.2-6.7 vs 8.2-12.4 ms and runs fast
+in most isolated processes. `table/new` is -0.0%, `table/alloc_sum` and
+`table/array_sum` -0.0%/-0.1%, `unpack/window` +0.1%, and `math/random`, this
+host's layout canary, is +0.4%.
 
 ## Why the old file said "no speedup", and what that taught us
 
@@ -251,23 +270,30 @@ new `TASKS.md` entries come from:
 | allocator (`lj_alloc_free`, `lj_alloc_malloc`) | 6.3% | 0.9% |
 | integer `%` helper (`lj_vm_modi`) | <0.1% | 1.1% before ph50, 0% now (folded) |
 
-Same-runner A/B of that macro workload (15 interleaved fresh processes per
-build) is 506.0 ms vs 535.0 ms: **-5.6%**, identical checksum. The phase-46
-pattern-prefix scans and the string/format work address that C share directly;
-the remaining trace-abort work is in `TASKS.md`.
+An earlier same-runner A/B of that macro workload (15 interleaved fresh
+processes per build) was 506.0 ms vs 535.0 ms: -5.6%, identical checksum;
+phase 53 now measures **-7.47% paired median** on 20 interleaved pairs. The
+phase-46 pattern-prefix scans and the string/format work address that C share
+directly.
 
-The macro trace diagnostics are the other half of the profile: 64 aborted
-recordings, of which 21 are `NYI: bytecode UCLO` and 17 `NYI: bytecode FNEW`
-(the per-record `gsub` callback), followed by `enc` being blacklisted at its
-first line. Hoisting that one callback out of the loop (same output) is -10%
-on upstream and -3% here, which is why recording those bytecodes is in the
-queue even though the benchmark suite itself records zero aborts.
+The macro trace diagnostics were the other half of the profile: in the
+phase-46 workload 64 recordings aborted, including 21 `NYI: bytecode UCLO`
+and 17 `NYI: bytecode FNEW` (the per-record `gsub` callback), followed by
+`enc` being blacklisted at its first line. Hoisting that one callback out of
+the loop (same output) was -10% on upstream and -3% here, which put recording
+those bytecodes in the queue. Phase 53 closes that item: five fresh macro
+`-jv` runs per build show base at 23-32 FNEW aborts and 18 blacklist aborts in
+one run, versus phase 53 at 3 FNEW aborts (only the still-unsupported
+upvalue-capturing closure) and zero blacklists in all five runs.
 
 ## What is in `src/` now
 
 - Recorder/optimizer: `TNEW` bound analysis in `lj_ffrecord.c`, buffer-length
   folding and the constant-integer `%` magic reciprocal in `lj_opt_fold.c`,
-  cdata `%`/`div` node reuse in `lj_crecord.c`.
+  cdata `%`/`div` node reuse in `lj_crecord.c`, and upvalue-free `BC_FNEW`
+  closure materialization plus safe `BC_UCLO` elision in `lj_record.c`
+  (`lj_func_newL_jit()` in `lj_func.c`, `IRCALL_lj_func_newL_jit` in
+  `lj_ircall.h`).
 - Machine code: SSE2 `math.ldexp()` scaling in `lj_asm_x86.h`.
 - Runtime C: chunked `string.rep` fill, inline short-string compare, inline
   short-string payload copy (no `memcpy` call for payloads up to 32 bytes),
@@ -277,15 +303,15 @@ queue even though the benchmark suite itself records zero aborts.
   cycle-peak guard on intern-table shrink, integral and `k/8`
   number-formatting fast paths, pattern-prefix scans and class expansion
   loops, and direct capture copies in `gsub()` replacements.
-- Every change is paired with a regression file: the suite now has 56
+- Every change is paired with a regression file: the suite now has 57
   regression files, the 101-assertion unit suite and the vendored external
   corpus at 505/508 (3 allowlisted 2016-era expectations), all driven by
   `./check.sh`.
 - The benchmark gate is unchanged and still fails on a checksum change, a
   trace-count change, an unretried abort or a missing benchmark. Between
   upstream and this build, `-jv` records 303 traces and zero aborts on both
-  in the canonical round, where per-file counts agree in all 24 files; the
-  transient `raw.lua` 13 -> 12, `strfast.lua` 13 -> 14, `algorithms.lua`
+  in all five comparison rounds, where per-file counts agree in all 24 files;
+  the transient `raw.lua` 13 -> 12, `strfast.lua` 13 -> 14, `algorithms.lua`
   71 -> 70 and `unpack.lua` 4 -> 5 races appear in some rounds within one
   build or the other (the raw one is retried by the gate, see
   `test_bench_suite.lua`).
@@ -317,5 +343,5 @@ the control-build checks are in `BENCH_LOG.md`.
   macro-workload A/B is the honest check on real code.
 - One old row regressed by 45.9% before it was fixed and `iter/next`
   regressed by 15.9% through string-header locality; phase 52 fixed the
-  latter (it is +0.4% versus upstream now). Both are reported rather than
-  averaged away.
+  latter (the phase-53 refresh reads +1.2% versus upstream). Both are
+  reported rather than averaged away.
