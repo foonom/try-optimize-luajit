@@ -18,6 +18,9 @@
 #include "lj_err.h"
 #include "lj_buf.h"
 #include "lj_tab.h"
+#include "lj_meta.h"
+#include "lj_str.h"
+#include "lj_vm.h"
 #include "lj_ff.h"
 #include "lj_lib.h"
 
@@ -171,80 +174,123 @@ LJLIB_CF(table_concat)		LJLIB_REC(.)
 
 /* ------------------------------------------------------------------------ */
 
-static void set2(lua_State *L, int i, int j)
-{
-  lua_rawseti(L, 1, i);
-  lua_rawseti(L, 1, j);
-}
+/* Scratch roots live at base[2..4]; L->top stays at base+5 so the GC keeps
+** them alive across comparator calls. A comparator call frame occupies
+** base[5..8] (base[5] is the optional FR2 nil slot, base[5] or [6] is the
+** function, and base[7..8] are the two arguments).
+*/
+#define SORT_TOP	5
+#define SORT_S0		(L->base+2)
+#define SORT_S1		(L->base+3)
+#define SORT_S2		(L->base+4)
 
-static int sort_comp(lua_State *L, int a, int b)
+static LJ_AINLINE void sort_get(lua_State *L, GCtab *t, int32_t i, TValue *dst)
 {
-  if (!lua_isnil(L, 2)) {  /* function? */
-    int res;
-    lua_pushvalue(L, 2);
-    lua_pushvalue(L, a-1);  /* -1 to compensate function */
-    lua_pushvalue(L, b-2);  /* -2 to compensate function and `a' */
-    lua_call(L, 2, 1);
-    res = lua_toboolean(L, -1);
-    lua_pop(L, 1);
-    return res;
-  } else {  /* a < b? */
-    return lua_lessthan(L, a, b);
+  cTValue *v = lj_tab_getint(t, i);
+  if (v) {
+    copyTV(L, dst, v);
+  } else {
+    setnilV(dst);
   }
 }
 
-static void auxsort(lua_State *L, int l, int u)
+static LJ_AINLINE void sort_set(lua_State *L, GCtab *t, int32_t i,
+				cTValue *src)
+{
+  TValue *dst = lj_tab_setint(L, t, i);
+  copyTV(L, dst, src);
+  lj_gc_barriert(L, t, dst);
+}
+
+static LJ_AINLINE void sort_swap(lua_State *L, GCtab *t, int32_t i, int32_t j,
+				 cTValue *vi, cTValue *vj)
+{
+  sort_set(L, t, i, vj);
+  sort_set(L, t, j, vi);
+}
+
+static int sort_comp(lua_State *L, cTValue *a, cTValue *b)
+{
+  TValue *cmp = L->base + 1;
+  if (!tvisnil(cmp)) {  /* function? */
+    TValue *cb = L->base + 7;
+    TValue *fs = cb - 1 - LJ_FR2;
+    int res;
+    copyTV(L, fs, cmp);
+    if (LJ_FR2) setnilV(fs+1);
+    copyTV(L, cb, a);
+    copyTV(L, cb+1, b);
+    L->top = cb + 2;
+    lj_vm_call(L, cb, 1+1);
+    res = tvistruecond(L->top - 1);
+    L->top = L->base + SORT_TOP;
+    return res;
+  } else {  /* a < b? */
+    if (tvisnil(a) || tvisnil(b)) return 0;
+    if (tvisint(a) && tvisint(b)) return intV(a) < intV(b);
+    if (tvisnumber(a) && tvisnumber(b))
+      return numberVnum(a) < numberVnum(b);
+    if (tvisstr(a) && tvisstr(b))
+      return lj_str_cmp(strV(a), strV(b)) < 0;
+    {
+      TValue *mbase = lj_meta_comp(L, a, b, 0);
+      int res;
+      if ((uintptr_t)mbase <= 1) return (int)(uintptr_t)mbase;
+      L->top = mbase + 2;
+      lj_vm_call(L, mbase, 1+1);
+      L->top -= 2 + LJ_FR2;
+      res = tvistruecond(L->top + 1 + LJ_FR2);
+      L->top = L->base + SORT_TOP;
+      return res;
+    }
+  }
+}
+
+static void auxsort(lua_State *L, GCtab *t, int32_t l, int32_t u)
 {
   while (l < u) {  /* for tail recursion */
-    int i, j;
+    int32_t i, j;
     /* sort elements a[l], a[(l+u)/2] and a[u] */
-    lua_rawgeti(L, 1, l);
-    lua_rawgeti(L, 1, u);
-    if (sort_comp(L, -1, -2))  /* a[u] < a[l]? */
-      set2(L, l, u);  /* swap a[l] - a[u] */
-    else
-      lua_pop(L, 2);
+    sort_get(L, t, l, SORT_S0);
+    sort_get(L, t, u, SORT_S1);
+    if (sort_comp(L, SORT_S1, SORT_S0))  /* a[u] < a[l]? */
+      sort_swap(L, t, l, u, SORT_S0, SORT_S1);  /* swap a[l] - a[u] */
     if (u-l == 1) break;  /* only 2 elements */
     i = (l+u)/2;
-    lua_rawgeti(L, 1, i);
-    lua_rawgeti(L, 1, l);
-    if (sort_comp(L, -2, -1)) {  /* a[i]<a[l]? */
-      set2(L, i, l);
+    sort_get(L, t, i, SORT_S0);
+    sort_get(L, t, l, SORT_S1);
+    if (sort_comp(L, SORT_S0, SORT_S1)) {  /* a[i]<a[l]? */
+      sort_swap(L, t, i, l, SORT_S0, SORT_S1);
     } else {
-      lua_pop(L, 1);  /* remove a[l] */
-      lua_rawgeti(L, 1, u);
-      if (sort_comp(L, -1, -2))  /* a[u]<a[i]? */
-	set2(L, i, u);
-      else
-	lua_pop(L, 2);
+      sort_get(L, t, u, SORT_S1);
+      if (sort_comp(L, SORT_S1, SORT_S0))  /* a[u]<a[i]? */
+	sort_swap(L, t, i, u, SORT_S0, SORT_S1);
     }
     if (u-l == 2) break;  /* only 3 elements */
-    lua_rawgeti(L, 1, i);  /* Pivot */
-    lua_pushvalue(L, -1);
-    lua_rawgeti(L, 1, u-1);
-    set2(L, i, u-1);
+    sort_get(L, t, i, SORT_S0);  /* Pivot */
+    sort_get(L, t, u-1, SORT_S1);
+    /* set2(L, i, u-1): a[i] <- a[u-1], a[u-1] <- Pivot */
+    sort_set(L, t, i, SORT_S1);
+    sort_set(L, t, u-1, SORT_S0);
     /* a[l] <= P == a[u-1] <= a[u], only need to sort from l+1 to u-2 */
     i = l; j = u-1;
     for (;;) {  /* invariant: a[l..i] <= P <= a[j..u] */
       /* repeat ++i until a[i] >= P */
-      while (lua_rawgeti(L, 1, ++i), sort_comp(L, -1, -2)) {
+      while (sort_get(L, t, ++i, SORT_S1), sort_comp(L, SORT_S1, SORT_S0)) {
 	if (i>=u) lj_err_caller(L, LJ_ERR_TABSORT);
-	lua_pop(L, 1);  /* remove a[i] */
       }
       /* repeat --j until a[j] <= P */
-      while (lua_rawgeti(L, 1, --j), sort_comp(L, -3, -1)) {
+      while (sort_get(L, t, --j, SORT_S2), sort_comp(L, SORT_S0, SORT_S2)) {
 	if (j<=l) lj_err_caller(L, LJ_ERR_TABSORT);
-	lua_pop(L, 1);  /* remove a[j] */
       }
       if (j<i) {
-	lua_pop(L, 3);  /* pop pivot, a[i], a[j] */
 	break;
       }
-      set2(L, i, j);
+      sort_swap(L, t, i, j, SORT_S1, SORT_S2);
     }
-    lua_rawgeti(L, 1, u-1);
-    lua_rawgeti(L, 1, i);
-    set2(L, u-1, i);  /* swap pivot (a[u-1]) with a[i] */
+    sort_get(L, t, u-1, SORT_S0);
+    sort_get(L, t, i, SORT_S1);
+    sort_swap(L, t, u-1, i, SORT_S0, SORT_S1);  /* swap pivot with a[i] */
     /* a[l..i-1] <= a[i] == P <= a[i+1..u] */
     /* adjust so that smaller half is in [j..i] and larger one in [l..u] */
     if (i-l < u-i) {
@@ -252,9 +298,14 @@ static void auxsort(lua_State *L, int l, int u)
     } else {
       j=i+1; i=u; u=j-2;
     }
-    auxsort(L, j, i);  /* call recursively the smaller one */
+    auxsort(L, t, j, i);  /* call recursively the smaller one */
   }  /* repeat the routine for the larger one */
 }
+
+#undef SORT_TOP
+#undef SORT_S0
+#undef SORT_S1
+#undef SORT_S2
 
 LJLIB_CF(table_sort)
 {
@@ -263,7 +314,13 @@ LJLIB_CF(table_sort)
   lua_settop(L, 2);
   if (!tvisnil(L->base+1))
     lj_lib_checkfunc(L, 2);
-  auxsort(L, 1, n);
+  setnilV(L->base+2);
+  setnilV(L->base+3);
+  setnilV(L->base+4);
+  setnilV(L->base+5);
+  L->top = L->base+5;
+  auxsort(L, t, 1, n);
+  L->top = L->base+2;
   return 0;
 }
 
