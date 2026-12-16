@@ -10,9 +10,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph62: compiled class descriptors for single tests, min-expand, default items and `%f` frontier (`de80b9c`)
 - [x] Ph63: dense-array `table.concat` fast path in `lj_buf_puttab()` (`325efb0`)
 - [x] Ph64: GC sweep prefetch + strong-table traverse split (`217730a`, part 1 `eee917f`)
+- [x] Ph65: pattern call-setup/slot caching + gsub replacement setup hoist (`8efba54`)
 
 ## Queue
-- [ ] Pattern call-setup/slot caching: make `ppfx_load()` hash-indexed instead of linearly scanning `PPfxSlot`s and validating source bytes on every `find`/`gmatch`/`gsub` call, store the resolved `PClassSlot` in the prefix cache, and seed `MatchState.pc_memo` from it (with class-slot validation on eviction) so repeated patterns skip `bclass_slot()` probing/byte compares and per-call `bclass_find_start`/`str_find_aux` setup (perf macro: ~9% C combined); add regression tests for cache hits, evictions and reused-address patterns.
 - [ ] Direct-mapped intern hit cache in `lj_str_new()`: keep a small per-`global_State` hash-indexed cache of recent interned `(GCstr *, hash, len)` entries checked before the intern-table bucket/chain walk, invalidate the matching entry in `lj_str_recycle()` when a string is swept/reused, and preserve hash/sid/identity semantics exactly (perf: `lj_str_new` 17.5% macro / 11.5% suite C); test mixed hit/miss/churn with forced GC and intern identity.
 - [ ] Record upvalue-capturing `BC_FNEW` (phase 53 follow-up): add a trace-safe closure-creation path for FNEW bytecodes that capture enclosing function upvalues (e.g. a runtime helper/IRCALL that allocates `GCfuncL` and links captured open/closed upvalues correctly), extending phase 53 beyond upvalue-free closures so callback-creating loops stop aborting with `NYI: bytecode FNEW` (macro `-jv` still repeats FNEW aborts and fallback traces at `esc()` line 15); test closed/open upvalue sharing, mutation visibility, loop-created callbacks and the trace/abort count.
 
