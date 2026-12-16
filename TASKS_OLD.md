@@ -166,3 +166,13 @@ are in the matching `BENCH_LOG.md` phase section.
 - [x] Ph44 Fast path for multiples of 1/8 in `lj_strfmt_wfnum` (`8026684`)
 - [x] Ph44b Out-of-line G14 fast paths restore `buffer:putf` (`339f81c`)
 - [x] Ph45 Two-digit pair-table integer writers (`4b015da`)
+
+## Archived `src/` optimization index (Ph46-Ph53)
+- [x] Ph46 Pattern prefix scans + literal/class expansion fast paths (`7dd7ba6`)
+- [x] Ph47 Inline short-string payload copy, no `memcpy` call up to 32 B (`2d24ef3`)
+- [x] Ph48 Adaptive pool budget + peak-gated intern-table shrink (`0958c7d`)
+- [x] Ph49 Inline the 1-8 byte short-key hash in `lj_str_new` (`eff5217`)
+- [x] Ph50 Const-int `%` magic fold + 3-op sign fixup (`5e9ab76`)
+- [x] Ph51 Compiled bracket classes in the pattern matcher (`c8ab398`)
+- [x] Ph52 Per-class bump chunks for fresh short strings (`0b67a4b`)
+- [x] Ph53 Upvalue-free FNEW closures + safe UCLO in traces (`0f52948`)
