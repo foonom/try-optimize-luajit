@@ -1084,7 +1084,7 @@ static size_t release_unused_segments(mstate m)
   return released;
 }
 
-static int alloc_trim(mstate m, size_t pad)
+static LJ_NOINLINE int alloc_trim(mstate m, size_t pad)
 {
   size_t released = 0;
   if (pad < MAX_REQUEST && is_initialized(m)) {
@@ -1349,6 +1349,103 @@ static LJ_NOINLINE void *lj_alloc_malloc(void *msp, size_t nsize)
   return alloc_sys(ms, nb);
 }
 
+/* Cold helper: insert a merged/freed large chunk and run release checks. */
+static LJ_NOINLINE void free_insert_large(mstate fm, mchunkptr p, size_t psize)
+{
+  tchunkptr tp = (tchunkptr)p;
+  insert_large_chunk(fm, tp, psize);
+  if (--fm->release_checks == 0)
+    release_unused_segments(fm);
+}
+
+/* Cold helper: merge with a large free next chunk and bin the result. */
+static LJ_NOINLINE void *free_forward_large(mstate fm, mchunkptr p,
+					     size_t psize, mchunkptr next)
+{
+  tchunkptr tp = (tchunkptr)next;
+  size_t nsize = chunksize(next);
+  psize += nsize;
+  unlink_large_chunk(fm, tp);
+  set_size_and_pinuse_of_free_chunk(p, psize);
+  if (p == fm->dv) {
+    fm->dvsize = psize;
+    return NULL;
+  }
+  free_insert_large(fm, p, psize);
+  return NULL;
+}
+
+/* Cold helper: consolidate forward with top/dv/free next and bin result. */
+static LJ_NOINLINE void *free_forward(mstate fm, mchunkptr p, size_t psize,
+				      mchunkptr next)
+{
+  if (!cinuse(next)) {  /* consolidate forward */
+    if (next == fm->top) {
+      size_t tsize = fm->topsize += psize;
+      fm->top = p;
+      p->head = tsize | PINUSE_BIT;
+      if (p == fm->dv) {
+	fm->dv = 0;
+	fm->dvsize = 0;
+      }
+      if (tsize > fm->trim_check)
+	alloc_trim(fm, 0);
+      return NULL;
+    } else if (next == fm->dv) {
+      size_t dsize = fm->dvsize += psize;
+      fm->dv = p;
+      set_size_and_pinuse_of_free_chunk(p, dsize);
+      return NULL;
+    } else {
+      size_t nsize = chunksize(next);
+      if (LJ_UNLIKELY(!is_small(nsize)))
+	return free_forward_large(fm, p, psize, next);
+      psize += nsize;
+      unlink_small_chunk(fm, next, nsize);
+      set_size_and_pinuse_of_free_chunk(p, psize);
+      if (p == fm->dv) {
+	fm->dvsize = psize;
+	return NULL;
+      }
+    }
+  } else {
+    set_free_with_pinuse(p, psize, next);
+  }
+
+  if (is_small(psize)) {
+    insert_small_chunk(fm, p, psize);
+  } else {
+    free_insert_large(fm, p, psize);
+  }
+  return NULL;
+}
+
+/* Cold helper: consolidate backward, then forward if needed. */
+static LJ_NOINLINE void *free_backward(mstate fm, mchunkptr p, size_t psize,
+				       mchunkptr next)
+{
+  size_t prevsize = p->prev_foot;
+  if ((prevsize & IS_DIRECT_BIT) != 0) {
+    prevsize &= ~IS_DIRECT_BIT;
+    psize += prevsize + DIRECT_FOOT_PAD;
+    CALL_MUNMAP((char *)p - prevsize, psize);
+    return NULL;
+  } else {
+    mchunkptr prev = chunk_minus_offset(p, prevsize);
+    psize += prevsize;
+    p = prev;
+    /* consolidate backward */
+    if (p != fm->dv) {
+      unlink_chunk(fm, p, prevsize);
+    } else if ((next->head & INUSE_BITS) == INUSE_BITS) {
+      fm->dvsize = psize;
+      set_free_with_pinuse(p, psize, next);
+      return NULL;
+    }
+  }
+  return free_forward(fm, p, psize, next);
+}
+
 static LJ_NOINLINE void *lj_alloc_free(void *msp, void *ptr)
 {
   if (ptr != 0) {
@@ -1356,66 +1453,20 @@ static LJ_NOINLINE void *lj_alloc_free(void *msp, void *ptr)
     mstate fm = (mstate)msp;
     size_t psize = chunksize(p);
     mchunkptr next = chunk_plus_offset(p, psize);
-    if (!pinuse(p)) {
-      size_t prevsize = p->prev_foot;
-      if ((prevsize & IS_DIRECT_BIT) != 0) {
-	prevsize &= ~IS_DIRECT_BIT;
-	psize += prevsize + DIRECT_FOOT_PAD;
-	CALL_MUNMAP((char *)p - prevsize, psize);
-	return NULL;
-      } else {
-	mchunkptr prev = chunk_minus_offset(p, prevsize);
-	psize += prevsize;
-	p = prev;
-	/* consolidate backward */
-	if (p != fm->dv) {
-	  unlink_chunk(fm, p, prevsize);
-	} else if ((next->head & INUSE_BITS) == INUSE_BITS) {
-	  fm->dvsize = psize;
-	  set_free_with_pinuse(p, psize, next);
-	  return NULL;
+    /* Fast path: both neighbours in use and a small chunk. */
+    if (LJ_LIKELY(pinuse(p))) {
+      if (LJ_LIKELY(cinuse(next))) {
+	set_free_with_pinuse(p, psize, next);
+	if (LJ_LIKELY(is_small(psize))) {
+	  insert_small_chunk(fm, p, psize);
+	} else {
+	  free_insert_large(fm, p, psize);
 	}
+	return NULL;
       }
+      return free_forward(fm, p, psize, next);
     }
-    if (!cinuse(next)) {  /* consolidate forward */
-      if (next == fm->top) {
-	size_t tsize = fm->topsize += psize;
-	fm->top = p;
-	p->head = tsize | PINUSE_BIT;
-	if (p == fm->dv) {
-	  fm->dv = 0;
-	  fm->dvsize = 0;
-	}
-	if (tsize > fm->trim_check)
-	  alloc_trim(fm, 0);
-	return NULL;
-      } else if (next == fm->dv) {
-	size_t dsize = fm->dvsize += psize;
-	fm->dv = p;
-	set_size_and_pinuse_of_free_chunk(p, dsize);
-	return NULL;
-      } else {
-	size_t nsize = chunksize(next);
-	psize += nsize;
-	unlink_chunk(fm, next, nsize);
-	set_size_and_pinuse_of_free_chunk(p, psize);
-	if (p == fm->dv) {
-	  fm->dvsize = psize;
-	  return NULL;
-	}
-      }
-    } else {
-      set_free_with_pinuse(p, psize, next);
-    }
-
-    if (is_small(psize)) {
-      insert_small_chunk(fm, p, psize);
-    } else {
-      tchunkptr tp = (tchunkptr)p;
-      insert_large_chunk(fm, tp, psize);
-      if (--fm->release_checks == 0)
-	release_unused_segments(fm);
-    }
+    return free_backward(fm, p, psize, next);
   }
   return NULL;
 }
