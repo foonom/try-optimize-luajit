@@ -151,9 +151,10 @@ static LJ_AINLINE void lj_bufx_free(lua_State *L, SBufExt *sbx)
   sbx->r = sbx->w = sbx->b = sbx->e = NULL;
 }
 
-#if LJ_HASBUFFER && LJ_HASJIT
+#if LJ_HASBUFFER
 LJ_FUNC void lj_bufx_set(SBufExt *sbx, const char *p, MSize len, GCobj *o);
-#if LJ_HASFFI
+LJ_FUNC void LJ_FASTCALL lj_bufx_setstr(SBufExt *sbx, GCstr *s);
+#if LJ_HASJIT && LJ_HASFFI
 LJ_FUNC MSize LJ_FASTCALL lj_bufx_more(SBufExt *sbx, MSize sz);
 #endif
 #endif

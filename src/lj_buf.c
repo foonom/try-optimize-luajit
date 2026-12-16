@@ -106,17 +106,48 @@ char * LJ_FASTCALL lj_buf_tmp(lua_State *L, MSize sz)
   return lj_buf_need(sb, sz);
 }
 
-#if LJ_HASBUFFER && LJ_HASJIT
+#if LJ_HASBUFFER
 void lj_bufx_set(SBufExt *sbx, const char *p, MSize len, GCobj *ref)
 {
   lua_State *L = sbufL(sbx);
-  lj_bufx_free(L, sbx);
-  lj_bufx_set_cow(L, sbx, p, len);
+  if (LJ_LIKELY(sbufiscow(sbx))) {
+    /* Already borrowed: replacing the reference needs neither a free nor a
+    ** trip through reset/init, only the new range and the GC barrier.
+    */
+    sbx->r = sbx->b = (char *)p;
+    sbx->w = sbx->e = (char *)p + len;
+  } else {
+    lj_bufx_free(L, sbx);
+    lj_bufx_set_cow(L, sbx, p, len);
+  }
   setgcref(sbx->cowref, ref);
   lj_gc_objbarrier(L, (GCudata *)sbx - 1, ref);
 }
 
-#if LJ_HASFFI
+void LJ_FASTCALL lj_bufx_setstr(SBufExt *sbx, GCstr *s)
+{
+  lua_State *L = sbufL(sbx);
+  GCobj *ref = obj2gco(s);
+  const char *p = strdata(s);
+  MSize len = s->len;
+  if (LJ_LIKELY(sbufiscow(sbx))) {
+    if (LJ_LIKELY(gcref(sbx->cowref) == ref)) {
+      /* Self-set: the string and its writable region are already anchored.
+      ** Only restore the read pointer, which skip/get may have advanced. */
+      sbx->r = sbx->b;
+      return;
+    }
+    sbx->r = sbx->b = (char *)p;
+    sbx->w = sbx->e = (char *)p + len;
+  } else {
+    lj_bufx_free(L, sbx);
+    lj_bufx_set_cow(L, sbx, p, len);
+  }
+  setgcref(sbx->cowref, ref);
+  lj_gc_objbarrier(L, (GCudata *)sbx - 1, ref);
+}
+
+#if LJ_HASJIT && LJ_HASFFI
 MSize LJ_FASTCALL lj_bufx_more(SBufExt *sbx, MSize sz)
 {
   lj_buf_more((SBuf *)sbx, sz);

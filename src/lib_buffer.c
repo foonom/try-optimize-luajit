@@ -87,28 +87,22 @@ LJLIB_CF(buffer_method_skip)		LJLIB_REC(.)
 
 LJLIB_CF(buffer_method_set)		LJLIB_REC(.)
 {
-  SBufExt *sbx = buffer_tobuf(L);
-  GCobj *ref;
-  const char *p;
-  MSize len;
+  SBufExt *sbx = buffer_tobufw(L);
 #if LJ_HASFFI
   if (tviscdata(L->base+1)) {
     CTState *cts = ctype_cts(L);
+    const char *p;
+    MSize len;
     lj_cconv_ct_tv(cts, ctype_get(cts, CTID_P_CVOID), (uint8_t *)&p,
 		   L->base+1, CCF_ARG(2));
     len = (MSize)lj_lib_checkintrange(L, 3, 0, LJ_MAX_BUF);
+    lj_bufx_set(sbx, p, len, gcV(L->base+1));
   } else
 #endif
   {
     GCstr *str = lj_lib_checkstrx(L, 2);
-    p = strdata(str);
-    len = str->len;
+    lj_bufx_setstr(sbx, str);
   }
-  lj_bufx_free(L, sbx);
-  lj_bufx_set_cow(L, sbx, p, len);
-  ref = gcV(L->base+1);
-  setgcref(sbx->cowref, ref);
-  lj_gc_objbarrier(L, buffer_toudata(sbx), ref);
   L->top = L->base+1;  /* Chain buffer object. */
   return 1;
 }
