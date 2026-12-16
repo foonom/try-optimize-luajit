@@ -12,9 +12,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph64: GC sweep prefetch + strong-table traverse split (`217730a`, part 1 `eee917f`)
 - [x] Ph65: pattern call-setup/slot caching + gsub replacement setup hoist (`8efba54`)
 - [x] Ph66: signature-indexed direct-mapped intern hit cache in `lj_str_new()` (`4faafb7`)
+- [x] Ph67: upvalue-capturing `BC_FNEW` recording + direct local-upvalue resolution (`140b4a6`)
 
 ## Queue
-- [ ] Record upvalue-capturing `BC_FNEW` (phase 53 follow-up): add a trace-safe closure-creation path for FNEW bytecodes that capture enclosing function upvalues (e.g. a runtime helper/IRCALL that allocates `GCfuncL` and links captured open/closed upvalues correctly), extending phase 53 beyond upvalue-free closures so callback-creating loops stop aborting with `NYI: bytecode FNEW` (macro `-jv` still repeats FNEW aborts and fallback traces at `esc()` line 15); test closed/open upvalue sharing, mutation visibility, loop-created callbacks and the trace/abort count.
+- (none)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
