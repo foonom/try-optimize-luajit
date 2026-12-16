@@ -662,25 +662,34 @@ typedef struct PClassSlot {
   uint8_t cbits;	/* Char-class bit mask (high bit: negated), 0: use map. */
   uint8_t src[LJ_PCLASS_MAXSRC];  /* Source bytes, for the identity check. */
   uint32_t map[8];	/* 256-bit accept set: bit c set if byte c matches. */
+  uint32_t tag;		/* Install generation: changes on every reinstall. */
 } PClassSlot;
 
 /* Cache of parsed pattern prefixes (leading captures and first item). gmatch
 ** calls pattern_prefix() for every yielded match with the same pattern, so a
-** slot caches the few pattern bytes that determine the prefix along with the
-** relative item offsets. Validation compares those source bytes directly, so
-** a recycled pattern-string address cannot produce a stale hit.
+** hash of the pattern string picks a slot directly. The pattern string object
+** is part of the key and the whole cache is dropped at the start of the GC
+** string sweep (before any dead string is recycled), so a reused address can
+** never produce a stale hit. The resolved leading class descriptor and its
+** install tag are cached alongside, so repeated calls seed MatchState.pc_memo
+** and skip bclass_slot() probing.
 */
-#define LJ_PPFX_N		4
-#define LJ_PPFX_MAXSRC		24
+#define LJ_PPFX_BITS		4
+#define LJ_PPFX_N		(1 << LJ_PPFX_BITS)
+#define LJ_PPFX_MASK		(LJ_PPFX_N - 1)
+
+#define lj_ppfx_hash(pat) \
+  (((uint32_t)(uintptr_t)(pat) * 2654435761u) >> (32 - LJ_PPFX_BITS))
 
 typedef struct PPfxSlot {
-  const char *p;	/* Pattern prefix key pointer. */
-  uint8_t span;		/* Source bytes validated (1..LJ_PPFX_MAXSRC). */
+  const char *p;	/* Pattern prefix start key pointer (past any '^'). */
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  PClassSlot *pc;	/* Resolved leading class descriptor, if any. */
+  uint32_t ptag;	/* PClassSlot install tag at resolution. */
+  uint32_t poff;	/* Offset of first consuming item from p. */
+  uint32_t eoff;	/* Offset of classend() result from p. */
   uint8_t kind;		/* PAT_NONE, PAT_LITERAL, PAT_SINGLE or PAT_FRONTIER. */
   uint8_t c;		/* Literal byte for PAT_LITERAL. */
-  uint8_t poff;		/* Offset of first consuming item from p. */
-  uint8_t eoff;		/* Offset of classend() result from p. */
-  uint8_t src[LJ_PPFX_MAXSRC];  /* Source bytes, for the identity check. */
 } PPfxSlot;
 
 /* Global state, shared by all threads of a Lua universe. */
@@ -722,10 +731,9 @@ typedef struct global_State {
   MSize strchunkbytes;		/* Bytes held in arena chunks. */
   MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
   PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
+  uint32_t pclass_gen;		/* Class-slot install generation. */
   uint8_t pclass_rr;		/* Round-robin victim once full. */
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
-  uint8_t ppfx_n;		/* Slots in use (0..LJ_PPFX_N). */
-  uint8_t ppfx_rr;		/* Round-robin victim once full. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

@@ -315,6 +315,16 @@ static LJ_AINLINE int pclass_hash(const char *p)
 	       (32 - LJ_PCLASS_BITS));
 }
 
+/* Rare generation wrap: invalidate every cached class tag and pattern prefix. */
+static LJ_NOINLINE uint32_t pclass_gen_wrap(global_State *g)
+{
+  int k;
+  for (k = 0; k < LJ_PCLASS_N; k++) g->pclass[k].tag = 0;
+  for (k = 0; k < LJ_PPFX_N; k++) g->ppfx[k].pat = NULL;
+  g->pclass_gen = 1;
+  return 1;
+}
+
 /* Install the class item at p into slot `slot' (the first empty slot in its
 ** probe chain) or, when slot < 0 (the table is full), into the round-robin
 ** victim slot.
@@ -355,6 +365,9 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p,
     else
       bclass_compile(pc->map, p, ec);
   }
+  pc->tag = ++g->pclass_gen;
+  if (LJ_UNLIKELY(pc->tag == 0))
+    pc->tag = pclass_gen_wrap(g);
   return pc;
 }
 
@@ -585,6 +598,8 @@ static LJ_NOINLINE ptrdiff_t bclass_max_expand(MatchState *ms, PClassSlot *pc,
 typedef struct PatternPrefix {
   const char *p;	/* Start of the first consuming item. */
   const char *ep;	/* End of that item (points at quantifier or next item). */
+  PClassSlot *pc;	/* Cached leading class descriptor (validated by tag). */
+  uint32_t ptag;	/* PClassSlot install tag for pc. */
   int c;		/* Literal byte for PAT_LITERAL. */
   int kind;		/* PAT_NONE, PAT_LITERAL, PAT_SINGLE or PAT_FRONTIER. */
 } PatternPrefix;
@@ -594,13 +609,12 @@ typedef struct PatternPrefix {
 #define PAT_SINGLE	2
 #define PAT_FRONTIER	3
 
-/* Parse the prefix of a pattern and record how many leading pattern bytes
-** determine the result (the NUL terminator is included when read).
+/* Parse the prefix of a pattern and record how far the first consuming item
+** is from the pattern start.
 */
 static void pattern_prefix_parse(MatchState *ms, const char *p,
-				 PatternPrefix *pp, MSize *pspan)
+				 PatternPrefix *pp)
 {
-  const char *start = p;
   pp->kind = PAT_NONE;
   pp->p = p;
   pp->ep = p;
@@ -611,10 +625,8 @@ static void pattern_prefix_parse(MatchState *ms, const char *p,
     else
       p++;
   }
-  if (*p == '\0' || *p == ')' || *p == '$') {
-    *pspan = (MSize)(p - start) + 1;
+  if (*p == '\0' || *p == ')' || *p == '$')
     return;
-  }
   if (*p == L_ESC && *(p+1) == 'f' && *(p+2) == '[') {
     /* A `%f' frontier consumes no input and takes no quantifier, so a match
     ** can only start where the frontier holds; the class end is parsed once
@@ -622,17 +634,13 @@ static void pattern_prefix_parse(MatchState *ms, const char *p,
     pp->p = p;
     pp->ep = classend(ms, p+2);
     pp->kind = PAT_FRONTIER;
-    *pspan = (MSize)(pp->ep - start) + 1;
     return;
   }
   if (*p == L_ESC && (*(p+1) == 'b' || *(p+1) == 'f' ||
-		      lj_char_isdigit(uchar(*(p+1))))) {
-    *pspan = (MSize)(p - start) + 2;
+		      lj_char_isdigit(uchar(*(p+1)))))
     return;  /* Balanced match, frontier and backreferences are special. */
-  }
   pp->p = p;
   pp->ep = classend(ms, p);
-  *pspan = (MSize)(pp->ep - start) + 1;  /* Includes quantifier/next byte. */
   switch (*(pp->ep)) {
   case '?': case '*': case '-':
     return;  /* Item may match empty: any start position is possible. */
@@ -649,64 +657,34 @@ static void pattern_prefix_parse(MatchState *ms, const char *p,
   }
 }
 
-/* Look up a cached prefix. avail is the number of readable pattern bytes
-** including the trailing NUL; the slot's source bytes are compared so a
-** reused pattern address cannot return a stale prefix.
+/* Parse a prefix on a cache miss and resolve its leading class descriptor.
+** Kept out of line so the hot hit path stays small in every caller.
 */
-static LJ_AINLINE int ppfx_load(global_State *g, const char *p, MSize avail,
-				PatternPrefix *pp)
-{
-  int i, n = g->ppfx_n;
-  const uint8_t *s = (const uint8_t *)p;
-  for (i = 0; i < n; i++) {
-    PPfxSlot *ps = &g->ppfx[i];
-    if (ps->p == p && ps->span <= avail) {
-      unsigned j;
-      for (j = 0; j < ps->span; j++)
-	if (ps->src[j] != s[j]) break;
-      if (j == ps->span) {
-	pp->kind = ps->kind;
-	pp->c = ps->c;
-	pp->p = p + ps->poff;
-	pp->ep = p + ps->eoff;
-	return 1;
-      }
-    }
-  }
-  return 0;
-}
+static LJ_NOINLINE void pattern_prefix_load(MatchState *ms, GCstr *pat,
+					    const char *p, PatternPrefix *pp,
+					    PPfxSlot *ps);
 
-static LJ_NOINLINE void ppfx_install(global_State *g, const char *p,
-				     const PatternPrefix *pp, MSize span)
-{
-  int n = g->ppfx_n;
-  PPfxSlot *ps;
-  if (n < LJ_PPFX_N) {
-    ps = &g->ppfx[n];
-    g->ppfx_n = (uint8_t)(n + 1);
-  } else {
-    ps = &g->ppfx[g->ppfx_rr];
-    g->ppfx_rr = (uint8_t)((g->ppfx_rr + 1) & (LJ_PPFX_N - 1));
-  }
-  ps->p = p;
-  ps->span = (uint8_t)span;
-  ps->kind = (uint8_t)pp->kind;
-  ps->c = (uint8_t)pp->c;
-  ps->poff = (uint8_t)(pp->p - p);
-  ps->eoff = (uint8_t)(pp->ep - p);
-  memcpy(ps->src, p, span);
-}
-
-static LJ_AINLINE void pattern_prefix(MatchState *ms, const char *p,
-				      MSize avail, PatternPrefix *pp)
+/* Look up or install the prefix for the pattern string pat at p. The slot is
+** hash-indexed by the pattern string object, and the string sweep drops the
+** whole cache before recycling a string, so no per-call source byte
+** validation is needed. The leading class descriptor is resolved once and
+** cached with its install tag.
+*/
+static LJ_AINLINE void pattern_prefix(MatchState *ms, GCstr *pat,
+				      const char *p, PatternPrefix *pp)
 {
   global_State *g = G(ms->L);
-  MSize span;
-  if (ppfx_load(g, p, avail, pp))
-    return;
-  pattern_prefix_parse(ms, p, pp, &span);
-  if (span <= LJ_PPFX_MAXSRC)
-    ppfx_install(g, p, pp, span);
+  PPfxSlot *ps = &g->ppfx[lj_ppfx_hash(pat) & LJ_PPFX_MASK];
+  if (LJ_LIKELY(ps->pat == pat && ps->p == p)) {
+    pp->kind = ps->kind;
+    pp->c = ps->c;
+    pp->p = p + ps->poff;
+    pp->ep = p + ps->eoff;
+    pp->pc = ps->pc;
+    pp->ptag = ps->ptag;
+  } else {
+    pattern_prefix_load(ms, pat, p, pp, ps);
+  }
 }
 
 /* Return the next position at or after s where the leading pattern item can
@@ -720,6 +698,8 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
     return (const char *)memchr(s, pp->c, (size_t)(e-s));
   } else if (pp->kind == PAT_SINGLE) {
     if (pp->p[0] == '[' || pp->p[0] == L_ESC) {
+      if (pp->pc != NULL && pp->pc->tag == pp->ptag)
+	ms->pc_memo = pp->pc;  /* Validated by install tag; skips probing. */
       return bclass_find_start(ms, pp->p, pp->ep, s);
     } else {
       while (s < e && !singlematch(ms, s, uchar(*s), pp->p, pp->ep))
@@ -727,6 +707,8 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
     }
     return s < e ? s : NULL;
   } else if (pp->kind == PAT_FRONTIER) {
+    if (pp->pc != NULL && pp->pc->tag == pp->ptag)
+      ms->pc_memo = pp->pc;
     return bclass_frontier_find(ms, pp->p + 2, s);
   }
   return s;
@@ -913,6 +895,38 @@ static LJ_NOINLINE int bclass_frontier(MatchState *ms, const char *s,
     return 0;
   *pep = pc->ep;
   return 1;
+}
+
+static LJ_NOINLINE void pattern_prefix_load(MatchState *ms, GCstr *pat,
+					    const char *p, PatternPrefix *pp,
+					    PPfxSlot *ps)
+{
+  pp->pc = NULL;
+  pp->ptag = 0;
+  pattern_prefix_parse(ms, p, pp);
+  if (pp->kind == PAT_SINGLE) {
+    if (pp->p[0] == '[' || pp->p[0] == L_ESC) {
+      PClassSlot *pc = bclass_slot(ms, pp->p);
+      if (LJ_LIKELY(pc != NULL)) {
+	pp->pc = pc;
+	pp->ptag = pc->tag;
+      }
+    }
+  } else if (pp->kind == PAT_FRONTIER) {
+    PClassSlot *pc = bclass_slot(ms, pp->p + 2);
+    if (LJ_LIKELY(pc != NULL)) {
+      pp->pc = pc;
+      pp->ptag = pc->tag;
+    }
+  }
+  ps->pat = pat;
+  ps->p = p;
+  ps->kind = (uint8_t)pp->kind;
+  ps->c = (uint8_t)pp->c;
+  ps->poff = (uint32_t)(pp->p - p);
+  ps->eoff = (uint32_t)(pp->ep - p);
+  ps->pc = pp->pc;
+  ps->ptag = pp->ptag;
 }
 
 static const char *match(MatchState *ms, const char *s, const char *p)
@@ -1153,7 +1167,7 @@ static int str_find_aux(lua_State *L, int find)
     ms.pc_memo = NULL;
     ms.src_init = strdata(s);
     ms.src_end = strdata(s) + s->len;
-    pattern_prefix(&ms, pstr, p->len - (MSize)(pstr - strdata(p)) + 1, &pp);
+    pattern_prefix(&ms, p, pstr, &pp);
     for (;;) {  /* Loop through string and try to match the pattern. */
       const char *q;
       if (!anchor) {
@@ -1203,7 +1217,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
   ms.pc_memo = NULL;
   ms.src_init = s;
   ms.src_end = s + str->len;
-  pattern_prefix(&ms, p, pat->len + 1, &pp);
+  pattern_prefix(&ms, pat, p, &pp);
   for (; src <= ms.src_end; src++) {
     const char *e;
     src = pattern_find_start(&ms, &pp, src);
@@ -1324,7 +1338,7 @@ LJLIB_CF(string_gsub)
   ms.pc_memo = NULL;
   ms.src_init = src;
   ms.src_end = src+srcl;
-  pattern_prefix(&ms, p, (MSize)plen + 1, &pp);
+  pattern_prefix(&ms, strV(L->base+1), p, &pp);
   while (n < max_s) {
     const char *e;
     if (!anchor) {

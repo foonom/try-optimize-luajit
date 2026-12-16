@@ -402,6 +402,15 @@ static const GCFreeFunc gc_freefunc[] = {
 /* Full sweep of a GC list. */
 #define gc_fullsweep(g, p)	gc_sweep(g, (p), ~(uint32_t)0)
 
+/* Drop cached pattern prefixes before the string sweep can recycle a string
+** object and let a later allocation reuse its address. Called once per cycle.
+*/
+static LJ_AINLINE void gc_ppfx_clear(global_State *g)
+{
+  int i;
+  for (i = 0; i < LJ_PPFX_N; i++) g->ppfx[i].pat = NULL;
+}
+
 /* Partial sweep of a GC list. */
 static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 {
@@ -683,6 +692,7 @@ static size_t gc_onestep(lua_State *L)
     atomic(g, L);
     g->gc.state = GCSsweepstring;  /* Start of sweep phase. */
     g->gc.sweepstr = 0;
+    gc_ppfx_clear(g);  /* Pattern strings may be recycled by this sweep. */
     return 0;
   case GCSsweepstring: {
     GCSize old = g->gc.total;
@@ -877,6 +887,7 @@ void lj_gc_fullgc(lua_State *L)
     setgcrefnull(g->gc.weak);
     g->gc.state = GCSsweepstring;  /* Fast forward to the sweep phase. */
     g->gc.sweepstr = 0;
+    gc_ppfx_clear(g);  /* Pattern strings may be recycled by this sweep. */
   }
   while (g->gc.state == GCSsweepstring || g->gc.state == GCSsweep)
     gc_onestep(L);  /* Finish sweep. */
