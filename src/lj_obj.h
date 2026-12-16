@@ -655,6 +655,7 @@ typedef struct StrInternState {
 
 typedef struct PClassSlot {
   const char *p;	/* Start of the class in the pattern (NULL: empty). */
+  const char *ep;	/* One past the closing ']' (classend result). */
   uint8_t len;		/* Class source length, '[' through the closing ']'. */
   uint8_t src[LJ_PCLASS_MAXSRC];  /* Source bytes, for the identity check. */
   uint32_t map[8];	/* 256-bit accept set: bit c set if byte c matches. */
