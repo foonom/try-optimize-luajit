@@ -1,19 +1,20 @@
 -- Regression: medium-length key interning (src/lj_str.c).
 --
--- Keys of 13..32 bytes now hash through an inlined copy of the sparse ARX body
--- (hash_medium(), reached from hash_sparse()), while 9..12 byte keys and keys
--- above 32 bytes keep the out-of-line call. The load-time compare in
--- lj_str_new() covers 8..16 bytes with two overlapping 64-bit loads instead of
--- a memcmp() call. The inlined body must keep the exact hash values the
--- out-of-line body produced: lj_str_resize() reinserts every interned string
--- by hash, so a mismatch would strand entries or split equal strings into two
--- GCstr objects.
+-- Every key longer than 8 bytes now hashes through hash_sparse_body(), the
+-- sparse ARX body inlined into hash_sparse() (and from there into
+-- lj_str_new()/lj_str_resize()/lj_str_rehash_chain()); the separate 9..12 byte
+-- and >32 byte out-of-line call paths are gone. The hash values must stay the
+-- ones upstream's sparse hash produced: lj_str_resize() reinserts every
+-- interned string by hash, so a mismatch would strand entries or split equal
+-- strings into two GCstr objects.
 --
--- The test builds every length around the 12/13, 16/17 and 32/33 boundaries
--- from a caller buffer that is not a GC string, mutates every byte position,
--- interns formatted-number keys (the common 13..18 byte temporary), churns
--- enough medium keys to grow and sweep the intern table, and compares JIT with
--- interpreter results.
+-- The load-time compare covers every length up to 32 bytes without a memcmp()
+-- call: two 64-bit loads for 8..16 bytes, a third for 17..24 and a fourth for
+-- 25..32. The test builds every length around the 8/9, 12/13, 16/17, 24/25
+-- and 32/33 boundaries from a caller buffer that is not a GC string, mutates
+-- every byte position, interns formatted-number keys (the common 13..18 byte
+-- temporary), churns enough medium keys to grow and sweep the intern table, and
+-- compares JIT with interpreter results.
 
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
@@ -54,10 +55,10 @@ local function check_bytes(s, len, seed, what)
   h.eq(sub(s, len + 1), "", what .. ": zero tail")
 end
 
--- 1. Every length 0..40 crosses the medium hash band (13..32), the 8..16
--- compare band and the out-of-line tail. cdata and Lua construction must
--- intern to one object, and repeated construction must not accumulate
--- duplicates.
+-- 1. Every length 0..40 crosses the short/ARX hash boundary (8/9), the 16 and
+-- 32 byte compare boundaries and the memcmp tail (33+). cdata and Lua
+-- construction must intern to one object, and repeated construction must not
+-- accumulate duplicates.
 local model = {}
 for len = 0, 40 do
   model[len] = make(len, len + 5)
@@ -77,10 +78,11 @@ for len = 0, 40 do
   h.eq(t[model[len]], 16, "repeated intern hits one key at len " .. len)
 end
 
--- 2. Flip every byte position around the 8/13/16/17/32/33 path boundaries.
+-- 2. Flip every byte position around the 8/9, 12/13, 16/17, 24/25 and
+-- 32/33 path boundaries.
 -- A hash that ignored a byte, or a compare that skipped the overlap, would
 -- make a mutated key compare equal to the original.
-local lengths = { 9, 12, 13, 15, 16, 17, 20, 24, 31, 32, 33 }
+local lengths = { 8, 9, 12, 13, 15, 16, 17, 20, 24, 25, 31, 32, 33, 40 }
 local keys = {}
 for _, len in ipairs(lengths) do
   local s = model[len]
@@ -117,7 +119,7 @@ for _, len in ipairs({ 13, 14, 15, 16, 17, 18, 24, 32 }) do
        "formatted key matches cdata-style copy at len " .. len)
 end
 
--- 4. Churn tens of thousands of unique 13..32 byte keys, growing the intern
+-- 4. Churn tens of thousands of unique 9..40 byte keys, growing the intern
 -- table by several doublings, then drop them and collect (sweeping and maybe
 -- shrinking the table) before a second batch. lj_str_resize() reinserts keys
 -- from their stored hash; the retained model strings must still be found as
@@ -125,7 +127,7 @@ end
 local function churn(base, n)
   local t = {}
   for i = 1, n do
-    local len = 13 + (i % 20)          -- 13..32 bytes: inlined ARX hash
+    local len = 9 + (i % 32)           -- 9..40 bytes: inlined ARX hash
     local k = format("%0" .. len .. "d", base + i)
     h.eq(#k, len, "churn key length")
     t[k] = i
@@ -135,7 +137,7 @@ end
 
 local live = churn(100000, 30000)
 for i = 1, 64 do
-  local len = 13 + (i % 20)
+  local len = 9 + (i % 32)
   local k = format("%0" .. len .. "d", 100000 + i)
   h.eq(live[k], i, "churn key survives intern-table growth")
   h.eq(keys[k], nil, "churn key is separate from the model set")
@@ -158,7 +160,7 @@ for _, len in ipairs(lengths) do
        "identity after second sweep at " .. len)
 end
 
--- 5. Repeatedly interning equal 13..33 byte content must not allocate a new
+-- 5. Repeatedly interning equal 9..40 byte content must not allocate a new
 -- GC object. With GC stopped, a hash or 64-bit compare that returns false for
 -- equal strings would grow the heap by a string object per call. Interns are
 -- produced as a partial slice of a longer string, which allocates a fresh
@@ -183,7 +185,7 @@ local function intern_alloc(len, n)
       :format(len, before, after))
   return #s
 end
-for _, len in ipairs({ 13, 16, 18, 24, 32, 33 }) do
+for _, len in ipairs({ 9, 12, 13, 16, 18, 24, 32, 33, 40 }) do
   h.eq(intern_alloc(len, 20000), len, "interned length " .. len)
 end
 
@@ -194,7 +196,7 @@ local function hash_work(n)
   local t = {}
   local acc = 0
   for i = 1, n do
-    local len = 8 + (i % 26)            -- 8..33: both hash paths
+    local len = 8 + (i % 33)            -- 8..40: both hash paths
     local k = from_cdata(len, len + 5)
     t[k] = (t[k] or 0) + 1
     acc = acc + #k

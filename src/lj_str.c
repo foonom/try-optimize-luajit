@@ -117,17 +117,17 @@ static LJ_AINLINE StrHash hash_short(uint64_t seed, const char *str, MSize len)
   return h;
 }
 
-/* Inline the sparse ARX body for 13..32 byte keys. The hash values are exactly
-** the ones hash_sparse_slow() produces, so bucket placement, chain order and
-** secondary-hash decisions do not change at all; the common formatted-number,
-** date/hex and short-identifier temporaries only stop paying the out-of-line
-** call. The four unaligned 32-bit reads are cheaper inlined than a call plus
-** the same reads, while 9..12 byte keys keep the call: inlining that extra
-** 4-byte-load copy grows lj_str_new() enough to lose more on the tight
-** string.upper/lower intern loop than it gains on hash-heavy loops.
+/* The sparse ARX body for every key longer than eight bytes. Its four
+** unaligned 32-bit reads are independent of the length, so it is constant time
+** and a 9-byte and a 10 KB key cost the same. Inlining it into
+** lj_str_new()/lj_str_resize()/lj_str_rehash_chain() removes the per-intern
+** call for the common formatted-number, date/hex, identifier and longer
+** concatenation temporaries. The hash values are exactly the ones upstream's
+** out-of-line sparse hash produces, so bucket placement, chain order and
+** secondary-hash decisions never change; only the call structure does.
 */
-static LJ_AINLINE StrHash hash_medium(uint64_t seed, const char *str,
-				      MSize len)
+static LJ_AINLINE StrHash hash_sparse_body(uint64_t seed, const char *str,
+					   MSize len)
 {
   /* Constants taken from lookup3 hash by Bob Jenkins. Caveat: unaligned
   ** access!
@@ -144,29 +144,17 @@ static LJ_AINLINE StrHash hash_medium(uint64_t seed, const char *str,
   return h;
 }
 
-/* Keyed sparse ARX string hash, out of line. Same constants and mixing as
-** hash_medium(); used for the 9..12 byte band and for keys longer than
-** 32 bytes so the inlined copy stays small.
-*/
-static LJ_NOINLINE StrHash hash_sparse_slow(uint64_t seed, const char *str,
-					    MSize len)
-{
-  return hash_medium(seed, str, len);
-}
-
-/* Keyed sparse ARX string hash. Constant time. The short- and medium-key cases
-** are inlined into lj_str_new()/lj_str_resize()/lj_str_rehash_chain(), which is
-** where the per-intern call to the old out-of-line function came from. Keys
-** longer than 32 bytes take the out-of-line path.
+/* Keyed sparse ARX string hash. Constant time for any length. Both cases are
+** inlined into lj_str_new()/lj_str_resize()/lj_str_rehash_chain(), where the
+** per-intern call to the old out-of-line function came from. The short-key
+** test also rejects length 0.
 */
 static LJ_AINLINE StrHash hash_sparse(uint64_t seed, const char *str,
 				      MSize len)
 {
   if (LJ_LIKELY(len - 1 < 8))  /* Fast path for interned 1..8 byte keys. */
     return hash_short(seed, str, len);
-  if (LJ_LIKELY((MSize)(len - 13) <= 19))  /* 13..32: inline the ARX body. */
-    return hash_medium(seed, str, len);
-  return hash_sparse_slow(seed, str, len);
+  return hash_sparse_body(seed, str, len);
 }
 
 #if LUAJIT_SECURITY_STRHASH
@@ -571,16 +559,24 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   return s;  /* Return newly interned string. */
 }
 
-/* Compare two short strings of equal length (<= 16 bytes) without a libc
+/* Compare two short strings of equal length (<= 32 bytes) without a libc
 ** call. For 8..16 bytes two overlapping 64-bit loads (first and last eight)
-** cover the whole string; shorter strings use 32/16/8-bit loads. No load reads
-** past either end, so this is also safe for non-interned input buffers.
+** cover the whole string; 17..24 bytes add the second eight and 25..32 bytes
+** the third, while the last eight always covers the tail. Shorter strings use
+** 32/16/8-bit loads. No load reads past either end, so this is also safe for
+** non-interned input buffers.
 */
 static LJ_AINLINE int str_streq_short(const char *a, const char *b, MSize len)
 {
   if (LJ_LIKELY(len >= 8)) {
-    return lj_getu64(a) == lj_getu64(b) &&
-	   lj_getu64(a+len-8) == lj_getu64(b+len-8);
+    int eq = lj_getu64(a) == lj_getu64(b) &&
+	     lj_getu64(a+len-8) == lj_getu64(b+len-8);
+    if (len <= 16)
+      return eq;
+    eq = eq && lj_getu64(a+8) == lj_getu64(b+8);
+    if (len <= 24)
+      return eq;
+    return eq && lj_getu64(a+16) == lj_getu64(b+16);
   } else if (len >= 4) {
     MSize n = len - 4;
     return lj_getu32(a) == lj_getu32(b) &&
@@ -614,7 +610,7 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
     while (o != NULL) {
       GCstr *sx = gco2str(o);
       if (sx->hash == hash && sx->len == len) {
-	if ((len <= 16 ? str_streq_short(str, strdata(sx), len) :
+	if ((len <= 32 ? str_streq_short(str, strdata(sx), len) :
 			 memcmp(str, strdata(sx), len) == 0)) {
 	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
 	  return sx;  /* Return existing string. */
