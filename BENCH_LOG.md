@@ -10959,3 +10959,98 @@ Previously rejected or completed areas (number-formatting fast paths, string
 pool/shrink budgets, pattern-prefix scans, existing ph51 bracket classes, bump
 chunks, FNEW/UCLO recording, internalized `table.sort`, and sort/buffer micro
 tweaks already listed in the `Avoid` line) were excluded from the queue.
+
+## Phase 58: cached pattern prefixes and inlined capture stack checks (2026-12-16)
+
+The `gmatch_aux` setup item was the next queued pattern hotspot: every yielded
+match rebuilt a `MatchState`/`PatternPrefix` and called `pattern_prefix()`,
+which re-scanned leading captures and re-ran `classend()` for the same pattern
+string, while `push_captures()` always called the out-of-line
+`luaL_checkstack()` even when the current C frame already had room for its
+captures. The macro profile attributed 4.00% self time / 9.36M calls to
+`gmatch_aux`; the suite profile showed 1.39M `pattern_prefix` calls.
+
+Three changes in `src/lib_string.c` and `src/lj_obj.h`, all behavior-preserving:
+
+1. `global_State` keeps four parsed-prefix slots (`PPfxSlot`, round-robin
+   eviction). Each slot stores the pattern pointer, the decisive source-byte
+   span (up to 24 bytes, including the byte after the first item or the
+   trailing NUL), the parsed `PatternPrefix` kind/byte and relative `p`/`ep`
+   offsets. A lookup requires the same pointer **and** compares the source
+   bytes against the current pattern within the caller-supplied readable
+   length (`str->len + 1`, including the NUL), so an interned string address
+   recycled by GC cannot return a stale prefix. `gmatch_aux`, `str_find_aux`
+   and `gsub` supply the pattern length after any leading anchor; malformed
+   patterns still reach the parser and raise the same errors.
+2. `pattern_find_start()` handles the `PAT_SINGLE` `%class` prefix by calling
+   `match_class(c, p[1])` directly in its scan loop, without the per-byte
+   out-of-line `singlematch()` dispatch (literal, `[class]`, `%b`/`%f`/
+   backreference and empty-capable quantifier paths are unchanged).
+3. `push_captures()` is now `LJ_AINLINE` and checks the same conditions as
+   `lua_checkstack()` (capture count, `top - base + nlevels` against
+   `LUAI_MAXCSTACK`, and remaining `maxstack - top` space) before pushing.
+   Only the error/grow case falls back to `luaL_checkstack()`, which keeps the
+   exact stack growth and "too many captures" behavior. `str_find_aux`,
+   `gsub` and `gmatch_aux` no longer make the C call on the common path.
+
+### Same-runner A/B
+
+Targeted `bench/run_bench.sh pattern.lua`, five interleaved `RUNS=5` reports
+per build under `taskset -c 2` (alternating build order), base `f60dd07` vs
+phase 58; each cell is the median of that build's five report medians and the
+paired columns are the five matched report pairs. All checksums are identical
+(1200000 / 1011850 / 432700):
+
+| Benchmark | base (`f60dd07`) | phase 58 | median delta | paired mean | paired range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| pattern/gmatch | 9.378 ms | 9.054 ms | **-3.45%** | -3.79% | -5.69% .. -0.45% |
+| pattern/gsub | 7.708 ms | 7.709 ms | +0.01% | -0.31% | -3.02% .. +3.40% |
+| pattern/match | 6.686 ms | 6.545 ms | **-2.11%** | -1.98% | -4.87% .. +0.90% |
+
+Full suite, five interleaved `RUNS=5` reports per build (103 benchmarks, 24
+files), all 103 checksums identical in all 10 reports and all 24 per-file
+`-jv` trace counts identical in all five rounds (0 aborts on both builds):
+
+| Metric | base (`f60dd07`) | phase 58 | delta |
+| --- | ---: | ---: | ---: |
+| geometric mean | | | **+0.416%** (phase 58 / base) |
+| total of the 103 medians | 1384.622 ms | 1391.192 ms | +0.474% |
+| rows faster | | 45/103 | |
+| within ±1% / ±2% | | 49/103, 78/103 | |
+
+The suite is neutral within the known layout-sensitive spread of these small
+rows: the three pattern rows all move the right way (`pattern/gmatch`
+9.439 -> 9.177 ms **-2.78%**, `pattern/match` 6.733 -> 6.589 ms **-2.14%**,
+`pattern/gsub` 7.782 -> 7.673 ms **-1.40%**), while unrelated rows drift both
+ways (`math/random` +8.5%, `algorithms/sieve` +5.6% against `strops/upper`
+-2.9%, `table/concat_sepnum` -2.6%); no non-pattern code path was changed.
+The per-round geomeans were +0.40%, +0.56%, +1.33%, +0.56% and -1.14%.
+
+### Deterministic checks and the regression file
+
+* `test/regression/tests/test_pattern_prefix_cache.lua` adds 498 assertions
+  and passes on both `f60dd07` and phase 58: repeated cached/evicted prefixes
+  across 12 pattern forms (leading captures, position captures, literal and
+  `%class` and bracket prefixes, `%b`/`%f`/backreference, empty-capable
+  quantifiers), 16 live patterns against 4 slots, 200 fresh patterns with GC
+  stress to exercise address recycling, malformed-pattern errors
+  (`[abc`, trailing `%`, unfinished capture), 16-capture `find`/`match`/`gmatch`
+  values, and JIT/interpreter parity on a traced scan loop with an independent
+  byte-count model.
+* `-jv` on a 20-round pattern script is byte-identical in stdout/stderr on both
+  builds; `-jdump=i` is identical over 167 lines after masking addresses and
+  the per-process hash-table node slots (`@N`, which also vary between two
+  base runs because of the string-hash seed).
+* A 3,000-case differential pattern fuzz (find/match/gsub/gmatch plus
+  malformed patterns) produces the identical output/checksum hash `98909854`
+  on both builds in default JIT mode and under `-joff`.
+* Memory stays flat: a 2,000-round pattern-creation/gmatch churn script reports
+  the same 3.8 KB `collectgarbage("count")` delta on both builds (44.7 ->
+  48.5 KB vs 44.9 -> 48.6 KB); max RSS over three runs overlaps
+  (2540-2660 KB base, 2536-2676 KB phase 58).
+* A `LUA_USE_ASSERT` build passes the new 498-assertion regression file under
+  the JIT; under `-joff`, `bench/pattern.lua` and the differential fuzz report
+  identical checksums.
+* Final `./check.sh` exits 0: **62 regression files** (including the new file),
+  the unit suite, and the vendored external corpus at 505/508 (3 allowlisted
+  2016-era expectations).
