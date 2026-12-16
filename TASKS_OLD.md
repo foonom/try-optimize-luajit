@@ -184,3 +184,6 @@ are in the matching `BENCH_LOG.md` phase section.
 - [x] Ph57 Inline dead-string recycling in the GC string sweep (`08ff0b8`)
 - [x] Ph58 Cache parsed pattern prefixes + inline capture stack check (`7d345f9`)
 - [x] Ph59 COW/self-set fast paths in `buffer:set` (`9ae0ee2`)
+
+## Archived `src/` optimization index (Ph60)
+- [x] Ph60 Per-table `#t` border hint in `GCtab` (`78b09fd`)
