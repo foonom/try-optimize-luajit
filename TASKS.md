@@ -9,14 +9,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph68: reuse probed main hash node in table insertion (`984ad63`)
 - [x] Ph69: digit-group reverse decimal writers in `lj_strfmt.c` (`929a880`)
 - [x] Ph70: next-group GC string-sweep head prefetch + unchanged-head store skip (`05f20a8`)
+- [x] Ph71: primary-only string intern chain walk gated on `g->str.second` (`42bd9e8`)
 
 ## Queue
-- [ ] String intern miss: guard the secondary-hash low-bit test on the existing
-  `g->str.second` flag and split out a primary-only chain walk when it is
-  clear, so the common lookup never branches on the loaded bucket pointer's
-  marker (`lj_str.c:621`, 45% of `lj_str_new` samples, 14.8% of macro samples;
-  chain-next load 8.3%). Must preserve `LJ_STR_MAXCOLL`, rehash-chain marking
-  and resize `newsecond`; add a secondary-chain + resize regression test.
 - [ ] Allocator free: add a small-chunk fast path in `lj_alloc_free()` for the
   common both-neighbours-in-use case (`pinuse(p) && cinuse(next)`, not top/dv)
   straight into `insert_small_chunk()`, with the backward/forward consolidation
