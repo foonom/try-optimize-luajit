@@ -38,6 +38,32 @@ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
 #define STR_ARENA		0x80
 #define STR_CACHED		0x02
 
+/* Cheap content signature for the direct-mapped intern hit cache. It selects
+** the cache slot and acts as a prefilter; a hit is still verified by a length
+** and full payload compare. Keeping it independent of the seeded hash lets a
+** cache hit skip hash_sparse() entirely. For short keys it uses the same
+** loads as hash_short(), so a miss can reuse them.
+*/
+static LJ_AINLINE uint32_t str_hit_sig(const char *str, MSize len)
+{
+  uint32_t lo, hi;
+  if (LJ_LIKELY(len >= 4)) {  /* Caveat: unaligned access! */
+    lo = lj_getu32(str);
+    hi = lj_getu32(str+len-4);
+  } else if (len) {
+    lo = (uint32_t)*(const uint8_t *)str |
+	 ((uint32_t)*(const uint8_t *)(str+len-1) << 8) |
+	 ((uint32_t)len << 16);
+    hi = *(const uint8_t *)(str+(len>>1));
+  } else {
+    lo = hi = 0;
+  }
+  return (uint32_t)len ^ lo ^ lj_rol(hi, 16);
+}
+
+#define lj_str_hit_index(sig) \
+  (((sig) * 2654435761u) >> (32 - LJ_STRHIT_BITS))
+
 /* Free a dead string and recycle its block through the size-class pool.
 ** Kept inline since the GC sweeps whole hash chains: an out-of-line call per
 ** dead string refetches the global state and the pool bookkeeping for every
@@ -50,11 +76,10 @@ static LJ_AINLINE void lj_str_recycle(global_State *g, GCstr *s)
   MSize size = lj_str_size(s->len);
   MSize cls = size >> 2;
   if (s->hashalg & STR_CACHED) {  /* Drop cached entry before reusing block. */
-    StrHitSlot *hs = &g->strhit[s->hash & LJ_STRHIT_MASK];
-    if (hs->s == s) {
-      hs->s = NULL;
-      hs->key = 0;
-    }
+    uint32_t sig = str_hit_sig(strdata(s), s->len);
+    GCstr **hs = &g->strhit[lj_str_hit_index(sig)];
+    if (*hs == s)
+      *hs = NULL;
   }
   g->str.num--;
   if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {

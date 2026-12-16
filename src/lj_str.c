@@ -93,9 +93,22 @@ int lj_str_haspattern(GCstr *s)
 ** lengths stay at the same 1.0-1.1 for the short-key workloads. The one
 ** compare in hash_sparse() against the 1..8 range also rejects length 0.
 */
+static LJ_AINLINE StrHash hash_short_words(uint64_t seed, uint32_t lo,
+					   uint32_t hi)
+{
+  uint32_t h, g;
+  h = (lo ^ (uint32_t)seed) * 0x9e3779b1u;
+  g = (hi ^ (uint32_t)(seed >> 32)) * 0x85ebca6bu;
+  h ^= g;
+  h ^= h >> 15;
+  h *= 0xc2b2ae35u;
+  h ^= h >> 13;
+  return h;
+}
+
 static LJ_AINLINE StrHash hash_short(uint64_t seed, const char *str, MSize len)
 {
-  uint32_t lo, hi, h, g;
+  uint32_t lo, hi;
   if (LJ_LIKELY(len >= 4)) {  /* Caveat: unaligned access! */
     lo = lj_getu32(str);
     hi = lj_getu32(str+len-4);
@@ -105,13 +118,7 @@ static LJ_AINLINE StrHash hash_short(uint64_t seed, const char *str, MSize len)
 	 ((uint32_t)len << 16);
     hi = *(const uint8_t *)(str+(len>>1));
   }
-  h = (lo ^ (uint32_t)seed) * 0x9e3779b1u;
-  g = (hi ^ (uint32_t)(seed >> 32)) * 0x85ebca6bu;
-  h ^= g;
-  h ^= h >> 15;
-  h *= 0xc2b2ae35u;
-  h ^= h >> 13;
-  return h;
+  return hash_short_words(seed, lo, hi);
 }
 
 /* The sparse ARX body for every key longer than eight bytes. Its four
@@ -123,15 +130,15 @@ static LJ_AINLINE StrHash hash_short(uint64_t seed, const char *str, MSize len)
 ** out-of-line sparse hash produces, so bucket placement, chain order and
 ** secondary-hash decisions never change; only the call structure does.
 */
-static LJ_AINLINE StrHash hash_sparse_body(uint64_t seed, const char *str,
-					   MSize len)
+static LJ_AINLINE StrHash hash_sparse_words(uint64_t seed, const char *str,
+					    MSize len, uint32_t lo,
+					    uint32_t hi)
 {
   /* Constants taken from lookup3 hash by Bob Jenkins. Caveat: unaligned
   ** access!
   */
-  StrHash a, b, h = len ^ (StrHash)seed;
-  a = lj_getu32(str);
-  h ^= lj_getu32(str+len-4);
+  StrHash a = lo, b, h = len ^ (StrHash)seed;
+  h ^= hi;
   b = lj_getu32(str+(len>>1)-2);
   h ^= b; h -= lj_rol(b, 14);
   b += lj_getu32(str+(len>>2)-1);
@@ -139,6 +146,13 @@ static LJ_AINLINE StrHash hash_sparse_body(uint64_t seed, const char *str,
   b ^= a; b -= lj_rol(a, 25);
   h ^= b; h -= lj_rol(b, 16);
   return h;
+}
+
+static LJ_AINLINE StrHash hash_sparse_body(uint64_t seed, const char *str,
+					   MSize len)
+{
+  return hash_sparse_words(seed, str, len, lj_getu32(str),
+			   lj_getu32(str+len-4));
 }
 
 /* Keyed sparse ARX string hash. Constant time for any length. Both cases are
@@ -271,7 +285,7 @@ void lj_str_resize(lua_State *L, MSize newmask)
   lj_str_freetab(g);
   g->str.tab = newtab;
   g->str.mask = newmask;
-  memset(g->strhit, 0, sizeof(g->strhit));  /* Chain hashes may have changed. */
+  memset(g->strhit, 0, sizeof(g->strhit));  /* Fresh hot set after resize. */
 }
 
 #if LUAJIT_SECURITY_STRHASH
@@ -284,7 +298,7 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
   GCRef *strtab = g->str.tab;
   MSize strmask = g->str.mask;
   GCobj *o = gcref(strtab[hashc & strmask]);
-  memset(g->strhit, 0, sizeof(g->strhit));  /* Hashes change below. */
+  memset(g->strhit, 0, sizeof(g->strhit));  /* Rehash chain clears cache. */
   setgcrefp(strtab[hashc & strmask], (void *)((uintptr_t)1));
   g->str.second = 1;
   while (o) {
@@ -567,23 +581,39 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
   global_State *g = G(L);
   if (lenx-1 < LJ_MAX_STR-1) {
     MSize len = (MSize)lenx;
-    StrHash hash = hash_sparse(g->str.seed, str, len);
-    StrHitSlot *hs = &g->strhit[hash & LJ_STRHIT_MASK];
-    uint64_t hkey = (((uint64_t)len + 1) << 32) | hash;
+    uint32_t lo, hi, sig;
+    GCstr **hs;
+    StrHash hash;
     MSize coll = 0;
     int hashalg = 0;
-    /* Check the direct-mapped hit cache before touching the intern table.
-    ** The full hash, length and payload are compared so a hash collision or
-    ** a recycled slot address can never alias a different string. */
-    if (LJ_LIKELY(hs->key == hkey)) {
-      GCstr *sx = hs->s;
-      if ((len <= 32 ? str_streq_short(str, strdata(sx), len) :
+    if (LJ_LIKELY(len >= 4)) {  /* Caveat: unaligned access! */
+      lo = lj_getu32(str);
+      hi = lj_getu32(str+len-4);
+    } else {
+      lo = (uint32_t)*(const uint8_t *)str |
+	   ((uint32_t)*(const uint8_t *)(str+len-1) << 8) |
+	   ((uint32_t)len << 16);
+      hi = *(const uint8_t *)(str+(len>>1));
+    }
+    sig = (uint32_t)len ^ lo ^ lj_rol(hi, 16);
+    hs = &g->strhit[lj_str_hit_index(sig)];
+    /* Check the direct-mapped hit cache before hashing or touching the intern
+    ** table. The length and full payload are compared so a collision or a
+    ** recycled slot address can never alias a different string. */
+    if (LJ_LIKELY(*hs != NULL)) {
+      GCstr *sx = *hs;
+      if (sx->len == len &&
+	  (len <= 32 ? str_streq_short(str, strdata(sx), len) :
 		       memcmp(str, strdata(sx), len) == 0)) {
 	GCobj *o = obj2gco(sx);
 	if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
 	return sx;  /* Return cached existing string. */
       }
     }
+    if (LJ_LIKELY(len - 1 < 8))
+      hash = hash_short_words(g->str.seed, lo, hi);
+    else
+      hash = hash_sparse_words(g->str.seed, str, len, lo, hi);
     /* Check if the string has already been interned. */
     {
       GCobj *o = gcref(g->str.tab[hash & g->str.mask]);
@@ -602,8 +632,7 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 	    if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
 	    if (!hashalg) {
 	      sx->hashalg |= STR_CACHED;
-	      hs->s = sx;
-	      hs->key = hkey;
+	      *hs = sx;
 	    }
 	    return sx;  /* Return existing string. */
 	  }

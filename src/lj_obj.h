@@ -619,21 +619,16 @@ typedef struct GCState {
 #endif
 } GCState;
 
-/* Direct-mapped cache of recent successful intern lookups. Each slot is
-** indexed by the string's primary hash and validates the full hash, length
-** and payload before returning the cached GCstr. The GC invalidates a slot
-** when its string is recycled (STR_CACHED marks strings that were cached);
-** resizes/rehashes clear the table because they can change a string's chain
-** hash.
+/* Direct-mapped cache of recent successful intern lookups. Each slot holds a
+** GCstr pointer indexed by a cheap content signature of the candidate string.
+** A hit validates the length and full payload before returning the cached
+** object. Because the signature is independent of the seeded chain hash, a
+** hit can skip hashing entirely; resizes/rehashes still clear the table for a
+** fresh hot set. The GC clears a slot when its string is recycled (STR_CACHED
+** marks cached strings).
 */
-#define LJ_STRHIT_BITS		11
+#define LJ_STRHIT_BITS		12
 #define LJ_STRHIT_N		(1u << LJ_STRHIT_BITS)
-#define LJ_STRHIT_MASK		(LJ_STRHIT_N - 1)
-
-typedef struct StrHitSlot {
-  uint64_t key;		/* ((len+1) << 32) | hash; zero when invalidated. */
-  GCstr *s;		/* Interned string for this key. */
-} StrHitSlot;
 
 /* String interning state. */
 typedef struct StrInternState {
@@ -750,7 +745,7 @@ typedef struct global_State {
   uint32_t pclass_gen;		/* Class-slot install generation. */
   uint8_t pclass_rr;		/* Round-robin victim once full. */
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
-  StrHitSlot strhit[LJ_STRHIT_N];  /* Direct-mapped intern hit cache. */
+  GCstr *strhit[LJ_STRHIT_N];  /* Direct-mapped intern hit cache. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

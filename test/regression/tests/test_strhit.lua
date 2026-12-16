@@ -1,8 +1,9 @@
 -- Regression: direct-mapped intern hit cache in src/lj_str.c / lj_str.h /
--- lj_obj.h. A cached (GCstr*, hash, len) entry returns the interned object
--- before walking the intern table, so it must preserve interning identity and
--- payloads for short and long strings, survive hash collisions, table resizes
--- and rehashes, and be invalidated when a swept string block is recycled.
+-- lj_obj.h. A cached GCstr pointer indexed by a cheap content signature
+-- returns the interned object before hashing or walking the intern table, so
+-- it must preserve interning identity and payloads for short and long
+-- strings, survive signature collisions, table resizes and rehashes, and be
+-- invalidated when a swept string block is recycled.
 --
 -- The reuse test is the important one: a dead cached block goes back on the
 -- string pool free list. If the cache still pointed at it, re-interning its
