@@ -8,6 +8,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph60-67: `#t` hint, 4-wide intern sweep, compiled class descriptors, dense concat, GC prefetch, gsub setup, intern hit cache, FNEW upvalue resolution (`78b09fd`..`140b4a6`)
 - [x] Ph68: reuse probed main hash node in table insertion (`984ad63`)
 - [x] Ph69: digit-group reverse decimal writers in `lj_strfmt.c` (`929a880`)
+- [x] Ph70: next-group GC string-sweep head prefetch + unchanged-head store skip (`05f20a8`)
 
 ## Queue
 - [ ] String intern miss: guard the secondary-hash low-bit test on the existing
@@ -16,13 +17,6 @@ measurements, A/B tables and regression notes for every done item live in
   marker (`lj_str.c:621`, 45% of `lj_str_new` samples, 14.8% of macro samples;
   chain-next load 8.3%). Must preserve `LJ_STR_MAXCOLL`, rehash-chain marking
   and resize `newsecond`; add a secondary-chain + resize regression test.
-- [ ] GC string sweep: in `gc_onestep`'s four-chain batch, prefetch the next
-  non-empty chain heads before calling `gc_sweepstr()` on the current one, and
-  skip writing an unchanged chain head back when no string in it died.
-  Profile: `gc_onestep` 9.9% of the macro, `gc_sweepstr` `nextgc` load line
-  `lj_gc.c:506` 8.0% of samples. Keep phase64's within-chain prefetch,
-  `GCSWEEPSTRMAX` batching and `GCSWEEPCOST` accounting; add sweep/weak-table
-  regression coverage.
 - [ ] Allocator free: add a small-chunk fast path in `lj_alloc_free()` for the
   common both-neighbours-in-use case (`pinuse(p) && cinuse(next)`, not top/dv)
   straight into `insert_small_chunk()`, with the backward/forward consolidation
