@@ -282,29 +282,69 @@ SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
 {
   MSize seplen = sep ? sep->len : 0;
   if (i <= e) {
+    char *w = sb->w, *send = sb->e;
+    const char *sepp = seplen ? strdata(sep) : NULL;
+    TValue *tv = NULL, *tvend = NULL;
+    /* Fast path: iterate the contiguous array part directly. */
+    if (inarray(t, i)) {
+      tv = arrayslot(t, i);
+      tvend = arrayslot(t, 0) + t->asize;
+    }
     for (;;) {
-      cTValue *o = lj_tab_getint(t, i);
-      char *w;
-      if (!o) {
-      badtype:  /* Error: bad element type. */
-	sb->w = (char *)(intptr_t)i;  /* Store failing index. */
-	return NULL;
-      } else if (tvisstr(o)) {
-	MSize len = strV(o)->len;
-	w = lj_buf_wmem(lj_buf_more(sb, len + seplen), strVdata(o), len);
+      cTValue *o;
+      MSize need;
+      if (LJ_LIKELY(tv != NULL && tv < tvend)) {
+	o = tv++;
+      } else {
+	o = lj_tab_getint(t, i);
+	if (!o) {
+	badtype:  /* Error: bad element type. */
+	  sb->w = (char *)(intptr_t)i;  /* Store failing index. */
+	  return NULL;
+	}
+      }
+      if (tvisstr(o)) {
+	GCstr *s = strV(o);
+	MSize len = s->len;
+	need = len + seplen;
+	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
+	  sb->w = w;
+	  w = lj_buf_more(sb, need);
+	  send = sb->e;
+	}
+	w = lj_buf_wmem(w, strdata(s), len);
       } else if (tvisint(o)) {
-	w = lj_strfmt_wint(lj_buf_more(sb, STRFMT_MAXBUF_INT+seplen), intV(o));
+	need = STRFMT_MAXBUF_INT + seplen;
+	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
+	  sb->w = w;
+	  w = lj_buf_more(sb, need);
+	  send = sb->e;
+	}
+	w = lj_strfmt_wint(w, intV(o));
       } else if (tvisnum(o)) {
-	w = lj_buf_more(lj_strfmt_putfnum(sb, STRFMT_G14, numV(o)), seplen);
+	need = STRFMT_MAXBUF_NUM + seplen;
+	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
+	  sb->w = w;
+	  w = lj_buf_more(sb, need);
+	  send = sb->e;
+	}
+	sb->w = w;
+	w = lj_strfmt_putfnum(sb, STRFMT_G14, numV(o))->w;
+	send = sb->e;
       } else {
 	goto badtype;
       }
-      if (i++ == e) {
+      if (i == e) {
 	sb->w = w;
 	break;
       }
-      if (seplen) w = lj_buf_wmem(w, strdata(sep), seplen);
-      sb->w = w;
+      i++;
+      if (seplen) {
+	if (seplen == 1)
+	  *w++ = *sepp;
+	else
+	  w = lj_buf_wmem(w, sepp, seplen);
+      }
     }
   }
   return sb;
