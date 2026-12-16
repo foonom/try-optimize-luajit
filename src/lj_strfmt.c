@@ -305,6 +305,91 @@ SBuf *lj_strfmt_putfstr(SBuf *sb, SFormat sf, GCstr *str)
 }
 #endif
 
+/* Fill a small field without turning it into a libc memset call. */
+static LJ_AINLINE char *strfmt_fill(char *w, char c, MSize n)
+{
+  uint64_t cc = 0x0101010101010101ull * (uint8_t)c;
+  if (n <= 16) {
+    if (n >= 8) {
+      memcpy(w, &cc, 8);
+      memcpy(w + n - 8, &cc, 8);
+      return w + n;
+    }
+    if (n >= 4) {
+      memcpy(w, &cc, 4);
+      w += 4;
+      n -= 4;
+    }
+    if (n >= 2) {
+      memcpy(w, &cc, 2);
+      w += 2;
+      n -= 2;
+    }
+    if (n) *w++ = c;
+    return w;
+  }
+  memset(w, c, n);
+  return w + n;
+}
+
+/* Copy a short reversed digit buffer without a libc memcpy call. */
+static LJ_AINLINE char *strfmt_copy(char *w, const char *q, MSize n)
+{
+  if (n <= 16) {
+    if (n >= 8) {
+      memcpy(w, q, 8);
+      memcpy(w + n - 8, q + n - 8, 8);
+    } else if (n >= 4) {
+      memcpy(w, q, 4);
+      memcpy(w + n - 4, q + n - 4, 4);
+    } else if (n >= 2) {
+      memcpy(w, q, 2);
+      memcpy(w + n - 2, q + n - 2, 2);
+    } else if (n) {
+      *w = *q;
+    }
+    return w + n;
+  }
+  return (char *)memcpy(w, q, n) + n;
+}
+
+/* Write decimal u != 0 in reverse, two digits at a time. */
+static LJ_AINLINE char *strfmt_wdec32rev(char *q, uint32_t u)
+{
+  while (u >= 100) {
+    uint32_t v = u / 100;
+    uint32_t r = u - v * 100;
+    q -= 2;
+    memcpy(q, lj_strfmt_digits2 + r*2, 2);
+    u = v;
+  }
+  if (u >= 10) {
+    q -= 2;
+    memcpy(q, lj_strfmt_digits2 + u*2, 2);
+  } else {
+    *--q = (char)('0' + u);
+  }
+  return q;
+}
+
+static LJ_AINLINE char *strfmt_wdec64rev(char *q, uint64_t u)
+{
+  while (u >= 100) {
+    uint64_t v = u / 100;
+    uint32_t r = (uint32_t)(u - v * 100);
+    q -= 2;
+    memcpy(q, lj_strfmt_digits2 + r*2, 2);
+    u = v;
+  }
+  if (u >= 10) {
+    q -= 2;
+    memcpy(q, lj_strfmt_digits2 + u*2, 2);
+  } else {
+    *--q = (char)('0' + u);
+  }
+  return q;
+}
+
 /* Add formatted signed/unsigned integer to buffer. */
 SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
 {
@@ -334,14 +419,27 @@ SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
 	(sf & (STRFMT_T_OCT|STRFMT_F_ALT)) == (STRFMT_T_OCT|STRFMT_F_ALT))
       *--q = '0';
   } else if (!(sf & (STRFMT_T_HEX|STRFMT_T_OCT))) {  /* Decimal. */
-    uint32_t k2;
-    while ((k >> 32)) { *--q = (char)('0' + k % 10); k /= 10; }
-    k2 = (uint32_t)k;
-    do { *--q = (char)('0' + k2 % 10); k2 /= 10; } while (k2);
+    if (LJ_LIKELY((k >> 32) == 0))
+      q = strfmt_wdec32rev(q, (uint32_t)k);
+    else
+      q = strfmt_wdec64rev(q, k);
   } else if ((sf & STRFMT_T_HEX)) {  /* Hex. */
     const char *hexdig = (sf & STRFMT_F_UPPER) ? "0123456789ABCDEF" :
 						 "0123456789abcdef";
-    do { *--q = hexdig[(k & 15)]; k >>= 4; } while (k);
+    while (k >= 0x100) {
+      uint32_t b = (uint32_t)k & 0xff;
+      q -= 2;
+      q[0] = hexdig[b >> 4];
+      q[1] = hexdig[b & 15];
+      k >>= 8;
+    }
+    if (k >= 16) {
+      q -= 2;
+      q[0] = hexdig[k >> 4];
+      q[1] = hexdig[k & 15];
+    } else {
+      *--q = hexdig[k];
+    }
     if ((sf & STRFMT_F_ALT)) prefix = 512 + ((sf & STRFMT_F_UPPER) ? 'X' : 'x');
   } else {  /* Octal. */
     do { *--q = (char)('0' + (uint32_t)(k & 7)); k >>= 3; } while (k);
@@ -360,18 +458,20 @@ SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
 #endif
 
   /* Format number with leading/trailing whitespace and zeros. */
-  if ((sf & (STRFMT_F_LEFT|STRFMT_F_ZERO)) == 0)
-    while (width-- > pprec) *w++ = ' ';
+  if ((sf & (STRFMT_F_LEFT|STRFMT_F_ZERO)) == 0 && width > pprec)
+    w = strfmt_fill(w, ' ', width - pprec);
   if (prefix) {
     if ((char)prefix >= 'X') *w++ = '0';
     *w++ = (char)prefix;
   }
-  if ((sf & (STRFMT_F_LEFT|STRFMT_F_ZERO)) == STRFMT_F_ZERO)
-    while (width-- > pprec) *w++ = '0';
-  while (prec-- > len) *w++ = '0';
-  while (q < buf + sizeof(buf)) *w++ = *q++;  /* Add number itself. */
-  if ((sf & STRFMT_F_LEFT))
-    while (width-- > pprec) *w++ = ' ';
+  if ((sf & (STRFMT_F_LEFT|STRFMT_F_ZERO)) == STRFMT_F_ZERO &&
+      width > pprec)
+    w = strfmt_fill(w, '0', width - pprec);
+  if (prec > len)
+    w = strfmt_fill(w, '0', prec - len);
+  w = strfmt_copy(w, q, len);  /* Add number itself. */
+  if ((sf & STRFMT_F_LEFT) && width > pprec)
+    w = strfmt_fill(w, ' ', width - pprec);
 
   lj_assertX(need == (MSize)(w - ws), "miscalculated format size");
   sb->w = w;
