@@ -506,6 +506,7 @@ typedef struct GCtab {
   MRef node;		/* Hash part. */
   uint32_t asize;	/* Size of array part (keys [0, asize-1]). */
   uint32_t hmask;	/* Hash part mask (size of hash part - 1). */
+  MSize lenhint;	/* Cached border for lj_tab_len (must be revalidated). */
 #if LJ_GC64
   MRef freetop;		/* Top of free elements. */
 #endif

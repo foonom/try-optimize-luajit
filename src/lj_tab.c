@@ -93,6 +93,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     setgcrefnull(t->metatable);
     t->asize = asize;
     t->hmask = 0;
+    t->lenhint = 0;
     nilnode = &G(L)->nilnode;
     setmref(t->node, nilnode);
 #if LJ_GC64
@@ -108,6 +109,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     setgcrefnull(t->metatable);
     t->asize = 0;  /* In case the array allocation fails. */
     t->hmask = 0;
+    t->lenhint = 0;
     nilnode = &G(L)->nilnode;
     setmref(t->node, nilnode);
 #if LJ_GC64
@@ -651,11 +653,37 @@ LJ_NOINLINE static MSize tab_len_slow(GCtab *t, size_t hi)
   return (MSize)lo;
 }
 
+/* Check whether array slot i is a border (t[i] ~= nil and t[i+1] == nil).
+** The last array slot is only a border if no hash part can continue it.
+*/
+static LJ_AINLINE int tab_isborder(const GCtab *t, size_t i)
+{
+  size_t asize = (size_t)t->asize;
+  if (i >= asize || tvisnil(arrayslot(t, i)))
+    return 0;
+  return i+1 < asize ? tvisnil(arrayslot(t, i+1)) : t->hmask == 0;
+}
+
 /* Compute table length. Fast path. */
 MSize LJ_FASTCALL lj_tab_len(GCtab *t)
 {
   size_t hi = (size_t)t->asize;
+  size_t hint = (size_t)t->lenhint;
   if (hi) hi--;
+  /* Tables usually change by one element at the border between two length
+  ** queries (t[#t+1] = v or t[#t] = nil). Revalidate the cached border and
+  ** its immediate neighbours before falling back to a binary search. A hit
+  ** always yields a real border, even if the table changed in the meantime.
+  */
+  if (tab_isborder(t, hint)) {
+    return (MSize)hint;
+  } else if (hint > 0 && tab_isborder(t, hint-1)) {
+    t->lenhint = (MSize)(hint-1);
+    return (MSize)(hint-1);
+  } else if (tab_isborder(t, hint+1)) {
+    t->lenhint = (MSize)(hint+1);
+    return (MSize)(hint+1);
+  }
   /* In a growing array the last array element is very likely nil. */
   if (hi > 0 && LJ_LIKELY(tvisnil(arrayslot(t, hi)))) {
     /* Binary search to find a non-nil to nil transition in the array. */
@@ -664,10 +692,15 @@ MSize LJ_FASTCALL lj_tab_len(GCtab *t)
       size_t mid = (lo+hi) >> 1;
       if (tvisnil(arrayslot(t, mid))) hi = mid; else lo = mid;
     }
+    t->lenhint = (MSize)lo;
     return (MSize)lo;
   }
   /* Without a hash part, there's an implicit nil after the last element. */
-  return t->hmask ? tab_len_slow(t, hi) : (MSize)hi;
+  if (!t->hmask) {
+    t->lenhint = (MSize)hi;
+    return (MSize)hi;
+  }
+  return tab_len_slow(t, hi);
 }
 
 #if LJ_HASJIT
