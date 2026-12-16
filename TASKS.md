@@ -7,9 +7,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph36-59: 24 string/buffer/format/pattern/JIT/GC/sort phases (`547fb0c`..`9ae0ee2`, details in `TASKS_OLD.md`)
 - [x] Ph60: per-table `#t` border hint in `GCtab` (`78b09fd`)
 - [x] Ph61: 4-wide intern-chain sweep batching, no per-chain budget test (`c916391`)
+- [x] Ph62: compiled class descriptors for single tests, min-expand, default items and `%f` frontier (`de80b9c`)
 
 ## Queue
-- [ ] Extend compiled bracket-class bitmaps to `singlematch`, `min_expand`, default `match` tests and `%f` frontier in `src/lib_string.c` (keep short-subject/long-class fallbacks). Profile: macro `matchbracketclass`/`classend`/`singlematch` ~4.0% with 19.8M/26.1M/58.2M calls.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
