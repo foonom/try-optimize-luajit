@@ -440,24 +440,39 @@ static int matchbracketclass(int c, const char *p, const char *ec)
   return !sig;
 }
 
-/* Kept out of line: it is called from several places and inlining the whole
-** dispatch into match() only bloats the matcher's hot loop.
-*/
-static LJ_NOINLINE int singlematch(int c, const char *p, const char *ep)
-{
-  switch (*p) {
-  case '.': return 1;  /* matches any char */
-  case L_ESC: return match_class(c, uchar(*(p+1)));
-  case '[': return matchbracketclass(c, p, ep-1);
-  default:  return (uchar(*p) == c);
-  }
-}
-
 /* A run shorter than this is cheaper to scan from the pattern source than to
 ** look up (and, on a miss, compile) the accept map. Keeps one-off tests on
 ** tiny subjects exactly as cheap as before the cache existed.
 */
 #define LJ_PCLASS_MINSCAN	16
+
+/* Kept out of line: it is called from several places and inlining the whole
+** dispatch into match() only bloats the matcher's hot loop.
+*/
+/* Compiled bracket-class test for singlematch(). Kept out of line so the
+** frequent `%class'/`.`/literal singlematch dispatch stays small. */
+static LJ_NOINLINE int singlematch_bclass(MatchState *ms, const char *s, int c,
+					  const char *p, const char *ep)
+{
+  if (ms->src_end - s >= LJ_PCLASS_MINSCAN &&
+      ep - p <= LJ_PCLASS_MAXSRC) {
+    PClassSlot *pc = bclass_slot(ms, p);
+    if (LJ_LIKELY(pc != NULL))
+      return bclass_ismatch(pc, c);
+  }
+  return matchbracketclass(c, p, ep-1);
+}
+
+static LJ_NOINLINE int singlematch(MatchState *ms, const char *s, int c,
+				   const char *p, const char *ep)
+{
+  switch (*p) {
+  case '.': return 1;  /* matches any char */
+  case L_ESC: return match_class(c, uchar(*(p+1)));
+  case '[': return singlematch_bclass(ms, s, c, p, ep);
+  default:  return (uchar(*p) == c);
+  }
+}
 
 /* Skip forward to the next position where the class item can match. Both
 ** bracket classes and single `%class' items use the compiled descriptor; the
@@ -513,8 +528,11 @@ static LJ_NOINLINE const char *bclass_frontier_find(MatchState *ms,
 						    const char *s)
 {
   const char *e = ms->src_end;
-  PClassSlot *pc = bclass_slot(ms, p);
+  PClassSlot *pc;
   int pm;
+  if (e - s < LJ_PCLASS_MINSCAN)
+    return s;  /* Short remainder: let match() take the plain path. */
+  pc = bclass_slot(ms, p);
   if (LJ_UNLIKELY(pc == NULL))
     return s;
   pm = bclass_ismatch(pc, s == ms->src_init ? 0 : uchar(*(s-1)));
@@ -704,7 +722,7 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
     if (pp->p[0] == '[' || pp->p[0] == L_ESC) {
       return bclass_find_start(ms, pp->p, pp->ep, s);
     } else {
-      while (s < e && !singlematch(uchar(*s), pp->p, pp->ep))
+      while (s < e && !singlematch(ms, s, uchar(*s), pp->p, pp->ep))
 	s++;
     }
     return s < e ? s : NULL;
@@ -762,7 +780,7 @@ static const char *max_expand(MatchState *ms, const char *s,
       while ((s+i)<ms->src_end && lj_char_isa(uchar(*(s+i)), t))
 	i++;
     } else {
-      while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
+      while ((s+i)<ms->src_end && singlematch(ms, s+i, uchar(*(s+i)), p, ep))
 	i++;
     }
   } else if (p[0] != '[') {
@@ -798,6 +816,30 @@ static const char *bclass_expand(MatchState *ms, const char *s,
   return NULL;
 }
 
+/* min_expand() for a compiled class item. The recursive match can compile
+** other classes and evict this descriptor from the cache, so revalidate it
+** by pattern position before testing another byte.
+*/
+static const char *bclass_min_expand(MatchState *ms, const char *s,
+				     const char *p, const char *ep,
+				     PClassSlot *pc)
+{
+  for (;;) {
+    const char *res = match(ms, s, ep+1);
+    if (res != NULL)
+      return res;
+    if (LJ_UNLIKELY(pc->p != p)) {
+      pc = bclass_slot(ms, p);
+      if (LJ_UNLIKELY(pc == NULL))
+	return NULL;
+    }
+    if (s < ms->src_end && bclass_ismatch(pc, uchar(*s)))
+      s++;  /* try with one more repetition */
+    else
+      return NULL;
+  }
+}
+
 static const char *min_expand(MatchState *ms, const char *s,
 			      const char *p, const char *ep)
 {
@@ -805,22 +847,7 @@ static const char *min_expand(MatchState *ms, const char *s,
     const char *res = match(ms, s, ep+1);
     if (res != NULL)
       return res;
-    else if (s<ms->src_end && singlematch(uchar(*s), p, ep))
-      s++;  /* try with one more repetition */
-    else
-      return NULL;
-  }
-}
-
-/* min_expand() for a compiled class item. */
-static const char *bclass_min_expand(MatchState *ms, const char *s,
-				     const char *ep, PClassSlot *pc)
-{
-  for (;;) {
-    const char *res = match(ms, s, ep+1);
-    if (res != NULL)
-      return res;
-    else if (s < ms->src_end && bclass_ismatch(pc, uchar(*s)))
+    else if (s<ms->src_end && singlematch(ms, s, uchar(*s), p, ep))
       s++;  /* try with one more repetition */
     else
       return NULL;
@@ -933,6 +960,38 @@ static const char *match(MatchState *ms, const char *s, const char *p)
 	p+=2;
 	goto init;  /* else s = match(ms, s, p+2) */
       }
+      if (ms->src_end - s >= LJ_PCLASS_MINSCAN) {
+	PClassSlot *pc = bclass_slot(ms, p);
+	if (pc != NULL) {
+	  const char *ep = pc->ep;
+	  int m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
+	  switch (*ep) {
+	  case '?': {  /* optional */
+	    const char *res;
+	    if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
+	      s = res;
+	      break;
+	    }
+	    p=ep+1;
+	    goto init;
+	    }
+	  case '*':  /* 0 or more repetitions */
+	    s = bclass_expand(ms, s, ep, pc);
+	    break;
+	  case '+':  /* 1 or more repetitions */
+	    s = (m ? bclass_expand(ms, s+1, ep, pc) : NULL);
+	    break;
+	  case '-':  /* 0 or more repetitions (minimum) */
+	    s = bclass_min_expand(ms, s, p, ep, pc);
+	    break;
+	  default:
+	    if (m) { s++; p=ep; goto init; }
+	    s = NULL;
+	    break;
+	  }
+	  break;
+	}
+      }
       goto dflt;  /* case default */
     }
     break;
@@ -943,51 +1002,53 @@ static const char *match(MatchState *ms, const char *s, const char *p)
     if (*(p+1) != '\0') goto dflt;
     if (s != ms->src_end) s = NULL;  /* check end of string */
     break;
+  case '[': {  /* bracket class item */
+    /* Compiled bracket class on a subject long enough to amortize it: one
+    ** lookup yields both the class end and the accept set, so neither the
+    ** class source nor the byte test is re-scanned per position. Short
+    ** subjects and classes too long to cache fall through to the plain path. */
+    PClassSlot *pc = NULL;
+    const char *ep;
+    int m;
+    if (ms->src_end - s >= LJ_PCLASS_MINSCAN)
+      pc = bclass_slot(ms, p);
+    if (pc != NULL) {
+      ep = pc->ep;
+      m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
+      switch (*ep) {
+      case '?': {  /* optional */
+	const char *res;
+	if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
+	  s = res;
+	  break;
+	}
+	p=ep+1;
+	goto init;
+	}
+      case '*':  /* 0 or more repetitions */
+	s = bclass_expand(ms, s, ep, pc);
+	break;
+      case '+':  /* 1 or more repetitions */
+	s = (m ? bclass_expand(ms, s+1, ep, pc) : NULL);
+	break;
+      case '-':  /* 0 or more repetitions (minimum) */
+	s = bclass_min_expand(ms, s, p, ep, pc);
+	break;
+      default:
+	if (m) { s++; p=ep; goto init; }
+	s = NULL;
+	break;
+      }
+      break;  /* Leave the pattern-item switch. */
+    }
+    /* fall through */
+  }
   default: dflt: {  /* it is a pattern item */
     const char *ep;
     int m;
-    /* Compiled class item (bracket class or single `%class') on a subject long
-    ** enough to amortize it: one lookup yields both the item end and the
-    ** accept set, so neither the class source nor the byte test is re-scanned
-    ** per position and the run-length loops below test one bit per byte.
-    ** Short subjects and classes too long to cache fall through to the plain
-    ** path. */
-    if ((*p == '[' || *p == L_ESC) &&
-	ms->src_end - s >= LJ_PCLASS_MINSCAN) {
-      PClassSlot *pc = bclass_slot(ms, p);
-      if (pc != NULL) {
-	ep = pc->ep;
-	m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
-	switch (*ep) {
-	case '?': {  /* optional */
-	  const char *res;
-	  if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
-	    s = res;
-	    break;
-	  }
-	  p=ep+1;
-	  goto init;
-	  }
-	case '*':  /* 0 or more repetitions */
-	  s = bclass_expand(ms, s, ep, pc);
-	  break;
-	case '+':  /* 1 or more repetitions */
-	  s = (m ? bclass_expand(ms, s+1, ep, pc) : NULL);
-	  break;
-	case '-':  /* 0 or more repetitions (minimum) */
-	  s = bclass_min_expand(ms, s, ep, pc);
-	  break;
-	default:
-	  if (m) { s++; p=ep; goto init; }
-	  s = NULL;
-	  break;
-	}
-	break;  /* Leave the pattern-item switch. */
-      }
-    }
     if (*p == L_ESC || *p == '[' || *p == '.') {
       ep = classend(ms, p);  /* points to what is next */
-      m = s<ms->src_end && singlematch(uchar(*s), p, ep);
+      m = s<ms->src_end && singlematch(ms, s, uchar(*s), p, ep);
     } else {
       ep = p+1;  /* Single literal byte, no class to parse. */
       m = s<ms->src_end && uchar(*s) == uchar(*p);
