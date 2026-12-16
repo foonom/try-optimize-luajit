@@ -213,12 +213,6 @@ GCfunc *lj_func_newL_jit(lua_State *L, GCproto *pt, GCfuncL *parent,
   return fn;
 }
 
-/* Sync one recorded local slot to the interpreter stack before closing
-** upvalues. Called by the trace for UCLO. */
-void LJ_FASTCALL lj_func_jitset(TValue *dst, cTValue *src)
-{
-  *dst = *src;
-}
 #endif
 
 void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *fn)

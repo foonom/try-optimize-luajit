@@ -793,12 +793,29 @@ static void rec_profile_ret(jit_State *J)
 
 /* -- Record calls and returns -------------------------------------------- */
 
+/* Return the prototype of a closure freshly created by a recorded FNEW. */
+static GCproto *rec_fnew_proto(jit_State *J, TRef tr)
+{
+  MSize i;
+  for (i = 0; i < REC_FNEW_SLOTS; i++)
+    if (J->fnewref[i] && J->fnewref[i] == tr)
+      return J->fnewpt[i];
+  return NULL;
+}
+
 /* Specialize to the runtime value of the called function or its prototype. */
 static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
 {
   TRef kfunc;
   if (isluafunc(fn)) {
     GCproto *pt = funcproto(fn);
+    if (J->fnewref[0] || J->fnewref[1] || J->fnewref[2] || J->fnewref[3]) {
+      if (pt == rec_fnew_proto(J, tr)) {
+	/* lj_func_newL_jit always creates a closure of prototype pt. */
+	(void)lj_ir_kgc(J, obj2gco(pt), IRT_PROTO);  /* Prevent GC of proto. */
+	return tr;
+      }
+    }
     /* Too many closures created? Probably not a monomorphic function. */
     if (pt->flags >= PROTO_CLC_POLY) {  /* Specialize to prototype instead. */
       TRef trpt = emitir(IRT(IR_FLOAD, IRT_PGC), tr, IRFL_FUNC_PC);
@@ -922,19 +939,22 @@ static TRef rec_cat(jit_State *J, BCReg baseslot, BCReg topslot);
 
 /* Sync a recorded local slot to its interpreter stack slot. Used before a
 ** recorded UCLO so open upvalues are closed with the current SSA values.
+** IR_USTORE already knows how to write a TValue of any IR type to a memory
+** pointer, so this is a direct stack store rather than a temporary plus a C
+** call. The pointer is a plain frame address; alias analysis treats it
+** conservatively against real upvalue references.
 */
 static void rec_syncslot(jit_State *J, BCReg slot)
 {
   TRef tr = J->base[slot];
-  TRef tmp, dst;
+  TRef dst;
   if (!tr) return;
   if (!LJ_DUALNUM && tref_isinteger(tr))
     tr = emitir(IRTN(IR_CONV), tr, IRCONV_NUM_INT);
-  tmp = emitir(IRT(IR_TMPREF, IRT_PGC), tr, IRTMPREF_IN1);
   dst = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
 	       lj_ir_kintpgc(J, ((int32_t)J->baseslot - 1 - LJ_FR2 +
 				 (int32_t)slot) * 8));
-  lj_ir_call(J, IRCALL_lj_func_jitset, tref_ref(dst), tref_ref(tmp));
+  emitir(IRT(IR_USTORE, tref_type(tr)), dst, tr);
 }
 
 static void rec_uclo_slot(jit_State *J, BCReg slot, uint64_t done[4])
@@ -2840,6 +2860,9 @@ void lj_record_ins(jit_State *J)
     rc = lj_ir_call(J, IRCALL_lj_func_newL_jit,
 		    lj_ir_kgc(J, obj2gco(pt), IRT_PROTO), getcurrf(J),
 		    tref_ref(base));
+    J->fnewref[J->fnewslot] = rc;
+    J->fnewpt[J->fnewslot] = pt;
+    J->fnewslot = (uint8_t)((J->fnewslot + 1) & (REC_FNEW_SLOTS - 1));
     break;
     }
 
@@ -2949,6 +2972,9 @@ void lj_record_setup(jit_State *J)
   memset(J->rbchash, 0, sizeof(J->rbchash));
 #endif
   memset(J->bpropcache, 0, sizeof(J->bpropcache));
+  memset(J->fnewref, 0, sizeof(J->fnewref));
+  memset(J->fnewpt, 0, sizeof(J->fnewpt));
+  J->fnewslot = 0;
   J->scev.idx = REF_NIL;
   setmref(J->scev.pc, NULL);
 

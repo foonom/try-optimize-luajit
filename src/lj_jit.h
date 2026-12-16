@@ -494,6 +494,11 @@ typedef struct jit_State {
 
   ScEvEntry scev;	/* Scalar evolution analysis cache slots. */
 
+#define REC_FNEW_SLOTS	4
+  TRef fnewref[REC_FNEW_SLOTS];	/* Recent recorded FNEW closure refs. */
+  GCproto *fnewpt[REC_FNEW_SLOTS];  /* Prototypes of those closures. */
+  uint8_t fnewslot;	/* Next FNEW cache slot. */
+
   const BCIns *startpc;	/* Bytecode PC of starting instruction. */
   TraceNo parent;	/* Parent of current side trace (0 for root traces). */
   ExitNo exitno;	/* Exit number in parent of current side trace. */

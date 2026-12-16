@@ -22,7 +22,6 @@ LJ_FUNCA GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent);
 #if LJ_HASJIT
 LJ_FUNC GCfunc *lj_func_newL_jit(lua_State *L, GCproto *pt, GCfuncL *parent,
 				   TValue *base);
-LJ_FUNCA void LJ_FASTCALL lj_func_jitset(TValue *dst, cTValue *src);
 #endif
 LJ_FUNC void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *c);
 

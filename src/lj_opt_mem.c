@@ -490,6 +490,14 @@ doemit:
 */
 static AliasRet aa_uref(IRIns *refa, IRIns *refb)
 {
+  /* A generic pointer store (e.g. sync of a frame slot before UCLO) is not
+  ** encoded as a UREFO/UREFC. Treat it conservatively against every upvalue
+  ** access (unless it is the very same pointer reference). */
+  if (refa == refb)
+    return ALIAS_MUST;
+  if ((refa->o != IR_UREFO && refa->o != IR_UREFC) ||
+      (refb->o != IR_UREFO && refb->o != IR_UREFC))
+    return ALIAS_MAY;
   if (refa->op1 == refb->op1) {  /* Same function. */
     if (refa->op2 == refb->op2)
       return ALIAS_MUST;  /* Same function, same upvalue idx. */
