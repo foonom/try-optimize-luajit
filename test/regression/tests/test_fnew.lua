@@ -1,14 +1,13 @@
--- Regression: BC_FNEW and BC_UCLO must be recordable in hot loops when the
--- closure has no upvalues (src/lj_record.c, IRCALL_lj_func_newL_jit).
+-- Regression: BC_FNEW and BC_UCLO must be recordable in hot loops.
 --
 -- Before this change every closure creation inside a traced function aborted
 -- with "NYI: bytecode FNEW" (and a returning function with any child function
 -- also hit the trailing "UCLO 0,0"), which blacklisted the whole prototype and
--- left realistic callback loops interpreted. The recorder now materializes an
--- upvalue-free closure with a CALL to lj_func_newL_jit and treats UCLO as a
--- no-op only when no open upvalue reaches the level and no child prototype
--- can capture a local at/above it. Closures that capture a local still take
--- the NYI fallback, so their behaviour must be unchanged.
+-- left realistic callback loops interpreted. The recorder materializes
+-- closures with a CALL to lj_func_newL_jit and records UCLO closing open
+-- upvalues. Upvalue-free and inherited closures keep working here; local
+-- captures, inline resolution and post-UCLO closing are covered by
+-- test_fnew_local.lua and test_fnew_inline_local.lua.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 
@@ -93,8 +92,8 @@ end
 h.eq(select(1, escape(100)), 700, "escaped closure results")
 h.jit_consistent(escape, "escaped closures", 5000)
 
--- A closure that captures a local keeps the pre-existing NYI fallback; its
--- result must still be right whether or not the enclosing code is traced.
+-- A closure that captures a local and is called inline must still produce the
+-- right result in a hot loop.
 local function upvalue(n)
   local s = 0
   for i = 1, n do

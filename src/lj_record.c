@@ -793,14 +793,48 @@ static void rec_profile_ret(jit_State *J)
 
 /* -- Record calls and returns -------------------------------------------- */
 
-/* Return the prototype of a closure freshly created by a recorded FNEW. */
-static GCproto *rec_fnew_proto(jit_State *J, TRef tr)
+/* Find the cache slot of a closure freshly created by a recorded FNEW. */
+static int rec_fnew_find(jit_State *J, TRef tr)
 {
   MSize i;
   for (i = 0; i < REC_FNEW_SLOTS; i++)
     if (J->fnewref[i] && J->fnewref[i] == tr)
-      return J->fnewpt[i];
-  return NULL;
+      return (int)i;
+  return -1;
+}
+
+/* Return the prototype of a closure freshly created by a recorded FNEW. */
+static GCproto *rec_fnew_proto(jit_State *J, TRef tr)
+{
+  int i = rec_fnew_find(J, tr);
+  return i >= 0 ? J->fnewpt[i] : NULL;
+}
+
+/* Invalidate cached FNEW closures whose local upvalues are closed by a UCLO
+** at the given absolute slot level. After closing, those upvalues no longer
+** alias the parent frame slot and must use the regular upvalue path.
+*/
+static void rec_fnew_close(jit_State *J, uint32_t level)
+{
+  MSize i;
+  for (i = 0; i < REC_FNEW_SLOTS; i++) {
+    GCproto *pt = J->fnewpt[i];
+    if (!J->fnewref[i] || !pt) continue;
+    {
+      MSize j, nuv = pt->sizeuv;
+      uint32_t base = J->fnewbase[i];
+      for (j = 0; j < nuv; j++) {
+	uint32_t pv = proto_uv(pt)[j];
+	if ((pv & PROTO_UV_LOCAL) &&
+	    base + (pv & 0xff) >= level) {
+	  J->fnewref[i] = 0;
+	  J->fnewpt[i] = NULL;
+	  J->fnewbase[i] = 0;
+	  break;
+	}
+      }
+    }
+  }
 }
 
 /* Specialize to the runtime value of the called function or its prototype. */
@@ -1855,6 +1889,30 @@ static TRef rec_upvalue(jit_State *J, uint32_t uv, TRef val)
       return tr;
   }
 noconstify:
+  /* A closure created by a recorded FNEW always links its local upvalues to
+  ** the parent frame slot passed to lj_func_newL_jit(). Resolve accesses to
+  ** those upvalues directly to the parent frame's SSA slot, without an
+  ** UREFO open-upvalue guard for the fresh closure.
+  */
+  {
+    int fi = rec_fnew_find(J, fn);
+    if (fi >= 0) {
+      uint32_t pv = proto_uv(J->fnewpt[fi])[uv];
+      if ((pv & PROTO_UV_LOCAL)) {
+	int32_t abslot = (int32_t)J->fnewbase[fi] + (int32_t)(pv & 0xff);
+	if (abslot >= 0 && abslot < LJ_MAX_JSLOTS) {
+	  int32_t slot = abslot - (int32_t)J->baseslot;
+	  if (val == 0) {
+	    return getslot(J, slot);
+	  } else {
+	    J->base[slot] = val;
+	    if (slot >= (int32_t)J->maxslot) J->maxslot = (BCReg)(slot+1);
+	    return 0;
+	  }
+	}
+      }
+    }
+  }
   /* Note: this effectively limits LJ_MAX_UPVAL to 127. */
   uv = (uv << 8) | (hashrot(uvp->dhash, uvp->dhash + HASH_BIAS) & 0xff);
   if (!uvp->closed) {
@@ -2846,6 +2904,7 @@ void lj_record_ins(jit_State *J)
       TRef lvl = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
 	       lj_ir_kintpgc(J, ((int32_t)J->baseslot - 1 - LJ_FR2 +
 				 (int32_t)ra) * 8));
+      rec_fnew_close(J, (uint32_t)J->baseslot + (uint32_t)ra);
       lj_ir_call(J, IRCALL_lj_func_closeuv, tref_ref(lvl));
     } else if (ra < J->maxslot) {
       J->maxslot = ra;  /* Shrink used slots. */
@@ -2862,6 +2921,7 @@ void lj_record_ins(jit_State *J)
 		    tref_ref(base));
     J->fnewref[J->fnewslot] = rc;
     J->fnewpt[J->fnewslot] = pt;
+    J->fnewbase[J->fnewslot] = J->baseslot;
     J->fnewslot = (uint8_t)((J->fnewslot + 1) & (REC_FNEW_SLOTS - 1));
     break;
     }
@@ -2974,6 +3034,7 @@ void lj_record_setup(jit_State *J)
   memset(J->bpropcache, 0, sizeof(J->bpropcache));
   memset(J->fnewref, 0, sizeof(J->fnewref));
   memset(J->fnewpt, 0, sizeof(J->fnewpt));
+  memset(J->fnewbase, 0, sizeof(J->fnewbase));
   J->fnewslot = 0;
   J->scev.idx = REF_NIL;
   setmref(J->scev.pc, NULL);

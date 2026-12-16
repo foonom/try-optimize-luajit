@@ -497,6 +497,7 @@ typedef struct jit_State {
 #define REC_FNEW_SLOTS	4
   TRef fnewref[REC_FNEW_SLOTS];	/* Recent recorded FNEW closure refs. */
   GCproto *fnewpt[REC_FNEW_SLOTS];  /* Prototypes of those closures. */
+  BCReg fnewbase[REC_FNEW_SLOTS];  /* Frame baseslot where FNEW was recorded. */
   uint8_t fnewslot;	/* Next FNEW cache slot. */
 
   const BCIns *startpc;	/* Bytecode PC of starting instruction. */
