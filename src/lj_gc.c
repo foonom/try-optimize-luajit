@@ -689,17 +689,27 @@ static size_t gc_onestep(lua_State *L)
     GCRef *tab = g->str.tab;
     size_t cost = 0;
     /* Sweep a batch of chains, skipping the many empty ones without a call
-    ** into gc_sweepstr(). Charging the same cost per chain keeps the step
-    ** accounting unchanged; batching only lowers the per-chain overhead. The
-    ** table pointer stays in a local because nothing in the sweep can resize
-    ** or rehash the intern table.
+    ** into gc_sweepstr(). Most chains are empty, so test four GCRef slots at
+    ** once and skip an all-empty group with one branch. Charging the same
+    ** GCSWEEPCOST per chain keeps the step accounting (and the batch size)
+    ** unchanged; this only lowers the per-chain overhead. The table pointer
+    ** stays in a local because nothing in the sweep can resize or rehash the
+    ** intern table.
     */
-    do {
-      GCRef *chain = &tab[i++];
-      if (LJ_UNLIKELY(gcrefu(*chain) != 0))
-	gc_sweepstr(g, chain);  /* Sweep a non-empty chain. */
-      cost += GCSWEEPCOST;
-    } while (i <= e && cost < GCSWEEPSTRMAX*GCSWEEPCOST);
+    while (i <= e && cost < GCSWEEPSTRMAX*GCSWEEPCOST) {
+      if (LJ_LIKELY(e - i >= 3 &&
+		    cost + 4*GCSWEEPCOST <= GCSWEEPSTRMAX*GCSWEEPCOST &&
+		    (gcrefu(tab[i]) | gcrefu(tab[i+1]) |
+		     gcrefu(tab[i+2]) | gcrefu(tab[i+3])) == 0)) {
+	i += 4;  /* Four empty chains: no calls, no per-chain branches. */
+	cost += 4*GCSWEEPCOST;
+      } else {
+	GCRef *chain = &tab[i++];
+	if (LJ_UNLIKELY(gcrefu(*chain) != 0))
+	  gc_sweepstr(g, chain);  /* Sweep a non-empty chain. */
+	cost += GCSWEEPCOST;
+      }
+    }
     g->gc.sweepstr = i;
     if (i > e) {
       /* The whole intern table is swept: decide whether the block pool's
