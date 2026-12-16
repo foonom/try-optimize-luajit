@@ -432,22 +432,35 @@ typedef struct PatternPrefix {
 #define PAT_LITERAL	1
 #define PAT_SINGLE	2
 
-static void pattern_prefix(MatchState *ms, const char *p, PatternPrefix *pp)
+/* Parse the prefix of a pattern and record how many leading pattern bytes
+** determine the result (the NUL terminator is included when read).
+*/
+static void pattern_prefix_parse(MatchState *ms, const char *p,
+				 PatternPrefix *pp, MSize *pspan)
 {
+  const char *start = p;
   pp->kind = PAT_NONE;
+  pp->p = p;
+  pp->ep = p;
+  pp->c = 0;
   while (*p == '(') {  /* Captures consume no input. */
     if (*(p+1) == ')')
       p += 2;  /* Position capture. */
     else
       p++;
   }
-  if (*p == '\0' || *p == ')' || *p == '$')
+  if (*p == '\0' || *p == ')' || *p == '$') {
+    *pspan = (MSize)(p - start) + 1;
     return;
+  }
   if (*p == L_ESC && (*(p+1) == 'b' || *(p+1) == 'f' ||
-		      lj_char_isdigit(uchar(*(p+1)))))
+		      lj_char_isdigit(uchar(*(p+1))))) {
+    *pspan = (MSize)(p - start) + 2;
     return;  /* Balanced match, frontier and backreferences are special. */
+  }
   pp->p = p;
   pp->ep = classend(ms, p);
+  *pspan = (MSize)(pp->ep - start) + 1;  /* Includes quantifier/next byte. */
   switch (*(pp->ep)) {
   case '?': case '*': case '-':
     return;  /* Item may match empty: any start position is possible. */
@@ -464,6 +477,66 @@ static void pattern_prefix(MatchState *ms, const char *p, PatternPrefix *pp)
   }
 }
 
+/* Look up a cached prefix. avail is the number of readable pattern bytes
+** including the trailing NUL; the slot's source bytes are compared so a
+** reused pattern address cannot return a stale prefix.
+*/
+static LJ_AINLINE int ppfx_load(global_State *g, const char *p, MSize avail,
+				PatternPrefix *pp)
+{
+  int i, n = g->ppfx_n;
+  const uint8_t *s = (const uint8_t *)p;
+  for (i = 0; i < n; i++) {
+    PPfxSlot *ps = &g->ppfx[i];
+    if (ps->p == p && ps->span <= avail) {
+      unsigned j;
+      for (j = 0; j < ps->span; j++)
+	if (ps->src[j] != s[j]) break;
+      if (j == ps->span) {
+	pp->kind = ps->kind;
+	pp->c = ps->c;
+	pp->p = p + ps->poff;
+	pp->ep = p + ps->eoff;
+	return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static LJ_NOINLINE void ppfx_install(global_State *g, const char *p,
+				     const PatternPrefix *pp, MSize span)
+{
+  int n = g->ppfx_n;
+  PPfxSlot *ps;
+  if (n < LJ_PPFX_N) {
+    ps = &g->ppfx[n];
+    g->ppfx_n = (uint8_t)(n + 1);
+  } else {
+    ps = &g->ppfx[g->ppfx_rr];
+    g->ppfx_rr = (uint8_t)((g->ppfx_rr + 1) & (LJ_PPFX_N - 1));
+  }
+  ps->p = p;
+  ps->span = (uint8_t)span;
+  ps->kind = (uint8_t)pp->kind;
+  ps->c = (uint8_t)pp->c;
+  ps->poff = (uint8_t)(pp->p - p);
+  ps->eoff = (uint8_t)(pp->ep - p);
+  memcpy(ps->src, p, span);
+}
+
+static LJ_AINLINE void pattern_prefix(MatchState *ms, const char *p,
+				      MSize avail, PatternPrefix *pp)
+{
+  global_State *g = G(ms->L);
+  MSize span;
+  if (ppfx_load(g, p, avail, pp))
+    return;
+  pattern_prefix_parse(ms, p, pp, &span);
+  if (span <= LJ_PPFX_MAXSRC)
+    ppfx_install(g, p, pp, span);
+}
+
 /* Return the next position at or after s where the leading pattern item can
 ** match, or NULL if no such position exists in the rest of the source. */
 static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
@@ -476,6 +549,11 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
   } else if (pp->kind == PAT_SINGLE) {
     if (pp->p[0] == '[') {
       return bclass_find_start(ms, pp->p, pp->ep-1, s);
+    } else if (LJ_LIKELY(pp->p[0] == L_ESC)) {
+      int cl = uchar(pp->p[1]);
+      while (s < e && !match_class(uchar(*s), cl))
+	s++;
+      return s < e ? s : NULL;
     } else {
       while (s < e && !singlematch(uchar(*s), pp->p, pp->ep))
 	s++;
@@ -814,11 +892,17 @@ static void push_onecapture(MatchState *ms, int i, const char *s, const char *e)
   }
 }
 
-static int push_captures(MatchState *ms, const char *s, const char *e)
+static LJ_AINLINE int push_captures(MatchState *ms, const char *s, const char *e)
 {
   int i;
   int nlevels = (ms->level == 0 && s) ? 1 : ms->level;
-  luaL_checkstack(ms->L, nlevels, "too many captures");
+  lua_State *L = ms->L;
+  /* Avoid the out-of-line luaL_checkstack() call on the common path where
+  ** the current stack frame already has room for the captures. */
+  if (LJ_UNLIKELY(nlevels > LUAI_MAXCSTACK ||
+      (L->top - L->base + nlevels) > LUAI_MAXCSTACK ||
+      (mref(L->maxstack, TValue) - L->top) < nlevels))
+    luaL_checkstack(L, nlevels, "too many captures");
   for (i = 0; i < nlevels; i++)
     push_onecapture(ms, i, s, e);
   return nlevels;  /* number of strings pushed */
@@ -859,7 +943,7 @@ static int str_find_aux(lua_State *L, int find)
     ms.L = L;
     ms.src_init = strdata(s);
     ms.src_end = strdata(s) + s->len;
-    pattern_prefix(&ms, pstr, &pp);
+    pattern_prefix(&ms, pstr, p->len - (MSize)(pstr - strdata(p)) + 1, &pp);
     for (;;) {  /* Loop through string and try to match the pattern. */
       const char *q;
       if (!anchor) {
@@ -897,7 +981,8 @@ LJLIB_CF(string_match)
 
 LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
 {
-  const char *p = strVdata(lj_lib_upvalue(L, 2));
+  GCstr *pat = strV(lj_lib_upvalue(L, 2));
+  const char *p = strdata(pat);
   GCstr *str = strV(lj_lib_upvalue(L, 1));
   const char *s = strdata(str);
   TValue *tvpos = lj_lib_upvalue(L, 3);
@@ -907,7 +992,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
   ms.L = L;
   ms.src_init = s;
   ms.src_end = s + str->len;
-  pattern_prefix(&ms, p, &pp);
+  pattern_prefix(&ms, p, pat->len + 1, &pp);
   for (; src <= ms.src_end; src++) {
     const char *e;
     src = pattern_find_start(&ms, &pp, src);
@@ -1010,12 +1095,12 @@ static void add_value(MatchState *ms, luaL_Buffer *b,
 
 LJLIB_CF(string_gsub)
 {
-  size_t srcl;
+  size_t srcl, plen;
   const char *src = luaL_checklstring(L, 1, &srcl);
-  const char *p = luaL_checkstring(L, 2);
+  const char *p = luaL_checklstring(L, 2, &plen);
   int  tr = lua_type(L, 3);
   int max_s = luaL_optint(L, 4, (int)(srcl+1));
-  int anchor = (*p == '^') ? (p++, 1) : 0;
+  int anchor = (*p == '^') ? (p++, plen--, 1) : 0;
   int n = 0;
   MatchState ms;
   PatternPrefix pp;
@@ -1027,7 +1112,7 @@ LJLIB_CF(string_gsub)
   ms.L = L;
   ms.src_init = src;
   ms.src_end = src+srcl;
-  pattern_prefix(&ms, p, &pp);
+  pattern_prefix(&ms, p, (MSize)plen + 1, &pp);
   while (n < max_s) {
     const char *e;
     if (!anchor) {

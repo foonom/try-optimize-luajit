@@ -661,6 +661,25 @@ typedef struct PClassSlot {
   uint32_t map[8];	/* 256-bit accept set: bit c set if byte c matches. */
 } PClassSlot;
 
+/* Cache of parsed pattern prefixes (leading captures and first item). gmatch
+** calls pattern_prefix() for every yielded match with the same pattern, so a
+** slot caches the few pattern bytes that determine the prefix along with the
+** relative item offsets. Validation compares those source bytes directly, so
+** a recycled pattern-string address cannot produce a stale hit.
+*/
+#define LJ_PPFX_N		4
+#define LJ_PPFX_MAXSRC		24
+
+typedef struct PPfxSlot {
+  const char *p;	/* Pattern prefix key pointer. */
+  uint8_t span;		/* Source bytes validated (1..LJ_PPFX_MAXSRC). */
+  uint8_t kind;		/* PAT_NONE, PAT_LITERAL or PAT_SINGLE. */
+  uint8_t c;		/* Literal byte for PAT_LITERAL. */
+  uint8_t poff;		/* Offset of first consuming item from p. */
+  uint8_t eoff;		/* Offset of classend() result from p. */
+  uint8_t src[LJ_PPFX_MAXSRC];  /* Source bytes, for the identity check. */
+} PPfxSlot;
+
 /* Global state, shared by all threads of a Lua universe. */
 typedef struct global_State {
   lua_Alloc allocf;	/* Memory allocator. */
@@ -702,6 +721,9 @@ typedef struct global_State {
   PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
   uint8_t pclass_n;		/* Slots in use (0..LJ_PCLASS_N). */
   uint8_t pclass_rr;		/* Round-robin victim once full. */
+  PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
+  uint8_t ppfx_n;		/* Slots in use (0..LJ_PPFX_N). */
+  uint8_t ppfx_rr;		/* Round-robin victim once full. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)
