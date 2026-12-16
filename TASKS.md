@@ -7,6 +7,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph36-59: 24 string/buffer/format/pattern/JIT/GC/sort phases (`547fb0c`..`9ae0ee2`)
 - [x] Ph60-67: `#t` hint, 4-wide intern sweep, compiled class descriptors, dense concat, GC prefetch, gsub setup, intern hit cache, FNEW upvalue resolution (`78b09fd`..`140b4a6`)
 - [x] Ph68: reuse probed main hash node in table insertion (`984ad63`)
+- [x] Ph69: digit-group reverse decimal writers in `lj_strfmt.c` (`929a880`)
 
 ## Queue
 - [ ] String intern miss: guard the secondary-hash low-bit test on the existing
@@ -28,14 +29,6 @@ measurements, A/B tables and regression notes for every done item live in
   paths split into cold helpers. Profile: `lj_alloc_free` 6.7% macro / 7.9%
   upstream, hotspot lines 1372/1400/1415. Preserve `IS_DIRECT_BIT`, top/dv,
   trim and `release_checks`; add a fragmentation/consolidation regression test.
-- [ ] Fixed-width decimal formatting: split `strfmt_wdec32rev()` and
-  `strfmt_wdec64rev()` in `lj_strfmt.c` at 1e4/1e8 into independent digit
-  groups, like `lj_strfmt_wint()` already does for forward writes, to break the
-  serial `/100` dependency chain behind `lj_strfmt_putfxint()`. Profile: suite
-  `lj_strfmt_wint` 1.52% + `lj_strfmt_putfxint` 0.74%, macro format row 0.73%;
-  not the rejected `wfnum`/G14/k-8 or `wint`/`wuint9` paths. Cover zero, signed,
-  precision/width and 64-bit cases in a regression test.
-
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
 - ph42c cdata int64 `%` node reuse; ph43/44/44b/45 `wfnum` G14/integral/k-8 and `wint`/`wuint9` number formatting; ph46 pattern prefix scans; ph47 payload copy; ph48 pool/shrink; ph49 short-key hash inline; ph50 const-int `%` fold; ph51 bracket classes; ph52 bump chunks; ph53 upvalue-free FNEW/UCLO recording; ph54 internalized `table.sort`; ph60 `lj_tab_newkey` fast/slow split, `clearhpart` range clearing and clear-only-non-nil keys (all neutral; the last is also incorrect because main-position hash slots live below `freetop`). Do not re-add a fixed pool budget or an eager `poolput` growth (both regress `iter/next`/`iter/pairs`), and do not drop the per-class chunk charge from the retention budget (variant C measured `iter/next` +15% and `string/format` +10% against phase 52).
