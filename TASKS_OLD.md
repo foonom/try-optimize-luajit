@@ -176,3 +176,9 @@ are in the matching `BENCH_LOG.md` phase section.
 - [x] Ph51 Compiled bracket classes in the pattern matcher (`c8ab398`)
 - [x] Ph52 Per-class bump chunks for fresh short strings (`0b67a4b`)
 - [x] Ph53 Upvalue-free FNEW closures + safe UCLO in traces (`0f52948`)
+
+## Archived `src/` optimization index (Ph54-Ph57)
+- [x] Ph54 Internalized `table.sort` comparator and array access (`0c31345`)
+- [x] Ph55 Inline sparse ARX hash for all >8 B keys + 32-byte inline compare (`86887bb`)
+- [x] Ph56 Two-digit decimal + byte-pair hex integer formatting (`9549343`)
+- [x] Ph57 Inline dead-string recycling in the GC string sweep (`08ff0b8`)

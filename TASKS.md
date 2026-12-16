@@ -4,11 +4,7 @@ measurements, A/B tables and regression notes for every done item live in
 `BENCH_LOG.md` (section per phase); this file only keeps the index.
 
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
-- [x] Ph36-53: 21 string/buffer/format/pattern/GC/JIT phases (`547fb0c`..`0f52948`, details in `TASKS_OLD.md`)
-- [x] Ph54 Internalized `table.sort` comparator and array access (`0c31345`)
-- [x] Ph55 Inline sparse ARX hash for all >8 B keys + 32-byte inline compare (`86887bb`)
-- [x] Ph56 Two-digit decimal + byte-pair hex integer formatting (`9549343`)
-- [x] Ph57 Inline dead-string recycling in the GC string sweep (`08ff0b8`)
+- [x] Ph36-57: 22 string/buffer/format/pattern/JIT/GC/sort phases (`547fb0c`..`08ff0b8`, details in `TASKS_OLD.md`)
 
 ## Queue
 - (empty: the next iteration is a discovery turn, see AGENTS.md rule 2)
