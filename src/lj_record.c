@@ -2762,11 +2762,31 @@ void lj_record_ins(jit_State *J)
     goto nyibc;
 
   case BC_UCLO: {
-    /* Closing is a no-op if no open upvalue is at/above the level. */
+    /* Closing is a no-op if no open upvalue is at/above the level.
+    ** Check both the current frame and all child prototypes: a trace is
+    ** shared between invocations, and another invocation may have created
+    ** an open upvalue from a child closure before reaching this bytecode.
+    */
     GCupval *uv = gcref(J->L->openupval) ?
 		  gco2uv(gcref(J->L->openupval)) : NULL;
     if (uv && uvval(uv) >= J->L->base + ra)
       goto nyibc;
+    if ((J->pt->flags & PROTO_CHILD)) {
+      ptrdiff_t i, n = (ptrdiff_t)J->pt->sizekgc;
+      GCRef *kr = mref(J->pt->k, GCRef) - 1;
+      for (i = 0; i < n; i++, kr--) {
+	GCobj *o = gcref(*kr);
+	if (o->gch.gct == ~LJ_TPROTO) {
+	  GCproto *cpt = gco2pt(o);
+	  MSize j, nuv = cpt->sizeuv;
+	  for (j = 0; j < nuv; j++) {
+	    uint32_t v = proto_uv(cpt)[j];
+	    if ((v & PROTO_UV_LOCAL) && (v & 0xff) >= ra)
+	      goto nyibc;
+	  }
+	}
+      }
+    }
     if (ra < J->maxslot) J->maxslot = ra;  /* Shrink used slots. */
     break;
     }

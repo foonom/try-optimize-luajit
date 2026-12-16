@@ -6,8 +6,9 @@
 -- also hit the trailing "UCLO 0,0"), which blacklisted the whole prototype and
 -- left realistic callback loops interpreted. The recorder now materializes an
 -- upvalue-free closure with a CALL to lj_func_newL_jit and treats UCLO as a
--- no-op when no open upvalue reaches the level. Closures that do capture a
--- local still take the NYI fallback, so their behaviour must be unchanged.
+-- no-op only when no open upvalue reaches the level and no child prototype
+-- can capture a local at/above it. Closures that capture a local still take
+-- the NYI fallback, so their behaviour must be unchanged.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 
@@ -104,3 +105,54 @@ local function upvalue(n)
 end
 h.eq(upvalue(10), 55, "upvalue closure result")
 h.jit_consistent(upvalue, "closure with upvalue", n)
+
+-- An early return in a loop is compiled as UCLO 0 before RET. This function
+-- has an upvalue-free child prototype, so closing is a no-op in every
+-- invocation; its return side trace must record instead of reporting
+-- "NYI: bytecode UCLO".
+local function uclo_return(n, makechild, early)
+  local dummy
+  if makechild then dummy = function() return 1 end end
+  local s = 0
+  for i = 1, n do
+    s = s + i
+    if early and i == 2000 then return s, dummy end
+  end
+  return s, dummy
+end
+h.eq(uclo_return(3000, false, true), 2001000, "UCLO early return")
+h.eq(uclo_return(3000, false, false), 4501500, "UCLO normal return")
+h.jit_consistent(uclo_return, "UCLO early return", 3000, false, true)
+h.assert_traced(function() uclo_return(3000, false, true) end,
+  "UCLO return path with upvalue-free child")
+
+-- A loop trace is shared between invocations, so a UCLO inside it cannot be
+-- treated as a no-op merely because the recording invocation has no open
+-- upvalue. If a child prototype can capture a local at/above the UCLO level,
+-- another invocation may have created an open upvalue before entering the
+-- same trace; the recorder must keep the conservative NYI fallback there.
+local captured
+local function capture_before_loop(cap, ret)
+  local x = 12345
+  if cap then
+    local g = function() return x end
+    captured = g
+  end
+  local s = 0
+  for i = 1, 2000 do
+    if ret and i == 1500 then return i end
+    s = s + i
+  end
+  return s
+end
+local bad_ret, bad_uv = 0, 0
+for _ = 1, 100 do
+  if capture_before_loop(false, true) ~= 1500 then bad_ret = bad_ret + 1 end
+end
+for _ = 1, 20 do
+  if capture_before_loop(true, true) ~= 1500 then bad_ret = bad_ret + 1 end
+  collectgarbage("collect")
+  if captured() ~= 12345 then bad_uv = bad_uv + 1 end
+end
+h.eq(bad_ret, 0, "UCLO return path keeps result with pre-loop upvalue")
+h.eq(bad_uv, 0, "UCLO return path closes pre-loop upvalue")

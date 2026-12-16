@@ -112,8 +112,15 @@ local function trace_has_tnew(asize)
 end
 
 jit.flush()
-for _ = 1, 100 do bounded(32) end
-local found, tr = trace_has_tnew(MAXBOUND + 1)
+local found, tr
+-- Hot counters are indexed by bytecode address, so process layout can defer
+-- the root trace that carries TNEW. Poll in batches instead of assuming the
+-- first 100 calls are enough; the cap still fails if the optimization is gone.
+for _ = 1, 20 do
+  for _ = 1, 100 do bounded(32) end
+  found, tr = trace_has_tnew(MAXBOUND + 1)
+  if found then break end
+end
 h.ok(found, "bounded table.new() is recorded as IR_TNEW with the bound size")
 if found then
   h.ok(tr ~= nil, "the bounded table.new() trace is live")
