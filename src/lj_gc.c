@@ -40,8 +40,11 @@
 */
 #if defined(__GNUC__) || defined(__clang__)
 #define GC_PREFETCH(p)		__builtin_prefetch((const void *)(p), 0, 1)
+/* High-locality hint for a line that is consumed within a few dozen cycles. */
+#define GC_PREFETCH_HOT(p)	__builtin_prefetch((const void *)(p), 0, 3)
 #else
 #define GC_PREFETCH(p)		((void)0)
+#define GC_PREFETCH_HOT(p)	((void)0)
 #endif
 
 /* Macros to set GCobj colors and flags. */
@@ -491,7 +494,9 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 ** Inline, so the sweep step walks a batch of chains without a call per chain;
 ** the per-dead-string recycling is inline as well. The head value and the
 ** other-white mask are passed in: the step already loaded the head to skip
-** empty chains and computes the mask once per batch.
+** empty chains and computes the mask once per batch. The chain head is only
+** written back when a node died, since otherwise the relinked list is the
+** same value the bucket already holds.
 */
 static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
 				   uintptr_t u, int ow)
@@ -519,7 +524,9 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
     if (next) GC_PREFETCH(next);  /* Pipeline the next chain node. */
     o = next;
   }
-  setgcrefp(*chain, (gcrefu(q) | (u & 1)));
+  /* Skip writing a chain head back when no node in the chain died. */
+  if (LJ_UNLIKELY(gcrefu(q) != (u & ~(uintptr_t)1)))
+    setgcrefp(*chain, (gcrefu(q) | (u & 1)));
 }
 
 /* Check whether we can clear a key or a value slot from a table. */
@@ -770,17 +777,38 @@ static size_t gc_onestep(lua_State *L)
     ** one-chain path for the last (up to three) slots of the table. The table
     ** pointer stays in a local because nothing in the sweep can resize or
     ** rehash the intern table.
+    **
+    ** Unlike the buckets, the first node of each chain is a random access, so
+    ** sweeping four chains one after the other serialises four misses. The
+    ** head nodes of the next four-chain group are prefetched while the current
+    ** group is swept (high locality: they are used within a few hundred
+    ** cycles), and the first group's nodes are prefetched before the loop.
+    ** Empty buckets prefetch the zero address, which is a no-op hint and
+    ** avoids a data-dependent branch per chain; the eight inserted prefetches
+    ** are cheap next to the miss they overlap.
     */
     end = e - i + 1;
     if (end > GCSWEEPSTRMAX) end = GCSWEEPSTRMAX;
     end += i;
     {
       int ow = otherwhite(g);
+      if (i + 4 <= end) {
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i]));
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+1]));
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+2]));
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+3]));
+      }
       while (i + 4 <= end) {
 	uintptr_t u0 = gcrefu(tab[i]);
 	uintptr_t u1 = gcrefu(tab[i+1]);
 	uintptr_t u2 = gcrefu(tab[i+2]);
 	uintptr_t u3 = gcrefu(tab[i+3]);
+	if (i + 8 <= end) {
+	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+4]));
+	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+5]));
+	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+6]));
+	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+7]));
+	}
 	if (LJ_UNLIKELY(u0 != 0)) gc_sweepstr(g, &tab[i], u0, ow);
 	if (LJ_UNLIKELY(u1 != 0)) gc_sweepstr(g, &tab[i+1], u1, ow);
 	if (LJ_UNLIKELY(u2 != 0)) gc_sweepstr(g, &tab[i+2], u2, ow);
