@@ -1266,10 +1266,16 @@ static void add_capture(MatchState *ms, luaL_Buffer *b, int i,
   }
 }
 
-static void add_s(MatchState *ms, luaL_Buffer *b, const char *s, const char *e)
+typedef struct GSubRepl {
+  const char *s;	/* Replacement template, NULL for function/table. */
+  size_t l;		/* Template length. */
+} GSubRepl;
+
+static void add_s(MatchState *ms, luaL_Buffer *b, const char *s, const char *e,
+		  GSubRepl r)
 {
-  size_t l, i;
-  const char *news = lua_tolstring(ms->L, 3, &l);
+  size_t i, l = r.l;
+  const char *news = r.s;
   for (i = 0; i < l; i++) {
     if (news[i] != L_ESC) {
       luaL_addchar(b, news[i]);
@@ -1287,15 +1293,14 @@ static void add_s(MatchState *ms, luaL_Buffer *b, const char *s, const char *e)
 }
 
 static void add_value(MatchState *ms, luaL_Buffer *b,
-		      const char *s, const char *e)
+		      const char *s, const char *e, GSubRepl r)
 {
   lua_State *L = ms->L;
+  if (r.s != NULL) {
+    add_s(ms, b, s, e, r);
+    return;
+  }
   switch (lua_type(L, 3)) {
-    case LUA_TNUMBER:
-    case LUA_TSTRING: {
-      add_s(ms, b, s, e);
-      return;
-    }
     case LUA_TFUNCTION: {
       int n;
       lua_pushvalue(L, 3);
@@ -1330,9 +1335,17 @@ LJLIB_CF(string_gsub)
   MatchState ms;
   PatternPrefix pp;
   luaL_Buffer b;
+  GSubRepl repl;
   if (!(tr == LUA_TNUMBER || tr == LUA_TSTRING ||
 	tr == LUA_TFUNCTION || tr == LUA_TTABLE))
     lj_err_arg(L, 3, LJ_ERR_NOSFT);
+  /* The replacement string/number is invariant across the whole gsub loop,
+  ** so resolve it once instead of calling lua_type()/lua_tolstring() for
+  ** every match. Function/table replacements keep the dynamic lookup. */
+  repl.s = NULL;
+  repl.l = 0;
+  if (tr == LUA_TNUMBER || tr == LUA_TSTRING)
+    repl.s = lua_tolstring(L, 3, &repl.l);
   luaL_buffinit(L, &b);
   ms.L = L;
   ms.pc_memo = NULL;
@@ -1353,7 +1366,7 @@ LJLIB_CF(string_gsub)
     e = match(&ms, src, p);
     if (e) {
       n++;
-      add_value(&ms, &b, src, e);
+      add_value(&ms, &b, src, e, repl);
     }
     if (e && e>src) /* non empty match? */
       src = e;  /* skip it */
