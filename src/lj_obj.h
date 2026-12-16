@@ -651,7 +651,8 @@ typedef struct StrInternState {
 ** class source bytes themselves, so a reused pattern-string address can never
 ** produce a false hit: the map is a pure function of those bytes.
 */
-#define LJ_PCLASS_N		8
+#define LJ_PCLASS_BITS		4
+#define LJ_PCLASS_N		(1 << LJ_PCLASS_BITS)
 #define LJ_PCLASS_MAXSRC	16	/* Longer classes keep the per-byte scan. */
 
 typedef struct PClassSlot {
@@ -675,7 +676,7 @@ typedef struct PClassSlot {
 typedef struct PPfxSlot {
   const char *p;	/* Pattern prefix key pointer. */
   uint8_t span;		/* Source bytes validated (1..LJ_PPFX_MAXSRC). */
-  uint8_t kind;		/* PAT_NONE, PAT_LITERAL or PAT_SINGLE. */
+  uint8_t kind;		/* PAT_NONE, PAT_LITERAL, PAT_SINGLE or PAT_FRONTIER. */
   uint8_t c;		/* Literal byte for PAT_LITERAL. */
   uint8_t poff;		/* Offset of first consuming item from p. */
   uint8_t eoff;		/* Offset of classend() result from p. */
@@ -721,7 +722,6 @@ typedef struct global_State {
   MSize strchunkbytes;		/* Bytes held in arena chunks. */
   MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
   PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
-  uint8_t pclass_n;		/* Slots in use (0..LJ_PCLASS_N). */
   uint8_t pclass_rr;		/* Round-robin victim once full. */
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
   uint8_t ppfx_n;		/* Slots in use (0..LJ_PPFX_N). */

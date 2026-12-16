@@ -170,6 +170,7 @@ typedef struct MatchState {
   lua_State *L;
   int level;  /* total number of captures (finished or unfinished) */
   int depth;
+  PClassSlot *pc_memo;  /* Class descriptor last resolved in this call. */
   struct {
     const char *init;
     ptrdiff_t len;
@@ -303,16 +304,28 @@ static LJ_NOINLINE void escclass_compile(uint32_t *map, int cl)
 ** `%class' items are compiled. The map is a pure function of the item source
 ** bytes, so a slot is validated against those bytes: a pattern string that
 ** was freed and another one allocated at the same address can then never
-** return a stale map. Slots are searched linearly (patterns rarely hold more
-** than a few classes) and evicted round-robin, so two classes that sit next to
-** each other in a pattern cannot keep evicting one another.
+** return a stale map. Slots are placed by a hash of the pattern pointer with
+** linear probing (so a hit costs one lookup, not a scan of every slot);
+** eviction is round-robin once the table is full, so two classes that sit
+** next to each other in a pattern cannot keep evicting one another.
 */
-static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p)
+static LJ_AINLINE int pclass_hash(const char *p)
+{
+  return (int)(((uint32_t)(uintptr_t)p * 2654435761u) >>
+	       (32 - LJ_PCLASS_BITS));
+}
+
+/* Install the class item at p into slot `slot' (the first empty slot in its
+** probe chain) or, when slot < 0 (the table is full), into the round-robin
+** victim slot.
+*/
+static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p,
+					      int slot)
 {
   global_State *g = G(ms->L);
   const char *ec;
   MSize len;
-  int n = g->pclass_n, cbits = 0;
+  int cbits = 0;
   PClassSlot *pc;
   if (*p == L_ESC) {  /* Single `%class' item: two source bytes. */
     if (LJ_UNLIKELY(p[1] == '\0'))
@@ -326,13 +339,11 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p)
     if (LJ_UNLIKELY(len > LJ_PCLASS_MAXSRC))
       return NULL;  /* Rare: keep the per-byte scan for very long classes. */
   }
-  if (n < LJ_PCLASS_N) {
-    pc = &g->pclass[n];
-    g->pclass_n = (uint8_t)(n + 1);
-  } else {
-    pc = &g->pclass[g->pclass_rr];
-    g->pclass_rr = (uint8_t)((g->pclass_rr + 1) & (LJ_PCLASS_N - 1));
+  if (slot < 0) {
+    slot = g->pclass_rr;
+    g->pclass_rr = (uint8_t)((slot + 1) & (LJ_PCLASS_N - 1));
   }
+  pc = &g->pclass[slot];
   memcpy(pc->src, p, len);
   pc->len = (uint8_t)len;
   pc->p = p;
@@ -360,17 +371,33 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p)
 */
 static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
 {
-  global_State *g = G(ms->L);
-  int i, n = g->pclass_n;
-  for (i = 0; i < n; i++) {
+  PClassSlot *memo = ms->pc_memo;
+  global_State *g;
+  int h, i;
+  if (memo != NULL && memo->p == p)
+    return memo;
+  g = G(ms->L);
+  h = pclass_hash(p);
+  i = h;
+  do {
     PClassSlot *pc = &g->pclass[i];
+    if (pc->p == NULL) {
+      pc = bclass_install(ms, p, i);  /* First empty slot in the chain. */
+      ms->pc_memo = pc;
+      return pc;
+    }
     if (pc->p == p) {
       uint8_t j = 0, len = pc->len;
       while (j < len && pc->src[j] == (uint8_t)p[j]) j++;
-      if (j == len) return pc;
+      if (j == len) {
+	ms->pc_memo = pc;
+	return pc;
+      }
     }
-  }
-  return bclass_install(ms, p);
+    i = (i + 1) & (LJ_PCLASS_N - 1);
+  } while (i != h);
+  ms->pc_memo = bclass_install(ms, p, -1);  /* Full: evict round-robin. */
+  return ms->pc_memo;
 }
 
 /* Test one byte against a compiled class descriptor. Frequent single-char
@@ -475,6 +502,34 @@ static LJ_NOINLINE const char *bclass_find_start(MatchState *ms,
   return s < e ? s : NULL;
 }
 
+/* Return the next position at or after s where the leading `%f' item whose
+** class source starts at p matches: the previous byte is outside the class
+** and the current byte (the trailing NUL at src_end) is inside it. Returns
+** NULL when no position can match. A class too long to cache returns s
+** unchanged, so match() evaluates the same frontier at s as before.
+*/
+static LJ_NOINLINE const char *bclass_frontier_find(MatchState *ms,
+						    const char *p,
+						    const char *s)
+{
+  const char *e = ms->src_end;
+  PClassSlot *pc = bclass_slot(ms, p);
+  int pm;
+  if (LJ_UNLIKELY(pc == NULL))
+    return s;
+  pm = bclass_ismatch(pc, s == ms->src_init ? 0 : uchar(*(s-1)));
+  for (;;) {
+    int c = s < e ? uchar(*s) : 0;
+    int cm = bclass_ismatch(pc, c);
+    if (!pm && cm)
+      return s;
+    if (s >= e)
+      return NULL;
+    pm = cm;
+    s++;
+  }
+}
+
 /* Count the maximum expansion of a compiled class item: one pass over the
 ** character-class bitmask for frequent `%class' items, or over the accept map
 ** for everything else.
@@ -513,12 +568,13 @@ typedef struct PatternPrefix {
   const char *p;	/* Start of the first consuming item. */
   const char *ep;	/* End of that item (points at quantifier or next item). */
   int c;		/* Literal byte for PAT_LITERAL. */
-  int kind;		/* PAT_NONE, PAT_LITERAL or PAT_SINGLE. */
+  int kind;		/* PAT_NONE, PAT_LITERAL, PAT_SINGLE or PAT_FRONTIER. */
 } PatternPrefix;
 
 #define PAT_NONE	0
 #define PAT_LITERAL	1
 #define PAT_SINGLE	2
+#define PAT_FRONTIER	3
 
 /* Parse the prefix of a pattern and record how many leading pattern bytes
 ** determine the result (the NUL terminator is included when read).
@@ -539,6 +595,16 @@ static void pattern_prefix_parse(MatchState *ms, const char *p,
   }
   if (*p == '\0' || *p == ')' || *p == '$') {
     *pspan = (MSize)(p - start) + 1;
+    return;
+  }
+  if (*p == L_ESC && *(p+1) == 'f' && *(p+2) == '[') {
+    /* A `%f' frontier consumes no input and takes no quantifier, so a match
+    ** can only start where the frontier holds; the class end is parsed once
+    ** and recorded for the start-position scan. */
+    pp->p = p;
+    pp->ep = classend(ms, p+2);
+    pp->kind = PAT_FRONTIER;
+    *pspan = (MSize)(pp->ep - start) + 1;
     return;
   }
   if (*p == L_ESC && (*(p+1) == 'b' || *(p+1) == 'f' ||
@@ -642,6 +708,8 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
 	s++;
     }
     return s < e ? s : NULL;
+  } else if (pp->kind == PAT_FRONTIER) {
+    return bclass_frontier_find(ms, pp->p + 2, s);
   }
   return s;
 }
@@ -1021,6 +1089,7 @@ static int str_find_aux(lua_State *L, int find)
     int anchor = 0;
     if (*pstr == '^') { pstr++; anchor = 1; }
     ms.L = L;
+    ms.pc_memo = NULL;
     ms.src_init = strdata(s);
     ms.src_end = strdata(s) + s->len;
     pattern_prefix(&ms, pstr, p->len - (MSize)(pstr - strdata(p)) + 1, &pp);
@@ -1070,6 +1139,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
   MatchState ms;
   PatternPrefix pp;
   ms.L = L;
+  ms.pc_memo = NULL;
   ms.src_init = s;
   ms.src_end = s + str->len;
   pattern_prefix(&ms, p, pat->len + 1, &pp);
@@ -1190,6 +1260,7 @@ LJLIB_CF(string_gsub)
     lj_err_arg(L, 3, LJ_ERR_NOSFT);
   luaL_buffinit(L, &b);
   ms.L = L;
+  ms.pc_memo = NULL;
   ms.src_init = src;
   ms.src_end = src+srcl;
   pattern_prefix(&ms, p, (MSize)plen + 1, &pp);
