@@ -272,8 +272,35 @@ static LJ_NOINLINE void bclass_compile(uint32_t *map, const char *p,
     for (i = 0; i < 8; i++) map[i] = ~map[i];
 }
 
-/* Return the compiled accept set for a class, or NULL if the class is too
-** long to identify cheaply. The map is a pure function of the class source
+/* For a single `%class' item that is one of the frequent character classes,
+** return its lj_char_bits mask (high bit set: the class is negated, as in
+** `%A'), else 0. Such an item is tested with the one-byte character table
+** instead of the 256-bit map, which keeps the common `%a'/`%d' loops as cheap
+** as the direct lj_char_isa scan they always had; the map covers the rest
+** (`%A', `%z', punctuation escapes) without re-parsing bytes.
+*/
+static LJ_AINLINE int class_charbits(int cl)
+{
+  if ((cl & 0xc0) == 0x40) {
+    int t = match_class_map[(cl & 0x1f)];
+    if (t)
+      return (cl & 0x20) ? t : (0x80 | t);
+  }
+  return 0;
+}
+
+static LJ_NOINLINE void escclass_compile(uint32_t *map, int cl)
+{
+  int c;
+  for (c = 0; c < 8; c++) map[c] = 0;
+  for (c = 0; c < 256; c++)
+    if (match_class(c, cl))
+      map[c >> 5] |= 1u << (c & 31);
+}
+
+/* Return the compiled accept set for a class item, or NULL if the item is too
+** long to identify cheaply. Both bracket classes (`[...]') and single
+** `%class' items are compiled. The map is a pure function of the item source
 ** bytes, so a slot is validated against those bytes: a pattern string that
 ** was freed and another one allocated at the same address can then never
 ** return a stale map. Slots are searched linearly (patterns rarely hold more
@@ -283,12 +310,22 @@ static LJ_NOINLINE void bclass_compile(uint32_t *map, const char *p,
 static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p)
 {
   global_State *g = G(ms->L);
-  const char *ec = classend(ms, p) - 1;  /* At the closing ']'. */
-  MSize len = (MSize)(ec - p) + 1;
-  int n = g->pclass_n;
+  const char *ec;
+  MSize len;
+  int n = g->pclass_n, cbits = 0;
   PClassSlot *pc;
-  if (LJ_UNLIKELY(len > LJ_PCLASS_MAXSRC))
-    return NULL;  /* Rare: keep the per-byte scan for very long classes. */
+  if (*p == L_ESC) {  /* Single `%class' item: two source bytes. */
+    if (LJ_UNLIKELY(p[1] == '\0'))
+      lj_err_caller(ms->L, LJ_ERR_STRPATE);  /* Same as classend(). */
+    ec = p + 1;
+    len = 2;
+    cbits = class_charbits(uchar(p[1]));
+  } else {
+    ec = classend(ms, p) - 1;  /* At the closing ']'. */
+    len = (MSize)(ec - p) + 1;
+    if (LJ_UNLIKELY(len > LJ_PCLASS_MAXSRC))
+      return NULL;  /* Rare: keep the per-byte scan for very long classes. */
+  }
   if (n < LJ_PCLASS_N) {
     pc = &g->pclass[n];
     g->pclass_n = (uint8_t)(n + 1);
@@ -300,14 +337,20 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p)
   pc->len = (uint8_t)len;
   pc->p = p;
   pc->ep = ec + 1;
-  bclass_compile(pc->map, p, ec);
+  pc->cbits = (uint8_t)cbits;
+  if (cbits == 0) {
+    if (*p == L_ESC)
+      escclass_compile(pc->map, uchar(p[1]));
+    else
+      bclass_compile(pc->map, p, ec);
+  }
   return pc;
 }
 
-/* Return the cached descriptor (class end plus accept set) for the bracket
-** class at p, or NULL if the class is too long to cache. The class end is part
-** of the descriptor, so a hit replaces both the classend() scan and the
-** per-byte matchbracketclass() test with one table lookup.
+/* Return the cached descriptor (class end plus accept set) for the class item
+** at p, or NULL if the item is too long to cache. The class end is part of the
+** descriptor, so a hit replaces both the classend() scan and the per-byte
+** test with one table lookup.
 **
 ** A hit needs only the slot's source bytes, which are compared byte by byte:
 ** the class end and the accept set are a pure function of those bytes, so
@@ -330,9 +373,18 @@ static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
   return bclass_install(ms, p);
 }
 
-static LJ_AINLINE int bclass_ismatch(const uint32_t *map, int c)
+/* Test one byte against a compiled class descriptor. Frequent single-char
+** classes test the lj_char_bits table (with the optional negation folded in);
+** everything else tests its accept map.
+*/
+static LJ_AINLINE int bclass_ismatch(PClassSlot *pc, int c)
 {
-  return (int)((map[c >> 5] >> (c & 31)) & 1u);
+  uint32_t cb = pc->cbits;
+  if (LJ_LIKELY(cb != 0)) {
+    uint32_t v = lj_char_isa(c, cb & 0x7f);
+    return (cb & 0x80) ? !v : v != 0;
+  }
+  return (int)((pc->map[c >> 5] >> (c & 31)) & 1u);
 }
 
 /* Plain per-byte scan of a bracket class. Still used for single-byte tests
@@ -380,37 +432,73 @@ static LJ_NOINLINE int singlematch(int c, const char *p, const char *ep)
 */
 #define LJ_PCLASS_MINSCAN	16
 
-/* Skip forward to the next position where the bracket class can match. */
+/* Skip forward to the next position where the class item can match. Both
+** bracket classes and single `%class' items use the compiled descriptor; the
+** frequent `%class' bitmask and the accept map each get their own tight loop
+** so there is no per-byte branch selecting between them.
+*/
 static LJ_NOINLINE const char *bclass_find_start(MatchState *ms,
-						 const char *p, const char *ec,
+						 const char *p, const char *ep,
 						 const char *s)
 {
   const char *e = ms->src_end;
   if (LJ_LIKELY(e - s >= LJ_PCLASS_MINSCAN)) {
     PClassSlot *pc = bclass_slot(ms, p);
     if (LJ_LIKELY(pc != NULL)) {
-      const uint32_t *map = pc->map;
-      while (s < e && !bclass_ismatch(map, uchar(*s)))
-	s++;
+      uint32_t cb = pc->cbits;
+      if (cb) {
+	uint32_t t = cb & 0x7f;
+	if (cb & 0x80)
+	  while (s < e && lj_char_isa(uchar(*s), t)) s++;
+	else
+	  while (s < e && !lj_char_isa(uchar(*s), t)) s++;
+      } else {
+	const uint32_t *map = pc->map;
+	while (s < e) {
+	  int c = uchar(*s);
+	  if ((map[c >> 5] >> (c & 31)) & 1u) break;
+	  s++;
+	}
+      }
       return s < e ? s : NULL;
     }
   }
-  while (s < e && !matchbracketclass(uchar(*s), p, ec))
-    s++;
+  if (*p == '[') {
+    const char *ec = ep - 1;
+    while (s < e && !matchbracketclass(uchar(*s), p, ec))
+      s++;
+  } else {
+    int cl = uchar(p[1]);
+    while (s < e && !match_class(uchar(*s), cl))
+      s++;
+  }
   return s < e ? s : NULL;
 }
 
-/* Count the maximum expansion of a compiled bracket class in one pass over the
-** accept map.
+/* Count the maximum expansion of a compiled class item: one pass over the
+** character-class bitmask for frequent `%class' items, or over the accept map
+** for everything else.
 */
 static LJ_NOINLINE ptrdiff_t bclass_max_expand(MatchState *ms, PClassSlot *pc,
 					       const char *s)
 {
   ptrdiff_t i = 0;
   const char *e = ms->src_end;
-  const uint32_t *map = pc->map;
-  while ((s+i) < e && bclass_ismatch(map, uchar(*(s+i))))
-    i++;
+  uint32_t cb = pc->cbits;
+  if (cb) {
+    uint32_t t = cb & 0x7f;
+    if (cb & 0x80)
+      while ((s+i) < e && !lj_char_isa(uchar(*(s+i)), t)) i++;
+    else
+      while ((s+i) < e && lj_char_isa(uchar(*(s+i)), t)) i++;
+  } else {
+    const uint32_t *map = pc->map;
+    while ((s+i) < e) {
+      int c = uchar(*(s+i));
+      if (!((map[c >> 5] >> (c & 31)) & 1u)) break;
+      i++;
+    }
+  }
   return i;
 }
 
@@ -547,13 +635,8 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
   if (pp->kind == PAT_LITERAL) {
     return (const char *)memchr(s, pp->c, (size_t)(e-s));
   } else if (pp->kind == PAT_SINGLE) {
-    if (pp->p[0] == '[') {
-      return bclass_find_start(ms, pp->p, pp->ep-1, s);
-    } else if (LJ_LIKELY(pp->p[0] == L_ESC)) {
-      int cl = uchar(pp->p[1]);
-      while (s < e && !match_class(uchar(*s), cl))
-	s++;
-      return s < e ? s : NULL;
+    if (pp->p[0] == '[' || pp->p[0] == L_ESC) {
+      return bclass_find_start(ms, pp->p, pp->ep, s);
     } else {
       while (s < e && !singlematch(uchar(*s), pp->p, pp->ep))
 	s++;
@@ -661,16 +744,15 @@ static const char *min_expand(MatchState *ms, const char *s,
   }
 }
 
-/* min_expand() for a compiled bracket class. */
+/* min_expand() for a compiled class item. */
 static const char *bclass_min_expand(MatchState *ms, const char *s,
 				     const char *ep, PClassSlot *pc)
 {
-  const uint32_t *map = pc->map;
   for (;;) {
     const char *res = match(ms, s, ep+1);
     if (res != NULL)
       return res;
-    else if (s < ms->src_end && bclass_ismatch(map, uchar(*s)))
+    else if (s < ms->src_end && bclass_ismatch(pc, uchar(*s)))
       s++;  /* try with one more repetition */
     else
       return NULL;
@@ -731,8 +813,8 @@ static LJ_NOINLINE int bclass_frontier(MatchState *ms, const char *s,
   if (pc == NULL)
     return -1;  /* Class too long to cache. */
   previous = (s == ms->src_init) ? '\0' : *(s-1);
-  if (bclass_ismatch(pc->map, uchar(previous)) ||
-      !bclass_ismatch(pc->map, uchar(*s)))
+  if (bclass_ismatch(pc, uchar(previous)) ||
+      !bclass_ismatch(pc, uchar(*s)))
     return 0;
   *pep = pc->ep;
   return 1;
@@ -793,50 +875,48 @@ static const char *match(MatchState *ms, const char *s, const char *p)
     if (*(p+1) != '\0') goto dflt;
     if (s != ms->src_end) s = NULL;  /* check end of string */
     break;
-  case '[': {  /* bracket class item */
-    /* Compiled bracket class on a subject long enough to amortize it: one
-    ** lookup yields both the class end and the accept set, so neither the
-    ** class source nor the byte test is re-scanned per position. Short
-    ** subjects and classes too long to cache fall through to the plain path. */
-    PClassSlot *pc = NULL;
-    const char *ep;
-    int m;
-    if (ms->src_end - s >= LJ_PCLASS_MINSCAN)
-      pc = bclass_slot(ms, p);
-    if (pc != NULL) {
-      ep = pc->ep;
-      m = s < ms->src_end && bclass_ismatch(pc->map, uchar(*s));
-      switch (*ep) {
-      case '?': {  /* optional */
-	const char *res;
-	if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
-	  s = res;
-	  break;
-	}
-	p=ep+1;
-	goto init;
-	}
-      case '*':  /* 0 or more repetitions */
-	s = bclass_expand(ms, s, ep, pc);
-	break;
-      case '+':  /* 1 or more repetitions */
-	s = (m ? bclass_expand(ms, s+1, ep, pc) : NULL);
-	break;
-      case '-':  /* 0 or more repetitions (minimum) */
-	s = bclass_min_expand(ms, s, ep, pc);
-	break;
-      default:
-	if (m) { s++; p=ep; goto init; }
-	s = NULL;
-	break;
-      }
-      break;  /* Leave the pattern-item switch. */
-    }
-    }
-    /* fall through */
   default: dflt: {  /* it is a pattern item */
     const char *ep;
     int m;
+    /* Compiled class item (bracket class or single `%class') on a subject long
+    ** enough to amortize it: one lookup yields both the item end and the
+    ** accept set, so neither the class source nor the byte test is re-scanned
+    ** per position and the run-length loops below test one bit per byte.
+    ** Short subjects and classes too long to cache fall through to the plain
+    ** path. */
+    if ((*p == '[' || *p == L_ESC) &&
+	ms->src_end - s >= LJ_PCLASS_MINSCAN) {
+      PClassSlot *pc = bclass_slot(ms, p);
+      if (pc != NULL) {
+	ep = pc->ep;
+	m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
+	switch (*ep) {
+	case '?': {  /* optional */
+	  const char *res;
+	  if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
+	    s = res;
+	    break;
+	  }
+	  p=ep+1;
+	  goto init;
+	  }
+	case '*':  /* 0 or more repetitions */
+	  s = bclass_expand(ms, s, ep, pc);
+	  break;
+	case '+':  /* 1 or more repetitions */
+	  s = (m ? bclass_expand(ms, s+1, ep, pc) : NULL);
+	  break;
+	case '-':  /* 0 or more repetitions (minimum) */
+	  s = bclass_min_expand(ms, s, ep, pc);
+	  break;
+	default:
+	  if (m) { s++; p=ep; goto init; }
+	  s = NULL;
+	  break;
+	}
+	break;  /* Leave the pattern-item switch. */
+      }
+    }
     if (*p == L_ESC || *p == '[' || *p == '.') {
       ep = classend(ms, p);  /* points to what is next */
       m = s<ms->src_end && singlematch(uchar(*s), p, ep);
