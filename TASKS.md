@@ -10,9 +10,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph74: cache `lj_str_haspattern()` in `GCstr.hashalg` bits with byte table (`0e1527f`)
 - [x] Ph75: lean fixed-string `string.find()` leaf + inline arg fast paths (`1e3cf1b`)
 - [x] Ph76: literal-run `match()` loop + long-run `gsub()` fast path (`cfc6527`)
+- [x] Ph77: allocator smallbin/dv split + lean large-treebin merge checks (`61440a8`)
 
 ## Queue
-- [ ] Add a lean `lj_alloc_malloc` smallbin/dv split path and cut `free_forward`/`free_bin` large-treebin merge/insert checks; keep phase-72 free fast-path semantics (tables macro allocator ~33%, `free_forward` 13.4%, `free_bin` 6.9%, `malloc` 6.3%).
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
