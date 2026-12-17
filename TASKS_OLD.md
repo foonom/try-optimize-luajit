@@ -197,3 +197,10 @@ are in the matching `BENCH_LOG.md` phase section.
 - [x] Ph65 pattern call-setup/slot caching + gsub replacement setup hoist (`8efba54`)
 - [x] Ph66 signature-indexed direct-mapped intern hit cache in `lj_str_new()` (`4faafb7`)
 - [x] Ph67 upvalue-capturing `BC_FNEW` recording + direct local-upvalue resolution (`140b4a6`)
+
+## Archived `src/` optimization index (Ph68-Ph72)
+- [x] Ph68 Reuse probed main hash node in table insertion (`984ad63`)
+- [x] Ph69 Digit-group reverse decimal writers in `lj_strfmt.c` (`929a880`)
+- [x] Ph70 Next-group GC string-sweep head prefetch + unchanged-head store skip (`05f20a8`)
+- [x] Ph71 Primary-only string intern chain walk gated on `g->str.second` (`42bd9e8`)
+- [x] Ph72 Allocator free small-chunk fast path + split consolidation helpers (`4f472db`)
