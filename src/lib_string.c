@@ -9,6 +9,12 @@
 #define lib_string_c
 #define LUA_LIB
 
+#if defined(__GNUC__) || defined(__clang__)
+#define LJ_STRING_COLD	__attribute__((cold))
+#else
+#define LJ_STRING_COLD
+#endif
+
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
@@ -1174,6 +1180,39 @@ static LJ_AINLINE int push_captures(MatchState *ms, const char *s, const char *e
   return nlevels;  /* number of strings pushed */
 }
 
+/* Length of the leading run of unquantified plain literal items in p.
+** Mirrors str_lit_bits semantics used by match(): the run stops before any
+** special item, NUL, or a byte followed by a quantifier. */
+static LJ_AINLINE ptrdiff_t pattern_lit_run(const char *p)
+{
+  const char *q = p;
+  uint8_t b = str_lit_bits[uchar(*q)];
+  while (b & 1) {
+    uint8_t nb = str_lit_bits[uchar(q[1])];
+    if (nb & 2)
+      break;
+    q++;
+    b = nb;
+  }
+  return q - p;
+}
+
+/* A leading literal run longer than this is checked with one memcmp() per
+** candidate instead of the byte-at-a-time loop in match(). The gsub fast
+** entry also requires a long enough source to amortize its setup. */
+#define LJ_LIT_RUN_MIN	8
+#define LJ_LIT_SRC_MIN	128
+
+/* Compare a long leading literal run against the source at s. */
+static LJ_AINLINE const char *pattern_lit_match(MatchState *ms,
+						const char *q, ptrdiff_t n,
+						const char *s)
+{
+  if (n > ms->src_end - s || memcmp(s, q, (size_t)n) != 0)
+    return NULL;
+  return s + n;
+}
+
 static int str_find_aux(lua_State *L, int find)
 {
   TValue *o = L->base;
@@ -1452,7 +1491,167 @@ static void add_value(MatchState *ms, luaL_Buffer *b,
   luaL_addvalue(b);  /* add result to accumulator */
 }
 
-LJLIB_CF(string_gsub)
+/* Cold copies of the replacement helpers for the long-run gsub loop.
+** Keeping the common add_value()/add_s()/add_capture() call graph unchanged
+** preserves the compiler's inlining into string_gsub_core() for short
+** patterns, which is otherwise perturbed by the extra cold callers.
+*/
+static LJ_NOINLINE LJ_STRING_COLD void
+add_capture_lit(MatchState *ms, luaL_Buffer *b, int i,
+		const char *s, const char *e)
+{
+  if (i >= ms->level) {
+    if (i == 0)  /* ms->level == 0, too */
+      luaL_addlstring(b, s, (size_t)(e - s));
+    else
+      lj_err_caller(ms->L, LJ_ERR_STRCAPI);
+  } else {
+    ptrdiff_t l = ms->capture[i].len;
+    if (l == CAP_UNFINISHED) lj_err_caller(ms->L, LJ_ERR_STRCAPU);
+    if (l == CAP_POSITION) {
+      push_onecapture(ms, i, s, e);
+      luaL_addvalue(b);
+    } else {
+      /* Copy the captured bytes directly. Interning the substring only to
+      ** copy it into the output buffer just adds GC work to every gsub().
+      */
+      luaL_addlstring(b, ms->capture[i].init, (size_t)l);
+    }
+  }
+}
+
+static LJ_NOINLINE LJ_STRING_COLD void
+add_s_lit(MatchState *ms, luaL_Buffer *b, const char *s, const char *e,
+	  GSubRepl r)
+{
+  size_t i, l = r.l;
+  const char *news = r.s;
+  for (i = 0; i < l; i++) {
+    if (news[i] != L_ESC) {
+      luaL_addchar(b, news[i]);
+    } else {
+      i++;  /* skip ESC */
+      if (!lj_char_isdigit(uchar(news[i]))) {
+	luaL_addchar(b, news[i]);
+      } else if (news[i] == '0') {
+	luaL_addlstring(b, s, (size_t)(e - s));
+      } else {
+	add_capture_lit(ms, b, news[i] - '1', s, e);
+      }
+    }
+  }
+}
+
+static LJ_NOINLINE LJ_STRING_COLD void
+add_value_lit(MatchState *ms, luaL_Buffer *b, const char *s, const char *e,
+	      GSubRepl r)
+{
+  lua_State *L = ms->L;
+  if (r.s != NULL) {
+    add_s_lit(ms, b, s, e, r);
+    return;
+  }
+  switch (lua_type(L, 3)) {
+    case LUA_TFUNCTION: {
+      int n;
+      lua_pushvalue(L, 3);
+      n = push_captures(ms, s, e);
+      lua_call(L, n, 1);
+      break;
+    }
+    case LUA_TTABLE: {
+      push_onecapture(ms, 0, s, e);
+      lua_gettable(L, 3);
+      break;
+    }
+  }
+  if (!lua_toboolean(L, -1)) {  /* nil or false? */
+    lua_pop(L, 1);
+    lua_pushlstring(L, s, (size_t)(e - s));  /* keep original text */
+  } else if (!lua_isstring(L, -1)) {
+    lj_err_callerv(L, LJ_ERR_STRGSRV, luaL_typename(L, -1));
+  }
+  luaL_addvalue(b);  /* add result to accumulator */
+}
+
+/* gsub() loop for a pattern starting with a long unquantified literal run. */
+static LJ_NOINLINE LJ_STRING_COLD int
+str_gsub_lit(lua_State *L, MatchState *ms, const PatternPrefix *pp,
+	     const char *p, const char **psrc, int anchor, int max_s,
+	     luaL_Buffer *b, GSubRepl repl)
+{
+  const char *src = *psrc;
+  ptrdiff_t lit_len = pattern_lit_run(p);
+  const char *match_p = p + lit_len;
+  int lit_term = *match_p == '\0';
+  int n = 0;
+  while (n < max_s) {
+    const char *e;
+    if (!anchor) {
+      const char *q = pattern_find_start(ms, pp, src);
+      if (q == NULL) break;
+      if (q > src) {
+	luaL_addlstring(b, src, (size_t)(q-src));
+	src = q;
+      }
+    }
+    ms->level = ms->depth = 0;
+    e = pattern_lit_match(ms, p, lit_len, src);
+    if (e && !lit_term)
+      e = match(ms, e, match_p);
+    if (e) {
+      n++;
+      add_value_lit(ms, b, src, e, repl);
+    }
+    if (e && e>src) /* non empty match? */
+      src = e;  /* skip it */
+    else if (src < ms->src_end)
+      luaL_addchar(b, *src++);
+    else
+      break;
+    if (anchor)
+      break;
+  }
+  *psrc = src;
+  return n;
+}
+
+/* Full gsub() setup for a pattern starting with a long literal run. */
+static LJ_NOINLINE LJ_STRING_COLD int
+string_gsub_lit_entry(lua_State *L)
+{
+  size_t srcl, plen;
+  const char *src = luaL_checklstring(L, 1, &srcl);
+  const char *p = luaL_checklstring(L, 2, &plen);
+  int tr = lua_type(L, 3);
+  int max_s = luaL_optint(L, 4, (int)(srcl+1));
+  int anchor = (*p == '^') ? (p++, plen--, 1) : 0;
+  int n;
+  MatchState ms;
+  PatternPrefix pp;
+  luaL_Buffer b;
+  GSubRepl repl;
+  if (!(tr == LUA_TNUMBER || tr == LUA_TSTRING ||
+	tr == LUA_TFUNCTION || tr == LUA_TTABLE))
+    lj_err_arg(L, 3, LJ_ERR_NOSFT);
+  repl.s = NULL;
+  repl.l = 0;
+  if (tr == LUA_TNUMBER || tr == LUA_TSTRING)
+    repl.s = lua_tolstring(L, 3, &repl.l);
+  luaL_buffinit(L, &b);
+  ms.L = L;
+  ms.pc_memo = NULL;
+  ms.src_init = src;
+  ms.src_end = src+srcl;
+  pattern_prefix(&ms, strV(L->base+1), p, &pp);
+  n = str_gsub_lit(L, &ms, &pp, p, &src, anchor, max_s, &b, repl);
+  luaL_addlstring(&b, src, (size_t)(ms.src_end-src));
+  luaL_pushresult(&b);
+  lua_pushinteger(L, n);  /* number of substitutions */
+  return 2;
+}
+
+static LJ_NOINLINE int string_gsub_core(lua_State *L)
 {
   size_t srcl, plen;
   const char *src = luaL_checklstring(L, 1, &srcl);
@@ -1510,6 +1709,23 @@ LJLIB_CF(string_gsub)
   luaL_pushresult(&b);
   lua_pushinteger(L, n);  /* number of substitutions */
   return 2;
+}
+
+LJLIB_CF(string_gsub)
+{
+  TValue *o = L->base;
+  if (LJ_LIKELY(o+1 < L->top && tvisstr(o) && tvisstr(o+1))) {
+    MSize sl = strV(o)->len;
+    if (sl >= LJ_LIT_SRC_MIN) {
+      const char *p = strdata(strV(o+1));
+      if (*p != '^') {
+	ptrdiff_t n = pattern_lit_run(p);
+	if (n > LJ_LIT_RUN_MIN && (size_t)sl > (size_t)n * 8)
+	  return string_gsub_lit_entry(L);
+      }
+    }
+  }
+  return string_gsub_core(L);
 }
 
 /* ------------------------------------------------------------------------ */
