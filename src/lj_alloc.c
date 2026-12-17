@@ -724,12 +724,9 @@ static int has_segment_link(mstate m, msegmentptr ss)
 
 /* ------------------------- Operations on trees ------------------------- */
 
-/* Insert chunk into tree */
-#define insert_large_chunk(M, X, S) {\
-  tbinptr *H;\
-  bindex_t I;\
-  compute_tree_index(S, I);\
-  H = treebin_at(M, I);\
+/* Insert chunk into tree with an already computed treebin index. */
+#define insert_large_chunk_at(M, X, S, I) {\
+  tbinptr *H = treebin_at(M, I);\
   X->index = I;\
   X->child[0] = X->child[1] = 0;\
   if (!treemap_is_marked(M, I)) {\
@@ -762,6 +759,13 @@ static int has_segment_link(mstate m, msegmentptr ss)
       }\
     }\
   }\
+}
+
+/* Insert chunk into tree */
+#define insert_large_chunk(M, X, S) {\
+  bindex_t I;\
+  compute_tree_index(S, I);\
+  insert_large_chunk_at(M, X, S, I);\
 }
 
 #define unlink_large_chunk(M, X) {\
@@ -1266,61 +1270,42 @@ void lj_alloc_destroy(void *msp)
   }
 }
 
-static LJ_NOINLINE void *lj_alloc_malloc(void *msp, size_t nsize)
+/* Slow malloc path: smallbin/small-tree splits, large-tree fits, top and
+** segment allocation. Kept out of line so the common smallbin/dv split path
+** stays a lean leaf with no stack frame or callee-saved spills. */
+static LJ_NOINLINE void *malloc_slow(mstate ms, size_t nsize, size_t nb)
 {
-  mstate ms = (mstate)msp;
   void *mem;
-  size_t nb;
   if (nsize <= MAX_SMALL_REQUEST) {
-    bindex_t idx;
-    binmap_t smallbits;
-    nb = (nsize < MIN_REQUEST)? MIN_CHUNK_SIZE : pad_request(nsize);
-    idx = small_index(nb);
-    smallbits = ms->smallmap >> idx;
-
-    if ((smallbits & 0x3U) != 0) { /* Remainderless fit to a smallbin. */
-      mchunkptr b, p;
-      idx += ~smallbits & 1;       /* Uses next bin if idx empty */
-      b = smallbin_at(ms, idx);
+    binmap_t smallbits = ms->smallmap >> small_index(nb);
+    if (smallbits != 0) { /* Use chunk in next nonempty smallbin */
+      mchunkptr b, p, r;
+      size_t rsize;
+      binmap_t leftbits = (smallbits << small_index(nb)) &
+			  left_bits(idx2bit(small_index(nb)));
+      bindex_t i = lj_ffs(leftbits);
+      b = smallbin_at(ms, i);
       p = b->fd;
-      unlink_first_small_chunk(ms, b, p, idx);
-      set_inuse_and_pinuse(ms, p, small_index2size(idx));
-      mem = chunk2mem(p);
-      return mem;
-    } else if (nb > ms->dvsize) {
-      if (smallbits != 0) { /* Use chunk in next nonempty smallbin */
-	mchunkptr b, p, r;
-	size_t rsize;
-	binmap_t leftbits = (smallbits << idx) & left_bits(idx2bit(idx));
-	bindex_t i = lj_ffs(leftbits);
-	b = smallbin_at(ms, i);
-	p = b->fd;
-	unlink_first_small_chunk(ms, b, p, i);
-	rsize = small_index2size(i) - nb;
-	/* Fit here cannot be remainderless if 4byte sizes */
-	if (SIZE_T_SIZE != 4 && rsize < MIN_CHUNK_SIZE) {
-	  set_inuse_and_pinuse(ms, p, small_index2size(i));
-	} else {
-	  set_size_and_pinuse_of_inuse_chunk(ms, p, nb);
-	  r = chunk_plus_offset(p, nb);
-	  set_size_and_pinuse_of_free_chunk(r, rsize);
-	  replace_dv(ms, r, rsize);
-	}
-	mem = chunk2mem(p);
-	return mem;
-      } else if (ms->treemap != 0 && (mem = tmalloc_small(ms, nb)) != 0) {
-	return mem;
+      unlink_first_small_chunk(ms, b, p, i);
+      rsize = small_index2size(i) - nb;
+      /* Fit here cannot be remainderless if 4byte sizes */
+      if (SIZE_T_SIZE != 4 && rsize < MIN_CHUNK_SIZE) {
+	set_inuse_and_pinuse(ms, p, small_index2size(i));
+      } else {
+	set_size_and_pinuse_of_inuse_chunk(ms, p, nb);
+	r = chunk_plus_offset(p, nb);
+	set_size_and_pinuse_of_free_chunk(r, rsize);
+	replace_dv(ms, r, rsize);
       }
+      return chunk2mem(p);
+    } else if (ms->treemap != 0 && (mem = tmalloc_small(ms, nb)) != 0) {
+      return mem;
     }
-  } else if (nsize >= MAX_REQUEST) {
-    nb = MAX_SIZE_T; /* Too big to allocate. Force failure (in sys alloc) */
-  } else {
-    nb = pad_request(nsize);
+  } else if (nsize < MAX_REQUEST) {
     if (ms->treemap != 0 && (mem = tmalloc_large(ms, nb)) != 0) {
       return mem;
     }
   }
-
   if (nb <= ms->dvsize) {
     size_t rsize = ms->dvsize - nb;
     mchunkptr p = ms->dv;
@@ -1335,18 +1320,62 @@ static LJ_NOINLINE void *lj_alloc_malloc(void *msp, size_t nsize)
       ms->dv = 0;
       set_inuse_and_pinuse(ms, p, dvs);
     }
-    mem = chunk2mem(p);
-    return mem;
+    return chunk2mem(p);
   } else if (nb < ms->topsize) { /* Split top */
     size_t rsize = ms->topsize -= nb;
     mchunkptr p = ms->top;
     mchunkptr r = ms->top = chunk_plus_offset(p, nb);
     r->head = rsize | PINUSE_BIT;
     set_size_and_pinuse_of_inuse_chunk(ms, p, nb);
-    mem = chunk2mem(p);
-    return mem;
+    return chunk2mem(p);
   }
   return alloc_sys(ms, nb);
+}
+
+static LJ_NOINLINE void *lj_alloc_malloc(void *msp, size_t nsize)
+{
+  mstate ms = (mstate)msp;
+  size_t nb;
+  if (LJ_LIKELY(nsize <= MAX_SMALL_REQUEST)) {
+    bindex_t idx;
+    binmap_t smallbits;
+    nb = (nsize < MIN_REQUEST)? MIN_CHUNK_SIZE : pad_request(nsize);
+    idx = small_index(nb);
+    smallbits = ms->smallmap >> idx;
+    if ((smallbits & 0x3U) != 0) { /* Remainderless fit to a smallbin. */
+      mchunkptr b, p;
+      idx += ~smallbits & 1;       /* Uses next bin if idx empty */
+      b = smallbin_at(ms, idx);
+      p = b->fd;
+      unlink_first_small_chunk(ms, b, p, idx);
+      set_inuse_and_pinuse(ms, p, small_index2size(idx));
+      return chunk2mem(p);
+    }
+    if (LJ_UNLIKELY(nb > ms->dvsize))
+      return malloc_slow(ms, nsize, nb);
+  } else if (LJ_UNLIKELY(nsize >= MAX_REQUEST)) {
+    return NULL;
+  } else {
+    nb = pad_request(nsize);
+    if (LJ_UNLIKELY(ms->treemap != 0 || nb > ms->dvsize))
+      return malloc_slow(ms, nsize, nb);
+  }
+  {
+    size_t rsize = ms->dvsize - nb;
+    mchunkptr p = ms->dv;
+    if (LJ_LIKELY(rsize >= MIN_CHUNK_SIZE)) { /* split dv */
+      mchunkptr r = ms->dv = chunk_plus_offset(p, nb);
+      ms->dvsize = rsize;
+      set_size_and_pinuse_of_free_chunk(r, rsize);
+      set_size_and_pinuse_of_inuse_chunk(ms, p, nb);
+    } else { /* exhaust dv */
+      size_t dvs = ms->dvsize;
+      ms->dvsize = 0;
+      ms->dv = 0;
+      set_inuse_and_pinuse(ms, p, dvs);
+    }
+    return chunk2mem(p);
+  }
 }
 
 /* Bin a consolidated free chunk and run periodic segment release checks. */
@@ -1360,6 +1389,112 @@ static LJ_NOINLINE void free_bin(mstate fm, mchunkptr p, size_t psize)
     if (--fm->release_checks == 0)
       release_unused_segments(fm);
   }
+}
+
+/* Fallback for a large forward merge that changes tree position. */
+static LJ_NOINLINE void free_large_merge_slow(mstate fm, mchunkptr p,
+					      tchunkptr tn, size_t psize,
+					      bindex_t I)
+{
+  unlink_large_chunk(fm, tn);
+  set_size_and_pinuse_of_free_chunk(p, psize);
+  {
+    tchunkptr tp = (tchunkptr)p;
+    insert_large_chunk_at(fm, tp, psize, I);
+  }
+  if (--fm->release_checks == 0)
+    release_unused_segments(fm);
+}
+
+/* Forward merge into a large free chunk: replace a leaf tree node in
+** place when possible; otherwise detach a leaf in O(1) and reinsert it at
+** the computed bin, or fall back to generic unlink for non-leaf nodes. */
+static LJ_NOINLINE void free_forward_large(mstate fm, mchunkptr p, size_t psize,
+					   mchunkptr next, size_t nsize)
+{
+  tchunkptr tn = (tchunkptr)next;
+  bindex_t I;
+  int leaf;
+  compute_tree_index(psize, I);
+  leaf = tn->bk == tn && tn->child[0] == 0 && tn->child[1] == 0;
+  if (LJ_LIKELY(I == tn->index && leaf)) {
+    tbinptr *H = treebin_at(fm, I);
+    tchunkptr par = tn->parent;
+    if (par == (tchunkptr)H) {
+      if (LJ_LIKELY(*H == tn)) {
+	tchunkptr tp = (tchunkptr)p;
+	set_size_and_pinuse_of_free_chunk(p, psize);
+	*H = tp;
+	tp->index = I;
+	tp->parent = (tchunkptr)H;
+	tp->child[0] = tp->child[1] = 0;
+	tp->fd = tp->bk = tp;
+	if (--fm->release_checks == 0)
+	  release_unused_segments(fm);
+	return;
+      }
+    } else if (LJ_LIKELY(par != 0)) {
+      tchunkptr P = par;
+      unsigned d = 0;
+      int ok = 1;
+      while (P != (tchunkptr)H) {
+	if (LJ_UNLIKELY(chunksize(P) == psize)) {
+	  ok = 0;
+	  break;
+	}
+	d++;
+	P = P->parent;
+	if (LJ_UNLIKELY(P == 0)) {
+	  ok = 0;
+	  break;
+	}
+      }
+      if (LJ_LIKELY(ok && d < SIZE_T_BITSIZE &&
+	    ((((psize ^ nsize) << leftshift_for_tree_index(I)) >>
+	      (SIZE_T_BITSIZE - d)) == 0))) {
+	tchunkptr tp = (tchunkptr)p;
+	set_size_and_pinuse_of_free_chunk(p, psize);
+	if (par->child[0] == tn)
+	  par->child[0] = tp;
+	else
+	  par->child[1] = tp;
+	tp->index = I;
+	tp->parent = par;
+	tp->child[0] = tp->child[1] = 0;
+	tp->fd = tp->bk = tp;
+	if (--fm->release_checks == 0)
+	  release_unused_segments(fm);
+	return;
+      }
+    }
+  }
+  if (LJ_LIKELY(leaf)) {
+    bindex_t OI = tn->index;
+    tbinptr *OH = treebin_at(fm, OI);
+    tchunkptr par = tn->parent;
+    if (par == (tchunkptr)OH) {
+      if (LJ_LIKELY(*OH == tn)) {
+	clear_treemap(fm, OI);
+	*OH = 0;
+      } else {
+	free_large_merge_slow(fm, p, tn, psize, I);
+	return;
+      }
+    } else if (par->child[0] == tn) {
+      par->child[0] = 0;
+    } else {
+      par->child[1] = 0;
+    }
+    set_size_and_pinuse_of_free_chunk(p, psize);
+    {
+      tchunkptr tp = (tchunkptr)p;
+      insert_large_chunk_at(fm, tp, psize, I);
+    }
+    if (--fm->release_checks == 0)
+      release_unused_segments(fm);
+    return;
+  }
+  free_large_merge_slow(fm, p, tn, psize, I);
 }
 
 /* Cold forward consolidation: merge into top/dv or an ordinary free chunk. */
@@ -1382,31 +1517,10 @@ static LJ_NOINLINE void free_forward(mstate fm, mchunkptr p, size_t psize,
     size_t nsize = chunksize(next);
     psize += nsize;
     if (LJ_LIKELY(!is_small(nsize))) {
-      /* Forward merge of a large free chunk: a single tree node often stays
-      ** in the same treebin after adding a smaller neighbour. Replace it in
-      ** place and skip the full unlink/reinsert pair. */
-      tchunkptr tn = (tchunkptr)next;
-      if (tn->bk == tn && tn->child[0] == 0 && tn->child[1] == 0) {
-	bindex_t I;
-	compute_tree_index(psize, I);
-	if (I == tn->index) {
-	  tbinptr *H = treebin_at(fm, I);
-	  if (*H == tn) {
-	    tchunkptr tp = (tchunkptr)p;
-	    set_size_and_pinuse_of_free_chunk(p, psize);
-	    *H = tp;
-	    tp->index = I;
-	    tp->parent = (tchunkptr)H;
-	    tp->child[0] = tp->child[1] = 0;
-	    tp->fd = tp->bk = tp;
-	    if (--fm->release_checks == 0)
-	      release_unused_segments(fm);
-	    return;
-	  }
-	}
-      }
+      free_forward_large(fm, p, psize, next, nsize);
+      return;
     }
-    unlink_chunk(fm, next, nsize);
+    unlink_small_chunk(fm, next, nsize);
     set_size_and_pinuse_of_free_chunk(p, psize);
   }
   free_bin(fm, p, psize);
