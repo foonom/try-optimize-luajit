@@ -6,9 +6,9 @@ measurements, A/B tables and regression notes for every done item live in
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
 - [x] Ph36-67: string/buffer/format/pattern/JIT/GC/sort/table phases (`547fb0c`..`140b4a6`)
 - [x] Ph68-72: table node reuse, decimal writers, GC string sweep, intern chain walk, allocator free path (`984ad63`..`4f472db`)
+- [x] Ph73: split `lj_str_new()` miss path into cold noinline helper (`c1c800e`)
 
 ## Queue
-- [ ] Split `lj_str_new()` hash/intern miss into a cold noinline helper so the hit-cache path is a slim leaf with minimal register saves (text 18.7%, pattern bench 22.3%, suite 9.0%).
 - [ ] Cache immutable `lj_str_haspattern()` result in two spare `GCstr.hashalg` bits and replace the ispunct+strchr scan with a byte table, preserving hash/cache/arena bits across rehash and recycle (JSON 3.7%, hot `lj_str.c` loop).
 - [ ] Consume consecutive unquantified literal pattern items in a tight loop inside `match()` before returning to the per-item switch (`match` 34.7% text, 30.4% pattern; lines 937/1068/1070/1090; distinct from ph46 prefix scans).
 - [ ] Trim `str_find_aux()` entry overhead: lean fixed-string leaf plus noinline pattern frame/setup helper, avoiding the 0x2a8 stack frame and six saved registers on every call (JSON `str_find_aux` 9.3%, `bclass_find_start` 4.8%).
