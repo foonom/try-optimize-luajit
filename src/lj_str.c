@@ -10,7 +10,6 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_str.h"
-#include "lj_char.h"
 #include "lj_prng.h"
 
 /* The low bit of GCstr.hashalg selects the dense hash. The arena bit is
@@ -63,15 +62,38 @@ const char *lj_str_find(const char *s, const char *p, MSize slen, MSize plen)
   return NULL;
 }
 
-/* Check whether a string has a pattern matching character. */
-int lj_str_haspattern(GCstr *s)
+/* Pattern-special characters: ^$*+?.([%- */
+static const uint8_t str_pattern_bits[256] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+/* Cold path: scan the string once and cache the immutable result. */
+int lj_str_haspattern_slow(GCstr *s)
 {
   const char *p = strdata(s), *q = p + s->len;
+  uint8_t alg = s->hashalg | STR_PATTERN_KNOWN;
   while (p < q) {
-    int c = *(const uint8_t *)p++;
-    if (lj_char_ispunct(c) && strchr("^$*+?.([%-", c))
+    if (str_pattern_bits[*(const uint8_t *)p++]) {
+      s->hashalg = (uint8_t)(alg | STR_PATTERN_YES);
       return 1;  /* Found a pattern matching char. */
+    }
   }
+  s->hashalg = alg;
   return 0;  /* No pattern matching chars found. */
 }
 
@@ -530,7 +552,8 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   s->sid = (StrID)lj_prng_u64(&g->prng);
 #endif
   s->reserved = 0;
-  s->hashalg = (uint8_t)(hashalg | (s->hashalg & STR_ARENA));  /* Clears STR_CACHED. */
+  /* Clears STR_CACHED and the cached pattern bits; preserve STR_ARENA. */
+  s->hashalg = (uint8_t)(hashalg | (s->hashalg & STR_ARENA));
   /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
   *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
   str_copy(strdatawr(s), str, len);

@@ -306,7 +306,7 @@ typedef uint32_t StrID;		/* String ID. */
 typedef struct GCstr {
   GCHeader;
   uint8_t reserved;	/* Used by lexer for fast lookup of reserved words. */
-  uint8_t hashalg;	/* Hash algorithm; bit 7 marks an arena-owned block. */
+  uint8_t hashalg;	/* Hash alg, cached pattern bits, arena bit 7. */
   StrID sid;		/* Interned string ID. */
   StrHash hash;		/* Hash of string. */
   MSize len;		/* Size of string. */

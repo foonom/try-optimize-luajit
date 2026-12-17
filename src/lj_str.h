@@ -15,7 +15,7 @@
 LJ_FUNC int32_t LJ_FASTCALL lj_str_cmp(GCstr *a, GCstr *b);
 LJ_FUNC const char *lj_str_find(const char *s, const char *f,
 				MSize slen, MSize flen);
-LJ_FUNC int lj_str_haspattern(GCstr *s);
+LJ_FUNC int lj_str_haspattern_slow(GCstr *s);
 
 /* String interning. */
 LJ_FUNC void lj_str_resize(lua_State *L, MSize newmask);
@@ -34,9 +34,24 @@ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
 ** recycler never hands such a block to the general allocator on its own.
 ** Bit 1 marks a string that was placed in the intern hit cache; every
 ** hash-algorithm test masks it off and every reassignment preserves it.
+** Bits 2-3 cache the immutable lj_str_haspattern() result: KNOWN says the
+** scan already ran, YES records that a pattern character was found.
 */
 #define STR_ARENA		0x80
 #define STR_CACHED		0x02
+#define STR_PATTERN_KNOWN	0x04
+#define STR_PATTERN_YES		0x08
+
+/* Check whether a string has a pattern matching character. The scan is run
+** at most once per interned string and the result cached in hashalg.
+*/
+static LJ_AINLINE int lj_str_haspattern(GCstr *s)
+{
+  uint8_t alg = s->hashalg;
+  if (LJ_LIKELY(alg & STR_PATTERN_KNOWN))
+    return (alg & STR_PATTERN_YES) != 0;
+  return lj_str_haspattern_slow(s);
+}
 
 /* Cheap content signature for the direct-mapped intern hit cache. It selects
 ** the cache slot and acts as a prefilter; a hit is still verified by a length
