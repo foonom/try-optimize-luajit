@@ -1406,6 +1406,31 @@ static LJ_NOINLINE void free_large_merge_slow(mstate fm, mchunkptr p,
     release_unused_segments(fm);
 }
 
+/* Out-of-line helper: detach a leaf from its old bin and reinsert it at
+** the new treebin. Kept out of line so the in-place paths stay lean. */
+static LJ_NOINLINE void free_forward_leaf(mstate fm, mchunkptr p, size_t psize,
+					  tchunkptr tn, bindex_t I)
+{
+  tchunkptr par = tn->parent;
+  bindex_t OI = tn->index;
+  tbinptr *OH = treebin_at(fm, OI);
+  if (par == (tchunkptr)OH) {
+    clear_treemap(fm, OI);
+    *OH = 0;
+  } else if (par->child[0] == tn) {
+    par->child[0] = 0;
+  } else {
+    par->child[1] = 0;
+  }
+  set_size_and_pinuse_of_free_chunk(p, psize);
+  {
+    tchunkptr tp = (tchunkptr)p;
+    insert_large_chunk_at(fm, tp, psize, I);
+  }
+  if (--fm->release_checks == 0)
+    release_unused_segments(fm);
+}
+
 /* Forward merge into a large free chunk: replace a leaf tree node in
 ** place when possible; otherwise detach a leaf in O(1) and reinsert it at
 ** the computed bin, or fall back to generic unlink for non-leaf nodes. */
@@ -1413,26 +1438,27 @@ static LJ_NOINLINE void free_forward_large(mstate fm, mchunkptr p, size_t psize,
 					   mchunkptr next, size_t nsize)
 {
   tchunkptr tn = (tchunkptr)next;
+  tchunkptr par = tn->parent;
+  bindex_t OI = tn->index;
+  int leaf = tn->bk == tn && tn->child[0] == 0 && tn->child[1] == 0;
   bindex_t I;
-  int leaf;
   compute_tree_index(psize, I);
-  leaf = tn->bk == tn && tn->child[0] == 0 && tn->child[1] == 0;
-  if (LJ_LIKELY(I == tn->index && leaf)) {
+  /* A leaf with parent == H is the unique bin root; duplicate-list nodes
+  ** have bk != tn and are excluded by leaf.  parent == 0 only occurs in a
+  ** duplicate list, so no parent-null check is needed below. */
+  if (LJ_LIKELY(OI == I && leaf)) {
     tbinptr *H = treebin_at(fm, I);
-    tchunkptr par = tn->parent;
     if (par == (tchunkptr)H) {
-      if (LJ_LIKELY(*H == tn)) {
-	tchunkptr tp = (tchunkptr)p;
-	set_size_and_pinuse_of_free_chunk(p, psize);
-	*H = tp;
-	tp->index = I;
-	tp->parent = (tchunkptr)H;
-	tp->child[0] = tp->child[1] = 0;
-	tp->fd = tp->bk = tp;
-	if (--fm->release_checks == 0)
-	  release_unused_segments(fm);
-	return;
-      }
+      tchunkptr tp = (tchunkptr)p;
+      set_size_and_pinuse_of_free_chunk(p, psize);
+      *H = tp;
+      tp->index = I;
+      tp->parent = (tchunkptr)H;
+      tp->child[0] = tp->child[1] = 0;
+      tp->fd = tp->bk = tp;
+      if (--fm->release_checks == 0)
+	release_unused_segments(fm);
+      return;
     } else if (LJ_LIKELY(par != 0)) {
       tchunkptr P = par;
       unsigned d = 0;
@@ -1468,33 +1494,10 @@ static LJ_NOINLINE void free_forward_large(mstate fm, mchunkptr p, size_t psize,
       }
     }
   }
-  if (LJ_LIKELY(leaf)) {
-    bindex_t OI = tn->index;
-    tbinptr *OH = treebin_at(fm, OI);
-    tchunkptr par = tn->parent;
-    if (par == (tchunkptr)OH) {
-      if (LJ_LIKELY(*OH == tn)) {
-	clear_treemap(fm, OI);
-	*OH = 0;
-      } else {
-	free_large_merge_slow(fm, p, tn, psize, I);
-	return;
-      }
-    } else if (par->child[0] == tn) {
-      par->child[0] = 0;
-    } else {
-      par->child[1] = 0;
-    }
-    set_size_and_pinuse_of_free_chunk(p, psize);
-    {
-      tchunkptr tp = (tchunkptr)p;
-      insert_large_chunk_at(fm, tp, psize, I);
-    }
-    if (--fm->release_checks == 0)
-      release_unused_segments(fm);
-    return;
-  }
-  free_large_merge_slow(fm, p, tn, psize, I);
+  if (LJ_LIKELY(leaf))
+    free_forward_leaf(fm, p, psize, tn, I);
+  else
+    free_large_merge_slow(fm, p, tn, psize, I);
 }
 
 /* Cold forward consolidation: merge into top/dv or an ordinary free chunk. */
