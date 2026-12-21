@@ -73,7 +73,7 @@ static LJ_AINLINE uint32_t str_hit_sig(const char *str, MSize len)
   } else {
     lo = hi = 0;
   }
-  return (uint32_t)len ^ lo ^ lj_rol(hi, 16);
+  return (uint32_t)len ^ lo ^ lj_rol(hi, 13);
 }
 
 #define lj_str_hit_index(sig) \
