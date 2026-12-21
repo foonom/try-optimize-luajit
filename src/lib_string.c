@@ -175,7 +175,6 @@ typedef struct MatchState {
   const char *src_end;  /* end (`\0') of source string */
   lua_State *L;
   int level;  /* total number of captures (finished or unfinished) */
-  int depth;
   PClassSlot *pc_memo;  /* Class descriptor last resolved in this call. */
   struct {
     const char *init;
@@ -747,9 +746,11 @@ static const uint8_t str_lit_bits[256] = {
   0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01
 };
 
-static const char *match(MatchState *ms, const char *s, const char *p);
+static const char *match(MatchState *ms, const char *s, const char *p,
+			 int depth);
 
-static const char *matchbalance(MatchState *ms, const char *s, const char *p)
+static LJ_NOINLINE const char *matchbalance(MatchState *ms, const char *s,
+					    const char *p)
 {
   if (*p == 0 || *(p+1) == 0)
     lj_err_caller(ms->L, LJ_ERR_STRPATU);
@@ -771,7 +772,7 @@ static const char *matchbalance(MatchState *ms, const char *s, const char *p)
 }
 
 static const char *max_expand(MatchState *ms, const char *s,
-			      const char *p, const char *ep)
+			      const char *p, const char *ep, int depth)
 {
   ptrdiff_t i = 0;  /* counts maximum expand for item */
   if (p[0] == '.') {
@@ -809,7 +810,7 @@ static const char *max_expand(MatchState *ms, const char *s,
   }
   /* keeps trying to match with the maximum repetitions */
   while (i>=0) {
-    const char *res = match(ms, (s+i), ep+1);
+    const char *res = match(ms, (s+i), ep+1, depth);
     if (res) return res;
     i--;  /* else didn't match; reduce 1 repetition to try again */
   }
@@ -819,12 +820,13 @@ static const char *max_expand(MatchState *ms, const char *s,
 /* max_expand() for a compiled bracket class: the repetition count comes from
 ** one pass over the accept map, and the retry loop is the same.
 */
-static const char *bclass_expand(MatchState *ms, const char *s,
-				 const char *ep, PClassSlot *pc)
+static LJ_NOINLINE const char *bclass_expand(MatchState *ms, const char *s,
+					     const char *ep, PClassSlot *pc,
+					     int depth)
 {
   ptrdiff_t i = bclass_max_expand(ms, pc, s);
   while (i>=0) {
-    const char *res = match(ms, (s+i), ep+1);
+    const char *res = match(ms, (s+i), ep+1, depth);
     if (res) return res;
     i--;
   }
@@ -837,10 +839,10 @@ static const char *bclass_expand(MatchState *ms, const char *s,
 */
 static const char *bclass_min_expand(MatchState *ms, const char *s,
 				     const char *p, const char *ep,
-				     PClassSlot *pc)
+				     PClassSlot *pc, int depth)
 {
   for (;;) {
-    const char *res = match(ms, s, ep+1);
+    const char *res = match(ms, s, ep+1, depth);
     if (res != NULL)
       return res;
     if (LJ_UNLIKELY(pc->p != p)) {
@@ -856,10 +858,10 @@ static const char *bclass_min_expand(MatchState *ms, const char *s,
 }
 
 static const char *min_expand(MatchState *ms, const char *s,
-			      const char *p, const char *ep)
+			      const char *p, const char *ep, int depth)
 {
   for (;;) {
-    const char *res = match(ms, s, ep+1);
+    const char *res = match(ms, s, ep+1, depth);
     if (res != NULL)
       return res;
     else if (s<ms->src_end && singlematch(ms, s, uchar(*s), p, ep))
@@ -870,7 +872,7 @@ static const char *min_expand(MatchState *ms, const char *s,
 }
 
 static const char *start_capture(MatchState *ms, const char *s,
-				 const char *p, int what)
+				 const char *p, int what, int depth)
 {
   const char *res;
   int level = ms->level;
@@ -878,23 +880,24 @@ static const char *start_capture(MatchState *ms, const char *s,
   ms->capture[level].init = s;
   ms->capture[level].len = what;
   ms->level = level+1;
-  if ((res=match(ms, s, p)) == NULL)  /* match failed? */
+  if ((res=match(ms, s, p, depth)) == NULL)  /* match failed? */
     ms->level--;  /* undo capture */
   return res;
 }
 
 static const char *end_capture(MatchState *ms, const char *s,
-			       const char *p)
+			       const char *p, int depth)
 {
   int l = capture_to_close(ms);
   const char *res;
   ms->capture[l].len = s - ms->capture[l].init;  /* close capture */
-  if ((res = match(ms, s, p)) == NULL)  /* match failed? */
+  if ((res = match(ms, s, p, depth)) == NULL)  /* match failed? */
     ms->capture[l].len = CAP_UNFINISHED;  /* undo capture */
   return res;
 }
 
-static const char *match_capture(MatchState *ms, const char *s, int l)
+static LJ_NOINLINE const char *match_capture(MatchState *ms, const char *s,
+					     int l)
 {
   size_t len;
   l = check_capture(ms, l);
@@ -906,28 +909,36 @@ static const char *match_capture(MatchState *ms, const char *s, int l)
     return NULL;
 }
 
-/* Test a %f frontier against the compiled bracket class at p (just past the
-** "%f"). Returns 1 and stores the class end in *pep on a match, 0 if the
-** frontier does not match, and -1 if the class is too long to compile (or the
-** subject is too short), in which case the caller takes the plain path.
-** Kept out of line so the extra code cannot disturb match()'s hot layout.
+/* Evaluate a `%f' frontier item at p (pointing at the L_ESC) and return the
+** pattern position just past the class on a match, or NULL when the frontier
+** does not match. The compiled-class fast path and the plain classend()
+** fallback both live here so match()'s hot frame has no frontier state or
+** stack out-parameter.
 */
-static LJ_NOINLINE int bclass_frontier(MatchState *ms, const char *s,
-				       const char *p, const char **pep)
+static LJ_NOINLINE const char *match_frontier(MatchState *ms, const char *s,
+					      const char *p)
 {
-  PClassSlot *pc;
+  const char *ep;
   char previous;
-  if (ms->src_end - s < LJ_PCLASS_MINSCAN)
-    return -1;  /* Not worth compiling the class for one or two tests. */
-  pc = bclass_slot(ms, p);
-  if (pc == NULL)
-    return -1;  /* Class too long to cache. */
+  p += 2;
+  if (*p != '[')
+    lj_err_caller(ms->L, LJ_ERR_STRPATB);
+  if (ms->src_end - s >= LJ_PCLASS_MINSCAN) {
+    PClassSlot *pc = bclass_slot(ms, p);
+    if (pc != NULL) {
+      previous = (s == ms->src_init) ? '\0' : *(s-1);
+      if (bclass_ismatch(pc, uchar(previous)) ||
+	  !bclass_ismatch(pc, uchar(*s)))
+	return NULL;
+      return pc->ep;
+    }
+  }
+  ep = classend(ms, p);  /* points to what is next */
   previous = (s == ms->src_init) ? '\0' : *(s-1);
-  if (bclass_ismatch(pc, uchar(previous)) ||
-      !bclass_ismatch(pc, uchar(*s)))
-    return 0;
-  *pep = pc->ep;
-  return 1;
+  if (matchbracketclass(uchar(previous), p, ep-1) ||
+      !matchbracketclass(uchar(*s), p, ep-1))
+    return NULL;
+  return ep;
 }
 
 static LJ_NOINLINE void pattern_prefix_load(MatchState *ms, GCstr *pat,
@@ -962,20 +973,21 @@ static LJ_NOINLINE void pattern_prefix_load(MatchState *ms, GCstr *pat,
   ps->ptag = pp->ptag;
 }
 
-static const char *match(MatchState *ms, const char *s, const char *p)
+static const char *match(MatchState *ms, const char *s, const char *p,
+			 int depth)
 {
-  if (++ms->depth > LJ_MAX_XLEVEL)
+  if (++depth > LJ_MAX_XLEVEL)
     lj_err_caller(ms->L, LJ_ERR_STRPATX);
   init: /* using goto's to optimize tail recursion */
   switch (*p) {
   case '(':  /* start capture */
     if (*(p+1) == ')')  /* position capture? */
-      s = start_capture(ms, s, p+2, CAP_POSITION);
+      s = start_capture(ms, s, p+2, CAP_POSITION, depth);
     else
-      s = start_capture(ms, s, p+1, CAP_UNFINISHED);
+      s = start_capture(ms, s, p+1, CAP_UNFINISHED, depth);
     break;
   case ')':  /* end capture */
-    s = end_capture(ms, s, p+1);
+    s = end_capture(ms, s, p+1, depth);
     break;
   case L_ESC:
     switch (*(p+1)) {
@@ -985,20 +997,10 @@ static const char *match(MatchState *ms, const char *s, const char *p)
       p+=4;
       goto init;  /* else s = match(ms, s, p+4); */
     case 'f': {  /* frontier? */
-      const char *ep; char previous;
-      int r;
-      p += 2;
-      if (*p != '[')
-	lj_err_caller(ms->L, LJ_ERR_STRPATB);
-      r = bclass_frontier(ms, s, p, &ep);
-      if (r > 0) { p = ep; goto init; }
-      if (r == 0) { s = NULL; break; }
-      ep = classend(ms, p);  /* points to what is next */
-      previous = (s == ms->src_init) ? '\0' : *(s-1);
-      if (matchbracketclass(uchar(previous), p, ep-1) ||
-	 !matchbracketclass(uchar(*s), p, ep-1)) { s = NULL; break; }
-      p=ep;
-      goto init;  /* else s = match(ms, s, ep); */
+      const char *ep = match_frontier(ms, s, p);
+      if (ep != NULL) { p = ep; goto init; }
+      s = NULL;
+      break;
       }
     default:
       if (lj_char_isdigit(uchar(*(p+1)))) {  /* capture results (%0-%9)? */
@@ -1014,22 +1016,21 @@ static const char *match(MatchState *ms, const char *s, const char *p)
 	  int m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
 	  switch (*ep) {
 	  case '?': {  /* optional */
-	    const char *res;
-	    if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
-	      s = res;
-	      break;
+	    p = ep+1;
+	    if (m) {
+	      const char *res = match(ms, s+1, p, depth);
+	      if (res != NULL) { s = res; break; }
 	    }
-	    p=ep+1;
 	    goto init;
 	    }
 	  case '*':  /* 0 or more repetitions */
-	    s = bclass_expand(ms, s, ep, pc);
+	    s = bclass_expand(ms, s, ep, pc, depth);
 	    break;
 	  case '+':  /* 1 or more repetitions */
-	    s = (m ? bclass_expand(ms, s+1, ep, pc) : NULL);
+	    s = (m ? bclass_expand(ms, s+1, ep, pc, depth) : NULL);
 	    break;
 	  case '-':  /* 0 or more repetitions (minimum) */
-	    s = bclass_min_expand(ms, s, p, ep, pc);
+	    s = bclass_min_expand(ms, s, p, ep, pc, depth);
 	    break;
 	  default:
 	    if (m) { s++; p=ep; goto init; }
@@ -1064,22 +1065,21 @@ static const char *match(MatchState *ms, const char *s, const char *p)
       m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
       switch (*ep) {
       case '?': {  /* optional */
-	const char *res;
-	if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
-	  s = res;
-	  break;
+	p = ep+1;
+	if (m) {
+	  const char *res = match(ms, s+1, p, depth);
+	  if (res != NULL) { s = res; break; }
 	}
-	p=ep+1;
 	goto init;
 	}
       case '*':  /* 0 or more repetitions */
-	s = bclass_expand(ms, s, ep, pc);
+	s = bclass_expand(ms, s, ep, pc, depth);
 	break;
       case '+':  /* 1 or more repetitions */
-	s = (m ? bclass_expand(ms, s+1, ep, pc) : NULL);
+	s = (m ? bclass_expand(ms, s+1, ep, pc, depth) : NULL);
 	break;
       case '-':  /* 0 or more repetitions (minimum) */
-	s = bclass_min_expand(ms, s, p, ep, pc);
+	s = bclass_min_expand(ms, s, p, ep, pc, depth);
 	break;
       default:
 	if (m) { s++; p=ep; goto init; }
@@ -1102,22 +1102,21 @@ static const char *match(MatchState *ms, const char *s, const char *p)
     }
     switch (*ep) {
     case '?': {  /* optional */
-      const char *res;
-      if (m && ((res=match(ms, s+1, ep+1)) != NULL)) {
-	s = res;
-	break;
+      p = ep+1;
+      if (m) {
+	const char *res = match(ms, s+1, p, depth);
+	if (res != NULL) { s = res; break; }
       }
-      p=ep+1;
       goto init;  /* else s = match(ms, s, ep+1); */
       }
     case '*':  /* 0 or more repetitions */
-      s = max_expand(ms, s, p, ep);
+      s = max_expand(ms, s, p, ep, depth);
       break;
     case '+':  /* 1 or more repetitions */
-      s = (m ? max_expand(ms, s+1, p, ep) : NULL);
+      s = (m ? max_expand(ms, s+1, p, ep, depth) : NULL);
       break;
     case '-':  /* 0 or more repetitions (minimum) */
-      s = min_expand(ms, s, p, ep);
+      s = min_expand(ms, s, p, ep, depth);
       break;
     default:
       if (m) {
@@ -1143,7 +1142,6 @@ static const char *match(MatchState *ms, const char *s, const char *p)
     break;
     }
   }
-  ms->depth--;
   return s;
 }
 
@@ -1282,8 +1280,8 @@ static int str_find_aux(lua_State *L, int find)
 	sstr = pattern_find_start(&ms, &pp, sstr);
 	if (sstr == NULL) break;
       }
-      ms.level = ms.depth = 0;
-      q = match(&ms, sstr, pstr);
+      ms.level = 0;
+      q = match(&ms, sstr, pstr, 0);
       if (q) {
 	if (find) {
 	  setintV(L->top++, (int32_t)(sstr-(strdata(s)-1)));
@@ -1390,8 +1388,8 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
     const char *e;
     src = pattern_find_start(&ms, &pp, src);
     if (src == NULL) break;
-    ms.level = ms.depth = 0;
-    if ((e = match(&ms, src, p)) != NULL) {
+    ms.level = 0;
+    if ((e = match(&ms, src, p, 0)) != NULL) {
       int32_t pos = (int32_t)(e - s);
       if (e == src) pos++;  /* Ensure progress for empty match. */
       tvpos->u32.lo = (uint32_t)pos;
@@ -1595,10 +1593,10 @@ str_gsub_lit(lua_State *L, MatchState *ms, const PatternPrefix *pp,
 	src = q;
       }
     }
-    ms->level = ms->depth = 0;
+    ms->level = 0;
     e = pattern_lit_match(ms, p, lit_len, src);
     if (e && !lit_term)
-      e = match(ms, e, match_p);
+      e = match(ms, e, match_p, 0);
     if (e) {
       n++;
       add_value_lit(ms, b, src, e, repl);
@@ -1690,8 +1688,8 @@ static LJ_NOINLINE int string_gsub_core(lua_State *L)
 	src = q;
       }
     }
-    ms.level = ms.depth = 0;
-    e = match(&ms, src, p);
+    ms.level = 0;
+    e = match(&ms, src, p, 0);
     if (e) {
       n++;
       add_value(&ms, &b, src, e, repl);
