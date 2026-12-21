@@ -180,6 +180,8 @@ typedef struct MatchState {
     const char *init;
     ptrdiff_t len;
   } capture[LUA_MAXCAPTURES];
+  int pending;  /* innermost unfinished capture, or -1 */
+  int8_t prevcap[LUA_MAXCAPTURES];  /* enclosing unfinished level per capture */
 } MatchState;
 
 #define L_ESC		'%'
@@ -190,15 +192,6 @@ static int check_capture(MatchState *ms, int l)
   if (l < 0 || l >= ms->level || ms->capture[l].len == CAP_UNFINISHED)
     lj_err_caller(ms->L, LJ_ERR_STRCAPI);
   return l;
-}
-
-static int capture_to_close(MatchState *ms)
-{
-  int level = ms->level;
-  for (level--; level>=0; level--)
-    if (ms->capture[level].len == CAP_UNFINISHED) return level;
-  lj_err_caller(ms->L, LJ_ERR_STRPATC);
-  return 0;  /* unreachable */
 }
 
 static const char *classend(MatchState *ms, const char *p)
@@ -871,28 +864,56 @@ static const char *min_expand(MatchState *ms, const char *s,
   }
 }
 
-static const char *start_capture(MatchState *ms, const char *s,
-				 const char *p, int what, int depth)
+static LJ_AINLINE const char *start_capture(MatchState *ms, const char *s,
+					    const char *p, int depth)
+{
+  const char *res;
+  int level = ms->level;
+  int prev = ms->pending;
+  if (level >= LUA_MAXCAPTURES) lj_err_caller(ms->L, LJ_ERR_STRCAPN);
+  ms->capture[level].init = s;
+  ms->capture[level].len = CAP_UNFINISHED;
+  ms->prevcap[level] = (int8_t)prev;
+  ms->pending = level;
+  ms->level = level+1;
+  if ((res=match(ms, s, p, depth)) == NULL) {  /* match failed? */
+    ms->level--;  /* undo capture */
+    ms->pending = prev;
+  }
+  return res;
+}
+
+/* Position capture `()' is rare; keep it out of the recursive match frame. */
+static LJ_NOINLINE const char *start_capture_pos(MatchState *ms, const char *s,
+						 const char *p, int depth)
 {
   const char *res;
   int level = ms->level;
   if (level >= LUA_MAXCAPTURES) lj_err_caller(ms->L, LJ_ERR_STRCAPN);
   ms->capture[level].init = s;
-  ms->capture[level].len = what;
+  ms->capture[level].len = CAP_POSITION;
   ms->level = level+1;
   if ((res=match(ms, s, p, depth)) == NULL)  /* match failed? */
     ms->level--;  /* undo capture */
   return res;
 }
 
-static const char *end_capture(MatchState *ms, const char *s,
-			       const char *p, int depth)
+/* Close the innermost unfinished capture. `pending` tracks it across
+** start_capture()/end_capture(), so closing never scans down over already
+** finished captures; `prevcap` restores the enclosing one on close/backtrack.
+*/
+static LJ_AINLINE const char *end_capture(MatchState *ms, const char *s,
+					  const char *p, int depth)
 {
-  int l = capture_to_close(ms);
+  int l = ms->pending;
   const char *res;
+  if (LJ_UNLIKELY(l < 0)) lj_err_caller(ms->L, LJ_ERR_STRPATC);
+  ms->pending = ms->prevcap[l];
   ms->capture[l].len = s - ms->capture[l].init;  /* close capture */
-  if ((res = match(ms, s, p, depth)) == NULL)  /* match failed? */
+  if ((res = match(ms, s, p, depth)) == NULL) {  /* match failed? */
     ms->capture[l].len = CAP_UNFINISHED;  /* undo capture */
+    ms->pending = l;
+  }
   return res;
 }
 
@@ -981,10 +1002,10 @@ static const char *match(MatchState *ms, const char *s, const char *p,
   init: /* using goto's to optimize tail recursion */
   switch (*p) {
   case '(':  /* start capture */
-    if (*(p+1) == ')')  /* position capture? */
-      s = start_capture(ms, s, p+2, CAP_POSITION, depth);
+    if (LJ_UNLIKELY(*(p+1) == ')'))  /* position capture? */
+      s = start_capture_pos(ms, s, p+2, depth);
     else
-      s = start_capture(ms, s, p+1, CAP_UNFINISHED, depth);
+      s = start_capture(ms, s, p+1, depth);
     break;
   case ')':  /* end capture */
     s = end_capture(ms, s, p+1, depth);
@@ -1271,6 +1292,7 @@ static int str_find_aux(lua_State *L, int find)
     if (*pstr == '^') { pstr++; anchor = 1; }
     ms.L = L;
     ms.pc_memo = NULL;
+    ms.pending = -1;
     ms.src_init = strdata(s);
     ms.src_end = strdata(s) + s->len;
     pattern_prefix(&ms, p, pstr, &pp);
@@ -1381,6 +1403,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
   PatternPrefix pp;
   ms.L = L;
   ms.pc_memo = NULL;
+  ms.pending = -1;
   ms.src_init = s;
   ms.src_end = s + str->len;
   pattern_prefix(&ms, pat, p, &pp);
@@ -1639,6 +1662,7 @@ string_gsub_lit_entry(lua_State *L)
   luaL_buffinit(L, &b);
   ms.L = L;
   ms.pc_memo = NULL;
+  ms.pending = -1;
   ms.src_init = src;
   ms.src_end = src+srcl;
   pattern_prefix(&ms, strV(L->base+1), p, &pp);
@@ -1675,6 +1699,7 @@ static LJ_NOINLINE int string_gsub_core(lua_State *L)
   luaL_buffinit(L, &b);
   ms.L = L;
   ms.pc_memo = NULL;
+  ms.pending = -1;
   ms.src_init = src;
   ms.src_end = src+srcl;
   pattern_prefix(&ms, strV(L->base+1), p, &pp);
