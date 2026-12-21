@@ -528,9 +528,21 @@ static LJ_AINLINE void str_copy(char *dst, const char *str, MSize len)
 #endif
 }
 
-/* Allocate a new string and add to string interning table. */
-static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
-			   StrHash hash, int hashalg)
+/* Resize the string table and return the inserted string. Kept out of line
+** so the short-string allocation fast path stays leaf-like. */
+static LJ_NOINLINE GCstr *lj_str_resize_ret(lua_State *L, GCstr *s,
+					    MSize newmask)
+{
+  lj_str_resize(L, newmask);
+  return s;
+}
+
+/* Slow allocation path: large blocks, arena refill, ID reseed and long
+** payload copies. Also used as fallback when the short-string fast path
+** cannot take a block directly from the free list or bump chunk. */
+static LJ_NOINLINE GCstr *lj_str_alloc_slow(lua_State *L, const char *str,
+					    MSize len, StrHash hash,
+					    int hashalg)
 {
   GCstr *s = lj_str_poolget(L, lj_str_size(len));
   global_State *g = G(L);
@@ -565,6 +577,60 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   setgcrefp(g->str.tab[hash], ((uintptr_t)s | (u & 1)));
   if (g->str.num++ > g->str.mask)  /* Allow a 100% load factor. */
     lj_str_resize(L, (g->str.mask<<1)+1);  /* Grow string table. */
+  return s;  /* Return newly interned string. */
+}
+
+/* Allocate a new string and add to string interning table. Short strings
+** from the size-class pool or bump chunk take a leaf fast path; rare cases
+** (refill, reseed, long copy, table growth) defer to lj_str_alloc_slow(). */
+static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
+			   StrHash hash, int hashalg)
+{
+  global_State *g = G(L);
+  MSize size = lj_str_size(len);
+  MSize cls = size >> 2;
+  GCstr *s;
+  uintptr_t u;
+  if (LJ_UNLIKELY(len > 32 || cls >= LJ_STRPOOL_N ||
+		  g->str.idreseed == 0))
+    return lj_str_alloc_slow(L, str, len, hash, hashalg);
+  s = (GCstr *)g->strpool[cls];
+  if (LJ_LIKELY(s != NULL)) {
+    g->strpool[cls] = *(void **)s;  /* Reuse the block header as a link. */
+    if (!(s->hashalg & STR_ARENA))
+      g->strpoolbytes -= size;  /* No longer retained by the free list. */
+    g->gc.total += size;  /* The block is in use again. */
+  } else {
+    MSize bsize = (size + 7) & ~(MSize)7;
+    char *bump = g->strbump[cls];
+    if (LJ_UNLIKELY(bump == NULL ||
+	(MSize)(g->strend[cls] - bump) < bsize))
+      return lj_str_alloc_slow(L, str, len, hash, hashalg);
+    g->strbump[cls] = bump + bsize;
+    s = (GCstr *)bump;
+    s->hashalg = STR_ARENA;
+    g->gc.total += size;
+  }
+  newwhite(g, s);
+  s->gct = ~LJ_TSTR;
+  s->len = len;
+  s->hash = hash;
+  g->str.idreseed--;
+  s->sid = g->str.id++;
+  s->reserved = 0;
+  /* Clears STR_CACHED and the cached pattern bits; preserve STR_ARENA. */
+  s->hashalg = (uint8_t)(hashalg | (s->hashalg & STR_ARENA));
+  /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
+  *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
+  str_copy(strdatawr(s), str, len);
+  /* Add to string hash table. */
+  hash &= g->str.mask;
+  u = gcrefu(g->str.tab[hash]);
+  setgcrefp(s->nextgc, (u & ~(uintptr_t)1));
+  /* NOBARRIER: The string table is a GC root. */
+  setgcrefp(g->str.tab[hash], ((uintptr_t)s | (u & 1)));
+  if (LJ_UNLIKELY(g->str.num++ > g->str.mask))
+    return lj_str_resize_ret(L, s, (g->str.mask<<1)+1);
   return s;  /* Return newly interned string. */
 }
 
@@ -635,15 +701,29 @@ static LJ_AINLINE int str_streq_long(const char *a, const char *b, MSize len)
   return lj_getu64(a+len-8) == lj_getu64(b+len-8);
 }
 
-/* Compare a cached string <= 32 bytes against the candidate key, reusing
-** the loaded prefix/tail words for short keys and the inline compare loop
-** otherwise. */
-static LJ_AINLINE int str_streq_cached_short(const char *str, const char *cached,
-					     MSize len, uint32_t lo, uint32_t hi)
+/* Hash and length are adjacent in GCstr. On little-endian targets pack the
+** expected pair once outside a chain walk and test both with one 64-bit load
+** and branch per node. */
+static LJ_AINLINE uint64_t str_hashlen_pack(StrHash hash, MSize len)
 {
-  if (LJ_LIKELY(len <= 8))
-    return str_streq_words8(cached, len, lo, hi);
-  return str_streq_short(str, cached, len);
+#if LJ_LE
+  return (uint64_t)hash | ((uint64_t)len << 32);
+#else
+  UNUSED(hash); UNUSED(len);
+  return 0;
+#endif
+}
+
+static LJ_AINLINE int str_hashlen_eq(const GCstr *sx, StrHash hash, MSize len,
+				     uint64_t hlen)
+{
+#if LJ_LE
+  UNUSED(hash); UNUSED(len);
+  return lj_getu64(&sx->hash) == hlen;
+#else
+  UNUSED(hlen);
+  return sx->hash == hash && sx->len == len;
+#endif
 }
 
 /* Forward declarations for the cold long-key and secondary-hash miss paths,
@@ -683,19 +763,42 @@ static LJ_NOINLINE GCstr *lj_str_new_miss(lua_State *L, const char *str,
     return lj_str_new_miss_second(L, str, len, lo, hi, hs, hash);
 #endif
   o = gcref(g->str.tab[hash & g->str.mask]);
-  while (o != NULL) {
-    GCstr *sx = gco2str(o);
-    if (sx->hash == hash && sx->len == len) {
-      if (str_streq_cached_short(str, strdata(sx), len, lo, hi)) {
-	if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-	sx->hashalg |= STR_CACHED;
-	*hs = sx;
-	return sx;  /* Return existing string. */
-      }
-      coll++;
+  if (o != NULL) {
+    uint64_t hlen = str_hashlen_pack(hash, len);
+    if (LJ_LIKELY(len <= 8)) {
+      do {
+	GCstr *sx = gco2str(o);
+	if (str_hashlen_eq(sx, hash, len, hlen)) {
+	  const char *p = strdata(sx);
+	  if (LJ_LIKELY(len >= 4) ?
+	      (lo == lj_getu32(p) && hi == lj_getu32(p+len-4)) :
+	      str_streq_words8(p, len, lo, hi)) {
+	    if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
+	    sx->hashalg |= STR_CACHED;
+	    *hs = sx;
+	    return sx;  /* Return existing string. */
+	  }
+	  coll++;
+	}
+	coll++;
+	o = gcnext(o);
+      } while (o != NULL);
+    } else {
+      do {
+	GCstr *sx = gco2str(o);
+	if (str_hashlen_eq(sx, hash, len, hlen)) {
+	  if (str_streq_short(str, strdata(sx), len)) {
+	    if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
+	    sx->hashalg |= STR_CACHED;
+	    *hs = sx;
+	    return sx;  /* Return existing string. */
+	  }
+	  coll++;
+	}
+	coll++;
+	o = gcnext(o);
+      } while (o != NULL);
     }
-    coll++;
-    o = gcnext(o);
   }
 #if LUAJIT_SECURITY_STRHASH
   if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL))
@@ -798,21 +901,24 @@ static LJ_NOINLINE GCstr *lj_str_new_miss_second(lua_State *L, const char *str,
     hash = hash_dense(g->str.seed, hash, str, len);
     o = (GCobj *)(gcrefu(g->str.tab[hash & g->str.mask]) & ~(uintptr_t)1);
   }
-  while (o != NULL) {
-    GCstr *sx = gco2str(o);
-    if (sx->hash == hash && sx->len == len) {
-      if (memcmp(strdata(sx), str, len) == 0) {
-	if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-	if (!hashalg) {
-	  sx->hashalg |= STR_CACHED;
-	  *hs = sx;
+  if (o != NULL) {
+    uint64_t hlen = str_hashlen_pack(hash, len);
+    do {
+      GCstr *sx = gco2str(o);
+      if (str_hashlen_eq(sx, hash, len, hlen)) {
+	if (memcmp(strdata(sx), str, len) == 0) {
+	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
+	  if (!hashalg) {
+	    sx->hashalg |= STR_CACHED;
+	    *hs = sx;
+	  }
+	  return sx;  /* Return existing string. */
 	}
-	return sx;  /* Return existing string. */
+	coll++;
       }
       coll++;
-    }
-    coll++;
-    o = gcnext(o);
+      o = gcnext(o);
+    } while (o != NULL);
   }
   /* Rehash chain if there are too many collisions. */
   if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL) && !hashalg) {
@@ -838,19 +944,22 @@ static LJ_NOINLINE GCstr *lj_str_new_miss_long(lua_State *L, const char *str,
     return lj_str_new_miss_second(L, str, len, lo, hi, hs, hash);
 #endif
   o = gcref(g->str.tab[hash & g->str.mask]);
-  while (o != NULL) {
-    GCstr *sx = gco2str(o);
-    if (sx->hash == hash && sx->len == len) {
-      if (str_streq_long(str, strdata(sx), len)) {
-	if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-	sx->hashalg |= STR_CACHED;
-	*hs = sx;
-	return sx;  /* Return existing string. */
+  if (o != NULL) {
+    uint64_t hlen = str_hashlen_pack(hash, len);
+    do {
+      GCstr *sx = gco2str(o);
+      if (str_hashlen_eq(sx, hash, len, hlen)) {
+	if (str_streq_long(str, strdata(sx), len)) {
+	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
+	  sx->hashalg |= STR_CACHED;
+	  *hs = sx;
+	  return sx;  /* Return existing string. */
+	}
+	coll++;
       }
       coll++;
-    }
-    coll++;
-    o = gcnext(o);
+      o = gcnext(o);
+    } while (o != NULL);
   }
 #if LUAJIT_SECURITY_STRHASH
   if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL))
