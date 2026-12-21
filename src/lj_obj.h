@@ -704,6 +704,15 @@ typedef struct PPfxSlot {
 } PPfxSlot;
 
 /* Global state, shared by all threads of a Lua universe. */
+/* Per-size-class short-string free list and bump chunk pointers. Keeping the
+** three pointers adjacent lets the allocator address one class with a single
+** scaled index and keeps pool/bump/end in the same cache line on refill. */
+typedef struct StrClass {
+  void *pool;		/* Recycled block free list. */
+  char *bump;		/* Next free byte in the class bump chunk. */
+  char *end;		/* End of the class bump chunk. */
+} StrClass;
+
 typedef struct global_State {
   lua_Alloc allocf;	/* Memory allocator. */
   void *allocd;		/* Memory allocator data. */
@@ -734,9 +743,7 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
-  void *strpool[LJ_STRPOOL_N];	/* Recycled short-string block free lists. */
-  char *strbump[LJ_STRPOOL_N];	/* Next free byte in each class bump chunk. */
-  char *strend[LJ_STRPOOL_N];	/* End of each class bump chunk. */
+  StrClass strclass[LJ_STRPOOL_N]; /* Short-string pool per size class. */
   char *strchunks;		/* Arena chunk list, linked through the chunks. */
   MSize strpoolbytes;		/* Bytes retained in the non-arena free lists. */
   MSize strchunkbytes;		/* Bytes held in arena chunks. */

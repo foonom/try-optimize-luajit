@@ -99,15 +99,15 @@ static LJ_AINLINE void lj_str_recycle(global_State *g, GCstr *s)
   g->str.num--;
   if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
     if (LJ_UNLIKELY(s->hashalg & STR_ARENA)) {
-      *(void **)s = g->strpool[cls];
-      g->strpool[cls] = s;
+      *(void **)s = g->strclass[cls].pool;
+      g->strclass[cls].pool = s;
       g->gc.total -= size;  /* Pooled blocks count as freed. */
       return;
     }
     if (LJ_LIKELY(g->strpoolbytes + g->strchunkbytes + size <=
 		  g->strpoolcap)) {
-      *(void **)s = g->strpool[cls];  /* Recycle through the size class. */
-      g->strpool[cls] = s;
+      *(void **)s = g->strclass[cls].pool;
+      g->strclass[cls].pool = s;  /* Recycle through the size class. */
       g->strpoolbytes += size;
       g->gc.total -= size;  /* Pooled blocks count as freed. */
       return;

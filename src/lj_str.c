@@ -418,8 +418,8 @@ static LJ_NOINLINE int lj_str_arenafill(global_State *g, MSize cls)
   *(char **)p = g->strchunks;  /* Link the chunk for the close-time free. */
   g->strchunks = p;
   g->strchunkbytes += LJ_STRCHUNK_SIZE;
-  g->strbump[cls] = p + LJ_STRCHUNK_HDR;
-  g->strend[cls] = p + LJ_STRCHUNK_SIZE;
+  g->strclass[cls].bump = p + LJ_STRCHUNK_HDR;
+  g->strclass[cls].end = p + LJ_STRCHUNK_SIZE;
   return 1;
 }
 
@@ -430,9 +430,10 @@ static LJ_AINLINE GCstr *lj_str_poolget(lua_State *L, MSize size)
   MSize cls = size >> 2;
   GCstr *s;
   if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
-    s = (GCstr *)g->strpool[cls];
+    StrClass *sc = &g->strclass[cls];
+    s = (GCstr *)sc->pool;
     if (LJ_LIKELY(s != NULL)) {
-      g->strpool[cls] = *(void **)s;  /* Reuse the block header as a link. */
+      sc->pool = *(void **)s;  /* Reuse the block header as a link. */
       if (!(s->hashalg & STR_ARENA))
 	g->strpoolbytes -= size;  /* No longer retained by the free list. */
       g->gc.total += size;  /* The block is in use again. */
@@ -440,14 +441,14 @@ static LJ_AINLINE GCstr *lj_str_poolget(lua_State *L, MSize size)
     }
     {
       MSize bsize = (size + 7) & ~(MSize)7;  /* Keep blocks aligned. */
-      char *bump = g->strbump[cls];
+      char *bump = sc->bump;
       if (LJ_UNLIKELY(bump == NULL ||
-	  (MSize)(g->strend[cls] - bump) < bsize)) {
+	  (MSize)(sc->end - bump) < bsize)) {
 	if (!lj_str_arenafill(g, cls))
 	  goto fallback;
-	bump = g->strbump[cls];
+	bump = sc->bump;
       }
-      g->strbump[cls] = bump + bsize;
+      sc->bump = bump + bsize;
       s = (GCstr *)bump;
       s->hashalg = STR_ARENA;
       g->gc.total += size;
@@ -466,9 +467,9 @@ void lj_str_freepool(global_State *g)
   MSize i;
   char *c;
   for (i = 0; i < LJ_STRPOOL_N; i++) {
-    GCstr *s = (GCstr *)g->strpool[i];
-    g->strpool[i] = NULL;
-    g->strbump[i] = g->strend[i] = NULL;
+    GCstr *s = (GCstr *)g->strclass[i].pool;
+    g->strclass[i].pool = NULL;
+    g->strclass[i].bump = g->strclass[i].end = NULL;
     while (s != NULL) {
       GCstr *next = (GCstr *)*(void **)s;
       /* Arena blocks are covered by the chunk free below; their bytes were
@@ -528,6 +529,21 @@ static LJ_AINLINE void str_copy(char *dst, const char *str, MSize len)
 #endif
 }
 
+/* Write the four adjacent GCstr header bytes (marked, gct, reserved,
+** hashalg) with one 32-bit store. reserved is always zero on a fresh string. */
+static LJ_AINLINE void str_setheader(GCstr *s, uint8_t marked, uint8_t alg)
+{
+#if LJ_LE
+  uint32_t hdr = (uint32_t)marked | ((uint32_t)(uint8_t)~LJ_TSTR << 8) |
+		 ((uint32_t)alg << 24);
+#else
+  uint32_t hdr = ((uint32_t)marked << 24) |
+		 ((uint32_t)(uint8_t)~LJ_TSTR << 16) |
+		 ((uint32_t)alg << 8);
+#endif
+  memcpy(&s->marked, &hdr, sizeof(hdr));
+}
+
 /* Resize the string table and return the inserted string. Kept out of line
 ** so the short-string allocation fast path stays leaf-like. */
 static LJ_NOINLINE GCstr *lj_str_resize_ret(lua_State *L, GCstr *s,
@@ -547,8 +563,9 @@ static LJ_NOINLINE GCstr *lj_str_alloc_slow(lua_State *L, const char *str,
   GCstr *s = lj_str_poolget(L, lj_str_size(len));
   global_State *g = G(L);
   uintptr_t u;
-  newwhite(g, s);
-  s->gct = ~LJ_TSTR;
+  /* Clears STR_CACHED and the cached pattern bits; preserve STR_ARENA. */
+  str_setheader(s, curwhite(g),
+		(uint8_t)(hashalg | (s->hashalg & STR_ARENA)));
   s->len = len;
   s->hash = hash;
 #ifndef STRID_RESEED_INTERVAL
@@ -563,9 +580,6 @@ static LJ_NOINLINE GCstr *lj_str_alloc_slow(lua_State *L, const char *str,
 #else
   s->sid = (StrID)lj_prng_u64(&g->prng);
 #endif
-  s->reserved = 0;
-  /* Clears STR_CACHED and the cached pattern bits; preserve STR_ARENA. */
-  s->hashalg = (uint8_t)(hashalg | (s->hashalg & STR_ARENA));
   /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
   *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
   str_copy(strdatawr(s), str, len);
@@ -595,33 +609,33 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   /* len <= 32 implies cls <= 15 < LJ_STRPOOL_N. */
   if (LJ_UNLIKELY(len > 32 || g->str.idreseed == 0))
     return lj_str_alloc_slow(L, str, len, hash, hashalg);
-  s = (GCstr *)g->strpool[cls];
-  if (LJ_LIKELY(s != NULL)) {
-    g->strpool[cls] = *(void **)s;  /* Reuse the block header as a link. */
-    alg = (uint8_t)(s->hashalg & STR_ARENA);
-    if (!alg)
-      g->strpoolbytes -= size;  /* No longer retained by the free list. */
-    g->gc.total += size;  /* The block is in use again. */
-  } else {
-    MSize bsize = (size + 7) & ~(MSize)7;
-    char *bump = g->strbump[cls];
-    if (LJ_UNLIKELY(bump == NULL ||
-	(MSize)(g->strend[cls] - bump) < bsize))
-      return lj_str_alloc_slow(L, str, len, hash, hashalg);
-    g->strbump[cls] = bump + bsize;
-    s = (GCstr *)bump;
-    alg = STR_ARENA;
-    g->gc.total += size;
+  {
+    StrClass *sc = &g->strclass[cls];
+    s = (GCstr *)sc->pool;
+    if (LJ_LIKELY(s != NULL)) {
+      sc->pool = *(void **)s;  /* Reuse the block header as a link. */
+      alg = (uint8_t)(s->hashalg & STR_ARENA);
+      if (!alg)
+	g->strpoolbytes -= size;  /* No longer retained by the free list. */
+      g->gc.total += size;  /* The block is in use again. */
+    } else {
+      MSize bsize = (size + 7) & ~(MSize)7;
+      char *bump = sc->bump;
+      if (LJ_UNLIKELY(bump == NULL ||
+	  (MSize)(sc->end - bump) < bsize))
+	return lj_str_alloc_slow(L, str, len, hash, hashalg);
+      sc->bump = bump + bsize;
+      s = (GCstr *)bump;
+      alg = STR_ARENA;
+      g->gc.total += size;
+    }
   }
-  newwhite(g, s);
-  s->gct = ~LJ_TSTR;
-  s->len = len;
-  s->hash = hash;
-  g->str.idreseed--;
-  s->sid = g->str.id++;
-  s->reserved = 0;
   /* Clears STR_CACHED and the cached pattern bits; preserve STR_ARENA. */
-  s->hashalg = (uint8_t)(hashalg | alg);
+  str_setheader(s, curwhite(g), (uint8_t)(hashalg | alg));
+  s->sid = g->str.id++;
+  g->str.idreseed--;
+  s->hash = hash;
+  s->len = len;
   /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
   *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
   str_copy(strdatawr(s), str, len);
@@ -673,33 +687,6 @@ static LJ_AINLINE int str_streq_short(const char *a, const char *b, MSize len)
 ** candidate buffer. For 1..3 bytes the words carry the first, last and
 ** middle byte in the same packed layout the hash uses.
 */
-/* Compare a 9..32 byte key against a candidate payload using the prefix and
-** tail words already loaded by lj_str_new(). The first and last 32-bit words
-** are checked against lo/hi before loading any middle bytes, so a chain or
-** cache-slot collision of equal length usually exits after one candidate load.
-** For 13..16 bytes one middle 64-bit word covers the gap, 17..24 add a
-** tail-middle word and 25..32 a third word; 9..12 need only the overlapping
-** 32-bit word at len-8. No load reads past either end, so non-interned input
-** is safe too.
-*/
-static LJ_AINLINE int str_streq_shortw(const char *a, const char *b, MSize len,
-				       uint32_t lo, uint32_t hi)
-{
-  if (lo != lj_getu32(b) || hi != lj_getu32(b+len-4))
-    return 0;
-  if (len <= 12)
-    return lj_getu32(a+len-8) == lj_getu32(b+len-8);
-  if (len <= 16)
-    return lj_getu64(a+4) == lj_getu64(b+4);
-  if (lj_getu64(a+4) != lj_getu64(b+4))
-    return 0;
-  if (len <= 24)
-    return lj_getu64(a+len-12) == lj_getu64(b+len-12);
-  if (lj_getu64(a+12) != lj_getu64(b+12))
-    return 0;
-  return lj_getu64(a+len-12) == lj_getu64(b+len-12);
-}
-
 static LJ_AINLINE int str_streq_words8(const char *p, MSize len,
 				       uint32_t lo, uint32_t hi)
 {
@@ -755,58 +742,79 @@ static LJ_AINLINE int str_hashlen_eq(const GCstr *sx, StrHash hash, MSize len,
 #endif
 }
 
+/* Record a primary-hash chain hit in the direct-mapped hit cache. The cache
+** index is recomputed from the already-loaded prefix/tail words only on a
+** chain hit, so the miss helpers do not have to keep the slot index live. */
+static LJ_AINLINE void str_hit_store(global_State *g, GCstr *sx, MSize len,
+				     uint32_t lo, uint32_t hi)
+{
+  uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
+  sx->hashalg |= STR_CACHED;
+  g->strhit[lj_str_hit_index(sig)] = sx;
+}
+
+/* A string in the intern table can only be dead between the atomic flip of
+** the GC color and the string sweep completing. Everywhere else a cache or
+** chain hit is already alive and needs no white-color rescue check.
+*/
+static LJ_AINLINE void str_resurrect(global_State *g, GCobj *o)
+{
+  if (LJ_UNLIKELY(g->gc.state == GCSsweepstring) && isdead(g, o))
+    flipwhite(o);  /* Resurrect if dead. */
+}
+
 /* Forward declarations for the cold long-key and secondary-hash miss paths,
 ** kept after the hot leaf so the common functions stay close together. */
-static LJ_NOINLINE GCstr *lj_str_new_miss_long(lua_State *L, const char *str,
-					       MSize len, uint32_t lo,
-					       uint32_t hi, GCstr **hs);
+static LJ_NOINLINE GCstr *lj_str_new_miss_long(lua_State *L,
+					       global_State *g,
+					       const char *str, MSize len,
+					       uint32_t lo, uint32_t hi);
 #if LUAJIT_SECURITY_STRHASH
 static LJ_NOINLINE GCstr *lj_str_new_miss_second(lua_State *L, const char *str,
 						 MSize len, uint32_t lo,
-						 uint32_t hi, GCstr **hs,
-						 StrHash hash);
+						 uint32_t hi, StrHash hash);
 #endif
 
 /* Cold interning path for keys of 1..8 bytes: hash the key, look it up in
 ** the primary intern table, rehash an overfull chain or allocate a new
 ** string. Kept out of line so lj_str_new()'s direct-mapped hit-cache path
 ** stays a small leaf with no callee-saved register spills. The leaf passes
-** the prefix/tail words it already loaded and the cache slot it probed, so a
-** miss reuses both. Split from the 9..32 and long-key paths so the per-chain
-** compare has no length dispatch and the short hash has no sparse fallback.
+** the prefix/tail words it already loaded, so a miss reuses both. Split from
+** the 9..32 and long-key paths so the per-chain compare has no length dispatch
+** and the short hash has no sparse fallback.
 */
 static LJ_NOINLINE GCstr *lj_str_new_miss8(lua_State *L, const char *str,
 					   MSize len, uint32_t lo,
-					   uint32_t hi, GCstr **hs)
+					   uint32_t hi, global_State *g)
 {
-  global_State *g = G(L);
   StrHash hash = hash_short_words(g->str.seed, lo, hi);
   MSize coll = 0;
   GCobj *o;
-#if LUAJIT_SECURITY_STRHASH
-  if (LJ_UNLIKELY(g->str.second))  /* Table-wide secondary hash? */
-    return lj_str_new_miss_second(L, str, len, lo, hi, hs, hash);
-#endif
   o = gcref(g->str.tab[hash & g->str.mask]);
-  if (o != NULL) {
-    uint64_t hlen = str_hashlen_pack(hash, len);
-    do {
-      GCstr *sx = gco2str(o);
-      if (str_hashlen_eq(sx, hash, len, hlen)) {
-	const char *p = strdata(sx);
-	if (LJ_LIKELY(len >= 4) ?
-	    (lo == lj_getu32(p) && hi == lj_getu32(p+len-4)) :
-	    str_streq_words8(p, len, lo, hi)) {
-	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-	  sx->hashalg |= STR_CACHED;
-	  *hs = sx;
-	  return sx;  /* Return existing string. */
+  if (LJ_LIKELY(o != NULL)) {
+#if LUAJIT_SECURITY_STRHASH
+    if (LJ_UNLIKELY((uintptr_t)o & 1))  /* Secondary hash for this chain? */
+      return lj_str_new_miss_second(L, str, len, lo, hi, hash);
+#endif
+    {
+      uint64_t hlen = str_hashlen_pack(hash, len);
+      do {
+	GCstr *sx = gco2str(o);
+	if (str_hashlen_eq(sx, hash, len, hlen)) {
+	  const char *p = strdata(sx);
+	  if (LJ_LIKELY(len >= 4) ?
+	      (lo == lj_getu32(p) && hi == lj_getu32(p+len-4)) :
+	      str_streq_words8(p, len, lo, hi)) {
+	    str_resurrect(g, o);
+	    str_hit_store(g, sx, len, lo, hi);
+	    return sx;  /* Return existing string. */
+	  }
+	  coll++;
 	}
 	coll++;
-      }
-      coll++;
-      o = gcnext(o);
-    } while (o != NULL);
+	o = gcnext(o);
+      } while (o != NULL);
+    }
   }
 #if LUAJIT_SECURITY_STRHASH
   if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL))
@@ -821,33 +829,33 @@ static LJ_NOINLINE GCstr *lj_str_new_miss8(lua_State *L, const char *str,
 */
 static LJ_NOINLINE GCstr *lj_str_new_miss32(lua_State *L, const char *str,
 					    MSize len, uint32_t lo,
-					    uint32_t hi, GCstr **hs)
+					    uint32_t hi, global_State *g)
 {
-  global_State *g = G(L);
   StrHash hash = hash_sparse_words(g->str.seed, str, len, lo, hi);
   MSize coll = 0;
   GCobj *o;
-#if LUAJIT_SECURITY_STRHASH
-  if (LJ_UNLIKELY(g->str.second))  /* Table-wide secondary hash? */
-    return lj_str_new_miss_second(L, str, len, lo, hi, hs, hash);
-#endif
   o = gcref(g->str.tab[hash & g->str.mask]);
-  if (o != NULL) {
-    uint64_t hlen = str_hashlen_pack(hash, len);
-    do {
-      GCstr *sx = gco2str(o);
-      if (str_hashlen_eq(sx, hash, len, hlen)) {
-	if (str_streq_shortw(str, strdata(sx), len, lo, hi)) {
-	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-	  sx->hashalg |= STR_CACHED;
-	  *hs = sx;
-	  return sx;  /* Return existing string. */
+  if (LJ_LIKELY(o != NULL)) {
+#if LUAJIT_SECURITY_STRHASH
+    if (LJ_UNLIKELY((uintptr_t)o & 1))  /* Secondary hash for this chain? */
+      return lj_str_new_miss_second(L, str, len, lo, hi, hash);
+#endif
+    {
+      uint64_t hlen = str_hashlen_pack(hash, len);
+      do {
+	GCstr *sx = gco2str(o);
+	if (str_hashlen_eq(sx, hash, len, hlen)) {
+	  if (str_streq_short(str, strdata(sx), len)) {
+	    str_resurrect(g, o);
+	    str_hit_store(g, sx, len, lo, hi);
+	    return sx;  /* Return existing string. */
+	  }
+	  coll++;
 	}
 	coll++;
-      }
-      coll++;
-      o = gcnext(o);
-    } while (o != NULL);
+	o = gcnext(o);
+      } while (o != NULL);
+    }
   }
 #if LUAJIT_SECURITY_STRHASH
   if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL))
@@ -863,15 +871,15 @@ static LJ_NOINLINE GCstr *lj_str_new_long(lua_State *L, const char *str,
 					  MSize len, uint32_t lo, uint32_t hi)
 {
   uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
-  GCstr **hs = &G(L)->strhit[lj_str_hit_index(sig)];
-  GCstr *sx = *hs;
+  uint32_t hidx = lj_str_hit_index(sig);
+  global_State *g = G(L);
+  GCstr *sx = g->strhit[hidx];
   if (LJ_LIKELY(sx != NULL && sx->len == len &&
       str_streq_long(str, strdata(sx), len))) {
-    GCobj *o = obj2gco(sx);
-    if (isdead(G(L), o)) flipwhite(o);  /* Resurrect if dead. */
+    str_resurrect(g, obj2gco(sx));
     return sx;  /* Return cached existing string. */
   }
-  return lj_str_new_miss_long(L, str, len, lo, hi, hs);
+  return lj_str_new_miss_long(L, g, str, len, lo, hi);
 }
 
 /* Intern a string and return string object. */
@@ -895,18 +903,18 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
       ** intern table. The length and full payload are compared so a
       ** collision or a recycled slot address can never alias a different
       ** string. */
-      GCstr **hs = &G(L)->strhit[lj_str_hit_index(sig)];
-      GCstr *sx = *hs;
+      global_State *g = G(L);
+      uint32_t hidx = lj_str_hit_index(sig);
+      GCstr *sx = g->strhit[hidx];
       if (LJ_LIKELY(sx != NULL && sx->len == len &&
 	  (LJ_LIKELY(len <= 8) ? str_streq_words8(strdata(sx), len, lo, hi) :
 				 str_streq_short(str, strdata(sx), len)))) {
-	GCobj *o = obj2gco(sx);
-	if (isdead(G(L), o)) flipwhite(o);  /* Resurrect if dead. */
+	str_resurrect(g, obj2gco(sx));
 	return sx;  /* Return cached existing string. */
       }
       if (LJ_LIKELY(len <= 8))
-	return lj_str_new_miss8(L, str, len, lo, hi, hs);
-      return lj_str_new_miss32(L, str, len, lo, hi, hs);
+	return lj_str_new_miss8(L, str, len, lo, hi, g);
+      return lj_str_new_miss32(L, str, len, lo, hi, g);
     }
     return lj_str_new_long(L, str, len, lo, hi);
   } else {
@@ -940,81 +948,66 @@ void LJ_FASTCALL lj_str_init(lua_State *L)
 ** helper has no dense-hash setup or secondary marker test on its hot path. */
 static LJ_NOINLINE GCstr *lj_str_new_miss_second(lua_State *L, const char *str,
 						 MSize len, uint32_t lo,
-						 uint32_t hi, GCstr **hs,
-						 StrHash hash)
+						 uint32_t hi, StrHash hash)
 {
   global_State *g = G(L);
-  MSize coll = 0;
-  int hashalg = 0;
-  GCobj *o = gcref(g->str.tab[hash & g->str.mask]);
-  if (LJ_UNLIKELY((uintptr_t)o & 1)) {  /* Secondary hash for this chain? */
-    hashalg = 1;
-    hash = hash_dense(g->str.seed, hash, str, len);
-    o = (GCobj *)(gcrefu(g->str.tab[hash & g->str.mask]) & ~(uintptr_t)1);
-  }
+  GCobj *o;
+  hash = hash_dense(g->str.seed, hash, str, len);
+  o = (GCobj *)(gcrefu(g->str.tab[hash & g->str.mask]) & ~(uintptr_t)1);
   if (o != NULL) {
     uint64_t hlen = str_hashlen_pack(hash, len);
     do {
       GCstr *sx = gco2str(o);
       if (str_hashlen_eq(sx, hash, len, hlen)) {
 	if (memcmp(strdata(sx), str, len) == 0) {
-	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-	  if (!hashalg) {
-	    sx->hashalg |= STR_CACHED;
-	    *hs = sx;
-	  }
+	  str_resurrect(g, o);
 	  return sx;  /* Return existing string. */
 	}
-	coll++;
       }
-      coll++;
       o = gcnext(o);
     } while (o != NULL);
   }
-  /* Rehash chain if there are too many collisions. */
-  if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL) && !hashalg) {
-    return lj_str_rehash_chain(L, hash, str, len);
-  }
-  /* Otherwise allocate a new string. */
-  return lj_str_alloc(L, str, len, hash, hashalg);
+  /* Dense hashing never caches the string and never rehashes the chain. */
+  return lj_str_alloc_slow(L, str, len, hash, 1);
 }
 #endif
 
 /* Cold interning path for keys longer than 32 bytes. Uses the inline 8-byte
 ** compare loop and shares the cold secondary-hash fallback. */
-static LJ_NOINLINE GCstr *lj_str_new_miss_long(lua_State *L, const char *str,
-					       MSize len, uint32_t lo,
-					       uint32_t hi, GCstr **hs)
+static LJ_NOINLINE GCstr *lj_str_new_miss_long(lua_State *L,
+					       global_State *g,
+					       const char *str, MSize len,
+					       uint32_t lo, uint32_t hi)
 {
-  global_State *g = G(L);
   StrHash hash = hash_sparse_words(g->str.seed, str, len, lo, hi);
   MSize coll = 0;
   GCobj *o;
-#if LUAJIT_SECURITY_STRHASH
-  if (LJ_UNLIKELY(g->str.second))  /* Table-wide secondary hash? */
-    return lj_str_new_miss_second(L, str, len, lo, hi, hs, hash);
-#endif
   o = gcref(g->str.tab[hash & g->str.mask]);
-  if (o != NULL) {
-    uint64_t hlen = str_hashlen_pack(hash, len);
-    do {
-      GCstr *sx = gco2str(o);
-      if (str_hashlen_eq(sx, hash, len, hlen)) {
-	if (str_streq_long(str, strdata(sx), len)) {
-	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-	  sx->hashalg |= STR_CACHED;
-	  *hs = sx;
-	  return sx;  /* Return existing string. */
+  if (LJ_LIKELY(o != NULL)) {
+#if LUAJIT_SECURITY_STRHASH
+    if (LJ_UNLIKELY((uintptr_t)o & 1))  /* Secondary hash for this chain? */
+      return lj_str_new_miss_second(L, str, len, lo, hi, hash);
+#endif
+    {
+      uint64_t hlen = str_hashlen_pack(hash, len);
+      do {
+	GCstr *sx = gco2str(o);
+	if (str_hashlen_eq(sx, hash, len, hlen)) {
+	  if (str_streq_long(str, strdata(sx), len)) {
+	    str_resurrect(g, o);
+	    str_hit_store(g, sx, len, lo, hi);
+	    return sx;  /* Return existing string. */
+	  }
+	  coll++;
 	}
 	coll++;
-      }
-      coll++;
-      o = gcnext(o);
-    } while (o != NULL);
+	o = gcnext(o);
+      } while (o != NULL);
+    }
   }
 #if LUAJIT_SECURITY_STRHASH
   if (LJ_UNLIKELY(coll > LJ_STR_MAXCOLL))
     return lj_str_rehash_chain(L, hash, str, len);
 #endif
-  return lj_str_alloc(L, str, len, hash, 0);
+  return lj_str_alloc_slow(L, str, len, hash, 0);
 }
