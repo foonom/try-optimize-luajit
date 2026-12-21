@@ -13,6 +13,11 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph77: allocator smallbin/dv split + lean large-treebin merge checks (`61440a8`)
 
 ## Queue
+- [ ] Make `capture_to_close()` O(1) (`lib_string.c:196-203`, 7.6% of the text macro): track the innermost unfinished capture in `MatchState` across `start_capture()`/`end_capture()` backtracking instead of scanning down from `level`; keep `LJ_ERR_STRPATC` for an unmatched `)`, and add a nested/backtracking capture regression test.
+- [ ] Reduce `match()` per-call overhead (`lib_string.c:965-1148`, 63.7% of the text macro; lines `:965/:967/:970/:1148` ~38%, 5 saved registers + 0x20 stack): move cold `%b`/`%f`/capture cases out of line and/or shrink register pressure and `ms->depth` memory traffic (the depth increment also shows up inlined in `bclass_expand`); preserve `LJ_MAX_XLEVEL` and all pattern semantics.
+- [ ] Specialize the intern hit/miss hot path (`lj_str.c:640,707,713`; 24.1% `lj_str_new` + 12.3% `lj_str_new_miss` in the alloc macro, 9.9% + 2.1% in JSON, 6.9% + 2.0% in the suite): split short/long-key validation and remove redundant length/header/secondary-hash reloads on misses, and measure hit-cache sizing/indexing for L1 pressure on alloc-heavy churn; keep hashes, `sid`, GC rescue and rehash invariants identical.
+- [ ] Streamline the table lifecycle (`lj_tab_free()` 8.1%, `lj_tab_dup()` 2.3%, `newtab()` 2.1% of the tables macro; `lj_tab_free()` line `lj_tab.c:220` alone 5.2%): add a lean colocated/no-hash free path, bulk-copy small template hash nodes in `lj_tab_dup()`, and trim redundant `newtab()` initialization; add a colocated/allocated/hash + metatable-key teardown/copy regression test.
+- [ ] Cut general GC sweep/mark cost (`gc_onestep` 4.7% alloc / 3.1% JSON / 2.0% suite; `gc_sweep` 3.8% tables / 1.9% JSON; `propagatemark` 4.2% tables / 2.0% alloc): trim per-object branches and strong-table traversal work (`lj_gc.c:243-246,472-474`) without child-prefetch experiments already rejected in phase 64; regression for live/dead mixes, weak tables and thread open-upvalues.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
