@@ -598,6 +598,29 @@ static LJ_AINLINE int str_streq_short(const char *a, const char *b, MSize len)
   }
 }
 
+/* Compare a cached short payload (1..8 bytes) against the prefix/tail words
+** already loaded by lj_str_new() and passed to the miss helper. For 4..8
+** bytes the two 32-bit words cover the whole payload (overlapping or exact),
+** so the hit test loads only the cached bytes instead of reloading the
+** candidate buffer. For 1..3 bytes the words carry the first, last and
+** middle byte in the same packed layout the hash uses.
+*/
+static LJ_AINLINE int str_streq_words8(const char *p, MSize len,
+				       uint32_t lo, uint32_t hi)
+{
+  if (LJ_LIKELY(len >= 4)) {
+    return lo == lj_getu32(p) && hi == lj_getu32(p+len-4);
+  } else if (len == 1) {
+    return (uint8_t)lo == (uint8_t)p[0];
+  } else if (len == 2) {
+    return (uint16_t)lo == lj_getu16(p);
+  } else {  /* len == 3 */
+    return (uint8_t)lo == (uint8_t)p[0] &&
+	   (uint8_t)hi == (uint8_t)p[1] &&
+	   (uint8_t)(lo >> 8) == (uint8_t)p[2];
+  }
+}
+
 /* Compare two longer strings of equal length (> 32 bytes). Kept free of a
 ** libc call so the hit-cache path in lj_str_new() can stay a leaf.
 */
@@ -612,6 +635,16 @@ static LJ_AINLINE int str_streq_long(const char *a, const char *b, MSize len)
   return lj_getu64(a+len-8) == lj_getu64(b+len-8);
 }
 
+/* Compare a cached string against the candidate key, reusing the loaded
+** prefix/tail words for short keys and the inline compare loops otherwise. */
+static LJ_AINLINE int str_streq_cached(const char *str, const char *cached,
+				       MSize len, uint32_t lo, uint32_t hi)
+{
+  if (LJ_LIKELY(len <= 8))
+    return str_streq_words8(cached, len, lo, hi);
+  return len <= 32 ? str_streq_short(str, cached, len) :
+		     str_streq_long(str, cached, len);
+}
 /* Cold interning path: hash the key, look it up in the intern table,
 ** rehash an overfull chain or allocate a new string. Kept out of line so
 ** lj_str_new()'s direct-mapped hit-cache path stays a small leaf with no
@@ -638,8 +671,7 @@ static LJ_NOINLINE GCstr *lj_str_new_miss(lua_State *L, const char *str,
       while (o != NULL) {
 	GCstr *sx = gco2str(o);
 	if (sx->hash == hash && sx->len == len) {
-	  if ((len <= 32 ? str_streq_short(str, strdata(sx), len) :
-			   str_streq_long(str, strdata(sx), len))) {
+	  if (str_streq_cached(str, strdata(sx), len, lo, hi)) {
 	    if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
 	    sx->hashalg |= STR_CACHED;
 	    *hs = sx;
@@ -663,8 +695,7 @@ static LJ_NOINLINE GCstr *lj_str_new_miss(lua_State *L, const char *str,
     while (o != NULL) {
       GCstr *sx = gco2str(o);
       if (sx->hash == hash && sx->len == len) {
-	if ((len <= 32 ? str_streq_short(str, strdata(sx), len) :
-			 str_streq_long(str, strdata(sx), len))) {
+	if (str_streq_cached(str, strdata(sx), len, lo, hi)) {
 	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
 	  if (!hashalg) {
 	    sx->hashalg |= STR_CACHED;
@@ -688,13 +719,30 @@ static LJ_NOINLINE GCstr *lj_str_new_miss(lua_State *L, const char *str,
   return lj_str_alloc(L, str, len, hash, hashalg);
 }
 
+/* Hit-cache check for keys longer than 32 bytes, kept out of line so the
+** common short/medium leaf in lj_str_new() has no inline long compare loop.
+*/
+static LJ_NOINLINE GCstr *lj_str_new_long(lua_State *L, const char *str,
+					  MSize len, uint32_t lo, uint32_t hi)
+{
+  uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 16);
+  GCstr **hs = &G(L)->strhit[lj_str_hit_index(sig)];
+  GCstr *sx = *hs;
+  if (LJ_LIKELY(sx != NULL && sx->len == len &&
+      str_streq_long(str, strdata(sx), len))) {
+    GCobj *o = obj2gco(sx);
+    if (isdead(G(L), o)) flipwhite(o);  /* Resurrect if dead. */
+    return sx;  /* Return cached existing string. */
+  }
+  return lj_str_new_miss(L, str, len, lo, hi, hs);
+}
+
 /* Intern a string and return string object. */
 GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 {
   if (LJ_LIKELY(lenx-1 < LJ_MAX_STR-1)) {
     MSize len = (MSize)lenx;
-    uint32_t lo, hi, sig;
-    GCstr **hs, *sx;
+    uint32_t lo, hi;
     if (LJ_LIKELY(len >= 4)) {  /* Caveat: unaligned access! */
       lo = lj_getu32(str);
       hi = lj_getu32(str+len-4);
@@ -704,21 +752,24 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 	   ((uint32_t)len << 16);
       hi = *(const uint8_t *)(str+(len>>1));
     }
-    sig = (uint32_t)len ^ lo ^ lj_rol(hi, 16);
-    /* Check the direct-mapped hit cache before hashing or touching the intern
-    ** table. The length and full payload are compared so a collision or a
-    ** recycled slot address can never alias a different string. */
-    hs = &G(L)->strhit[lj_str_hit_index(sig)];
-    sx = *hs;
-    if (LJ_LIKELY(sx != NULL && sx->len == len &&
-	(LJ_LIKELY(len <= 32) ? str_streq_short(str, strdata(sx), len) :
-				str_streq_long(str, strdata(sx), len)))) {
-      global_State *g = G(L);
-      GCobj *o = obj2gco(sx);
-      if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
-      return sx;  /* Return cached existing string. */
+    if (LJ_LIKELY(len <= 32)) {
+      uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 16);
+      /* Check the direct-mapped hit cache before hashing or touching the
+      ** intern table. The length and full payload are compared so a
+      ** collision or a recycled slot address can never alias a different
+      ** string. */
+      GCstr **hs = &G(L)->strhit[lj_str_hit_index(sig)];
+      GCstr *sx = *hs;
+      if (LJ_LIKELY(sx != NULL && sx->len == len &&
+	  (LJ_LIKELY(len <= 8) ? str_streq_words8(strdata(sx), len, lo, hi) :
+				 str_streq_short(str, strdata(sx), len)))) {
+	GCobj *o = obj2gco(sx);
+	if (isdead(G(L), o)) flipwhite(o);  /* Resurrect if dead. */
+	return sx;  /* Return cached existing string. */
+      }
+      return lj_str_new_miss(L, str, len, lo, hi, hs);
     }
-    return lj_str_new_miss(L, str, len, lo, hi, hs);
+    return lj_str_new_long(L, str, len, lo, hi);
   } else {
     global_State *g = G(L);
     if (lenx)
