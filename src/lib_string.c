@@ -910,6 +910,19 @@ static LJ_AINLINE const char *end_capture(MatchState *ms, const char *s,
   if (LJ_UNLIKELY(l < 0)) lj_err_caller(ms->L, LJ_ERR_STRPATC);
   ms->pending = ms->prevcap[l];
   ms->capture[l].len = s - ms->capture[l].init;  /* close capture */
+  /* Fast finish for the two common trailing pattern tails, while keeping the
+  ** recursive depth check on the boundary case. */
+  if (LJ_LIKELY(depth < LJ_MAX_XLEVEL)) {
+    if (*p == '\0')
+      return s;
+    if (p[0] == '$' && p[1] == '\0') {
+      if (s == ms->src_end)
+	return s;
+      ms->capture[l].len = CAP_UNFINISHED;  /* undo capture */
+      ms->pending = l;
+      return NULL;
+    }
+  }
   if ((res = match(ms, s, p, depth)) == NULL) {  /* match failed? */
     ms->capture[l].len = CAP_UNFINISHED;  /* undo capture */
     ms->pending = l;
@@ -1000,6 +1013,21 @@ static const char *match(MatchState *ms, const char *s, const char *p,
   if (++depth > LJ_MAX_XLEVEL)
     lj_err_caller(ms->L, LJ_ERR_STRPATX);
   init: /* using goto's to optimize tail recursion */
+  /* Consume a run of unquantified plain literal items before the dispatch
+  ** switch: patterns are mostly literals, so this avoids the switch and
+  ** quantifier checks for the common item shape. */
+  if (LJ_LIKELY(str_lit_bits[uchar(*p)] & 1) &&
+      !(str_lit_bits[uchar(p[1])] & 2)) {
+    for (;;) {
+      if (s >= ms->src_end || uchar(*s) != uchar(*p))
+	return NULL;
+      s++; p++;
+      if (!(str_lit_bits[uchar(*p)] & 1) ||
+	  (str_lit_bits[uchar(p[1])] & 2))
+	goto dispatch;
+    }
+  }
+dispatch:
   switch (*p) {
   case '(':  /* start capture */
     if (LJ_UNLIKELY(*(p+1) == ')'))  /* position capture? */
@@ -1034,9 +1062,9 @@ static const char *match(MatchState *ms, const char *s, const char *p,
 	PClassSlot *pc = bclass_slot(ms, p);
 	if (pc != NULL) {
 	  const char *ep = pc->ep;
-	  int m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
 	  switch (*ep) {
 	  case '?': {  /* optional */
+	    int m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
 	    p = ep+1;
 	    if (m) {
 	      const char *res = match(ms, s+1, p, depth);
@@ -1048,13 +1076,18 @@ static const char *match(MatchState *ms, const char *s, const char *p,
 	    s = bclass_expand(ms, s, ep, pc, depth);
 	    break;
 	  case '+':  /* 1 or more repetitions */
-	    s = (m ? bclass_expand(ms, s+1, ep, pc, depth) : NULL);
+	    if (s < ms->src_end && bclass_ismatch(pc, uchar(*s)))
+	      s = bclass_expand(ms, s+1, ep, pc, depth);
+	    else
+	      s = NULL;
 	    break;
 	  case '-':  /* 0 or more repetitions (minimum) */
 	    s = bclass_min_expand(ms, s, p, ep, pc, depth);
 	    break;
 	  default:
-	    if (m) { s++; p=ep; goto init; }
+	    if (s < ms->src_end && bclass_ismatch(pc, uchar(*s))) {
+	      s++; p=ep; goto init;
+	    }
 	    s = NULL;
 	    break;
 	  }
@@ -1078,14 +1111,13 @@ static const char *match(MatchState *ms, const char *s, const char *p,
     ** subjects and classes too long to cache fall through to the plain path. */
     PClassSlot *pc = NULL;
     const char *ep;
-    int m;
     if (ms->src_end - s >= LJ_PCLASS_MINSCAN)
       pc = bclass_slot(ms, p);
     if (pc != NULL) {
       ep = pc->ep;
-      m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
       switch (*ep) {
       case '?': {  /* optional */
+	int m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
 	p = ep+1;
 	if (m) {
 	  const char *res = match(ms, s+1, p, depth);
@@ -1097,13 +1129,18 @@ static const char *match(MatchState *ms, const char *s, const char *p,
 	s = bclass_expand(ms, s, ep, pc, depth);
 	break;
       case '+':  /* 1 or more repetitions */
-	s = (m ? bclass_expand(ms, s+1, ep, pc, depth) : NULL);
+	if (s < ms->src_end && bclass_ismatch(pc, uchar(*s)))
+	  s = bclass_expand(ms, s+1, ep, pc, depth);
+	else
+	  s = NULL;
 	break;
       case '-':  /* 0 or more repetitions (minimum) */
 	s = bclass_min_expand(ms, s, p, ep, pc, depth);
 	break;
       default:
-	if (m) { s++; p=ep; goto init; }
+	if (s < ms->src_end && bclass_ismatch(pc, uchar(*s))) {
+	  s++; p=ep; goto init;
+	}
 	s = NULL;
 	break;
       }
@@ -1149,7 +1186,7 @@ static const char *match(MatchState *ms, const char *s, const char *p,
 	for (;;) {
 	  if (!(str_lit_bits[uchar(*p)] & 1) ||
 	      (str_lit_bits[uchar(p[1])] & 2))
-	    goto init;
+	    goto dispatch;
 	  if (s >= ms->src_end || uchar(*s) != uchar(*p))
 	    break;
 	  s++; p++;
