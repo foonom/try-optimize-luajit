@@ -13,6 +13,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph77: allocator smallbin/dv split + lean large-treebin merge checks (`61440a8`)
 - [x] Ph78: O(1) pattern capture tracking with pending/prevcap chain (`f4d8af4`)
 - [x] Ph79: match() tail fast paths, literal pre-dispatch, deferred class tests (`9f8449c`)
+- [x] Ph80: word-wise lower/upper/reverse stores matching intern loads (`189c4a3`)
 
 ## Queue
 - [ ] Specialize the intern hit/miss hot path (`lj_str.c:640,707,713`; 24.1% `lj_str_new` + 12.3% `lj_str_new_miss` in the alloc macro, 9.9% + 2.1% in JSON, 6.9% + 2.0% in the suite): split short/long-key validation and remove redundant length/header/secondary-hash reloads on misses, and measure hit-cache sizing/indexing for L1 pressure on alloc-heavy churn; keep hashes, `sid`, GC rescue and rehash invariants identical.
