@@ -627,7 +627,7 @@ typedef struct GCState {
 ** fresh hot set. The GC clears a slot when its string is recycled (STR_CACHED
 ** marks cached strings).
 */
-#define LJ_STRHIT_BITS		12
+#define LJ_STRHIT_BITS		13
 #define LJ_STRHIT_N		(1u << LJ_STRHIT_BITS)
 
 /* String interning state. */
