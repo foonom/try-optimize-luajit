@@ -18,12 +18,12 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph82: inline small-table hash nodes + lean lifecycle free/dup (`02ff023`)
 - [x] Ph83: lean GC sweep/mark traversal + regression (`35547a2`)
 - [x] Ph85: word-wise compiled-class scans + matrix regression (`d3974bc`)
+- [x] Ph86: shared inline digit writer + short buffer puts (`897a74f`)
 
 ## Queue
 - [ ] Task 1 (`src/lib_string.c`): add a lean single-compiled-class pattern leaf for `string.find`/`gsub` (`[...]`/`%class` with no captures, quantifiers or anchor) that scans through the cached `PClassSlot`/`bclass_find_start()` without building `MatchState` or recursing through `match()`; measure JSON/text macros, `string/find`, `pattern/*` and full-suite A/B, with deterministic fuzz + regression test.
 - [ ] Task 3 (`src/lib_string.c`): shrink the recursive `match()` hot frame by moving capture/balance/frontier/backref and rare quantifier dispatch out of line or reducing saved registers/spills around the literal-run/class-expansion loop; keep phase-79 tails; measure text/pattern macros and suite A/B with deterministic fuzz + `-jv`/`-jdump`.
 - [ ] Task 4 (`src/lj_str.c`): pack a compact length/signature tag with the direct-mapped `strhit` slot (or a parallel tag array) so stale/colliding slots reject before dereferencing the old `GCstr`, preserving the 8192-slot 13-bit layout, hashes, `sid` and recycle invalidation; avoid the rejected keyed/4-way/size cache variants; measure tables/alloc/JSON macros + suite.
-- [ ] Task 5 (`src/lj_strfmt.c`, `src/lj_buf.c`): reduce C-call and setup overhead in the trace concat/format integer path by sharing an inline digit writer between `lj_strfmt_putint()`/`wint()` and tightening `lj_buf_putchar()`/`putstr()`/`tostr()` checks without changing formatting bytes; measure tables/alloc macros, `fmt/int`, `string/format`, suite A/B and formatting regression.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
