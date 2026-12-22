@@ -281,6 +281,15 @@ static LJ_AINLINE int sort_comp_def(lua_State *L, cTValue *a, cTValue *b)
   return sort_comp_meta(L, a, b);
 }
 
+/* All-string default comparator, selected once per sort after checking the
+** array, so comparisons skip the numeric/type dispatch above.
+*/
+static LJ_AINLINE int sort_comp_str(lua_State *L, cTValue *a, cTValue *b)
+{
+  UNUSED(L);
+  return lj_str_cmp(strV(a), strV(b)) < 0;
+}
+
 #define AUXSORT_FUNC(NAME, COMP) \
 static void NAME(lua_State *L, GCtab *t, int32_t l, int32_t u) \
 { \
@@ -340,6 +349,7 @@ static void NAME(lua_State *L, GCtab *t, int32_t l, int32_t u) \
 
 AUXSORT_FUNC(auxsort_lua, sort_comp_lua)
 AUXSORT_FUNC(auxsort_def, sort_comp_def)
+AUXSORT_FUNC(auxsort_str, sort_comp_str)
 
 #undef AUXSORT_FUNC
 
@@ -458,6 +468,23 @@ LJLIB_LUA(table_sort_lua) /*
     end
   end
 */
+/* Check whether t[1..n] are all strings (raw array/hash slots). */
+static int sort_allstr(GCtab *t, int32_t n)
+{
+  int32_t i;
+  for (i = 1; i <= n; i++) {
+    cTValue *v;
+    if (LJ_LIKELY(inarray(t, i))) {
+      v = arrayslot(t, i);
+    } else {
+      v = lj_tab_getinth(t, i);
+      if (!v) return 0;
+    }
+    if (!tvisstr(v)) return 0;
+  }
+  return 1;
+}
+
 LJLIB_PUSH(lastcl)
 LJLIB_CF(table_sort)
 {
@@ -472,7 +499,10 @@ LJLIB_CF(table_sort)
   setnilV(L->base+5);
   L->top = L->base+5;
   if (tvisnil(L->base+1)) {
-    auxsort_def(L, t, 1, n);
+    if (gcref(t->metatable) == NULL && sort_allstr(t, n))
+      auxsort_str(L, t, 1, n);
+    else
+      auxsort_def(L, t, 1, n);
   } else if (LJ_LIKELY(isluafunc(funcV(L->base+1)) && n > 1)) {
     TValue *cb = L->base + 7;
     TValue *fs = cb - 1 - LJ_FR2;
