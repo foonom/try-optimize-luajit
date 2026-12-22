@@ -51,7 +51,7 @@ void lj_meta_init(lua_State *L)
 /* Negative caching of a few fast metamethods. See the lj_meta_fast() macro. */
 cTValue *lj_meta_cache(GCtab *mt, MMS mm, GCstr *name)
 {
-  cTValue *mo = lj_tab_getstr(mt, name);
+  cTValue *mo = lj_tab_getstr_fast(mt, name);
   lj_assertX(mm <= MM_FAST, "bad metamethod %d", mm);
   if (!mo || tvisnil(mo)) {  /* No metamethod? */
     mt->nomm |= (uint8_t)(1u<<mm);  /* Set negative cache flag. */
@@ -63,15 +63,18 @@ cTValue *lj_meta_cache(GCtab *mt, MMS mm, GCstr *name)
 /* Lookup metamethod for object. */
 cTValue *lj_meta_lookup(lua_State *L, cTValue *o, MMS mm)
 {
+  global_State *g = G(L);
   GCtab *mt;
-  if (tvistab(o))
+  if (tvisstr(o))
+    mt = tabref(basemt_it(g, LJ_TSTR));
+  else if (tvistab(o))
     mt = tabref(tabV(o)->metatable);
   else if (tvisudata(o))
     mt = tabref(udataV(o)->metatable);
   else
-    mt = tabref(basemt_obj(G(L), o));
+    mt = tabref(basemt_obj(g, o));
   if (mt) {
-    cTValue *mo = lj_tab_getstr(mt, mmname_str(G(L), mm));
+    cTValue *mo = lj_tab_getstr_fast(mt, mmname_str(g, mm));
     if (mo)
       return mo;
   }
@@ -144,13 +147,30 @@ cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
     cTValue *mo;
     if (LJ_LIKELY(tvistab(o))) {
       GCtab *t = tabV(o);
-      cTValue *tv = lj_tab_get(L, t, k);
+      cTValue *tv;
+      if (LJ_LIKELY(tvisstr(k))) {
+	tv = lj_tab_getstr_fast(t, strV(k));
+	if (!tv) tv = niltv(L);
+      } else {
+	tv = lj_tab_get(L, t, k);
+      }
       if (!tvisnil(tv) ||
 	  !(mo = lj_meta_fast(L, tabref(t->metatable), MM_index)))
 	return tv;
-    } else if (tvisnil(mo = lj_meta_lookup(L, o, MM_index))) {
-      lj_err_optype(L, o, LJ_ERR_OPINDEX);
-      return NULL;  /* unreachable */
+    } else {
+      global_State *g = G(L);
+      GCtab *mt;
+      if (LJ_LIKELY(tvisstr(o)))
+	mt = tabref(basemt_it(g, LJ_TSTR));
+      else if (tvisudata(o))
+	mt = tabref(udataV(o)->metatable);
+      else
+	mt = tabref(basemt_obj(g, o));
+      mo = mt ? lj_tab_getstr_fast(mt, mmname_str(g, MM_index)) : NULL;
+      if (!mo || tvisnil(mo)) {
+	lj_err_optype(L, o, LJ_ERR_OPINDEX);
+	return NULL;  /* unreachable */
+      }
     }
     if (tvisfunc(mo)) {
       L->top = mmcall(L, lj_cont_ra, mo, o, k);

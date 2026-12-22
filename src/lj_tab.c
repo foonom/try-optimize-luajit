@@ -506,12 +506,7 @@ cTValue * LJ_FASTCALL lj_tab_getinth(GCtab *t, int32_t key)
 
 cTValue *lj_tab_getstr(GCtab *t, const GCstr *key)
 {
-  Node *n = hashstr(t, key);
-  do {
-    if (tvisstr(&n->key) && strV(&n->key) == key)
-      return &n->val;
-  } while ((n = nextnode(n)));
-  return NULL;
+  return lj_tab_getstr_fast(t, key);
 }
 
 cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
