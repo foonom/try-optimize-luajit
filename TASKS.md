@@ -6,17 +6,7 @@ measurements, A/B tables and regression notes for every done item live in
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
 - [x] Ph36-67: string/buffer/format/pattern/JIT/GC/sort/table phases (`547fb0c`..`140b4a6`)
 - [x] Ph68-72: table node reuse, decimal writers, GC string sweep, intern chain walk, allocator free path (`984ad63`..`4f472db`)
-- [x] Ph73: split `lj_str_new()` miss path into cold noinline helper (`c1c800e`)
-- [x] Ph74: cache `lj_str_haspattern()` in `GCstr.hashalg` bits with byte table (`0e1527f`)
-- [x] Ph75: lean fixed-string `string.find()` leaf + inline arg fast paths (`1e3cf1b`)
-- [x] Ph76: literal-run `match()` loop + long-run `gsub()` fast path (`cfc6527`)
-- [x] Ph77: allocator smallbin/dv split + lean large-treebin merge checks (`61440a8`)
-- [x] Ph78: O(1) pattern capture tracking with pending/prevcap chain (`f4d8af4`)
-- [x] Ph79: match() tail fast paths, literal pre-dispatch, deferred class tests (`9f8449c`)
-- [x] Ph80: word-wise lower/upper/reverse stores matching intern loads (`189c4a3`)
-- [x] Ph81: specialized intern hit/miss paths + direct GC rescue check (`5891110`)
-- [x] Ph82: inline small-table hash nodes + lean lifecycle free/dup (`02ff023`)
-- [x] Ph83: lean GC sweep/mark traversal + regression (`35547a2`)
+- [x] Ph73-83: intern split/cache, pattern/allocator/GC/table phases (`c1c800e`..`35547a2`)
 - [x] Ph85: word-wise compiled-class scans + matrix regression (`d3974bc`)
 - [x] Ph86: shared inline digit writer + short buffer puts (`897a74f`)
 - [x] Ph87: out-of-line non-greedy `min_expand()` shrinks `match()` frame (`be6e13c`)
@@ -24,6 +14,11 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph89: cached single-class `find()`/`gsub()` pattern leaf + regression (`2119e22`)
 
 ## Queue
+- [ ] Task 1: Add a lean quantified single compiled-class `string.find()` leaf (`%w+`, `[%w_]+`, no captures/anchors) that bypasses `str_find_aux()`/`match()` and add a focused regression test.
+- [ ] Task 2: Cut per-match capture close/rollback overhead in `expand_capture_close()`/`end_capture()` and `string_gmatch_aux()` (text macro 7.3%/4.6% self-time, `gmatch_aux` 6.8%) while preserving capture depth/rollback semantics with regression coverage.
+- [ ] Task 3: Add a one-byte/short-string fast path to `lj_str_cmp()` before its generic 4-byte bswap loop for tokenizer ordering compares (parse macro `lj_str_cmp` 7.6%) and add a regression test.
+- [ ] Task 4: Streamline the string-key set/insert path in `lj_tab_setstr()`/`lj_tab_newkey_node()` (redundant colliding-chain/relink work; tables macro 7.34%/4.17%, JSON 3.57%/2.40%) with a regression test; do not re-add rejected phase-60 splits.
+- [ ] Task 5: Trim Lua-comparator `table.sort` call overhead in `sort_comp()`/`auxsort()` (tables macro `auxsort` 5.61% + `sort_comp` 3.84% + call dispatch 3.98%) with a regression test.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).

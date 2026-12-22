@@ -204,3 +204,17 @@ are in the matching `BENCH_LOG.md` phase section.
 - [x] Ph70 Next-group GC string-sweep head prefetch + unchanged-head store skip (`05f20a8`)
 - [x] Ph71 Primary-only string intern chain walk gated on `g->str.second` (`42bd9e8`)
 - [x] Ph72 Allocator free small-chunk fast path + split consolidation helpers (`4f472db`)
+
+
+## Archived `src/` optimization index (Ph73-Ph83)
+- [x] Ph73 Split `lj_str_new()` miss path into cold noinline helper (`c1c800e`)
+- [x] Ph74 Cache `lj_str_haspattern()` in `GCstr.hashalg` bits with byte table (`0e1527f`)
+- [x] Ph75 Lean fixed-string `string.find()` leaf + inline arg fast paths (`1e3cf1b`)
+- [x] Ph76 Literal-run `match()` loop + long-run `gsub()` fast path (`cfc6527`)
+- [x] Ph77 Allocator smallbin/dv split + lean large-treebin merge checks (`61440a8`)
+- [x] Ph78 O(1) pattern capture tracking with pending/prevcap chain (`f4d8af4`)
+- [x] Ph79 `match()` tail fast paths, literal pre-dispatch, deferred class tests (`9f8449c`)
+- [x] Ph80 Word-wise lower/upper/reverse stores matching intern loads (`189c4a3`)
+- [x] Ph81 Specialized intern hit/miss paths + direct GC rescue check (`5891110`)
+- [x] Ph82 Inline small-table hash nodes + lean lifecycle free/dup (`02ff023`)
+- [x] Ph83 Lean GC sweep/mark traversal + regression (`35547a2`)
