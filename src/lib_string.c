@@ -1199,25 +1199,74 @@ static LJ_AINLINE const char *end_capture(MatchState *ms, const char *s,
   return res;
 }
 
-/* Retry a greedy repeat whose next pattern item closes a capture. Calling
-** end_capture() directly skips the recursive match() frame for the `)' item
-** on every retry, while preserving capture rollback and depth limit checks.
+/* Retry a greedy repeat whose next pattern item closes a capture. Keep the
+** capture closed at the enclosing pending level across retries and restore it
+** only if every position fails, instead of reopening it through end_capture()
+** per attempt. A plain literal tail rejects retry positions before touching
+** any capture state or entering match().
 */
 static LJ_NOINLINE const char *expand_capture_close(MatchState *ms,
 						    const char *s, const char *e,
 						    const char *p, int depth)
 {
+  int l = ms->pending;
+  int prev;
+  if (LJ_UNLIKELY(l < 0))
+    lj_err_caller(ms->L, LJ_ERR_STRPATC);
   if (LJ_UNLIKELY(depth >= LJ_MAX_XLEVEL))
     lj_err_caller(ms->L, LJ_ERR_STRPATX);
   depth++;
+  if (LJ_UNLIKELY(depth >= LJ_MAX_XLEVEL))
+    lj_err_caller(ms->L, LJ_ERR_STRPATX);
+  prev = ms->prevcap[l];
+  ms->pending = prev;
+  if (LJ_LIKELY(*p == '\0')) {
+    ms->capture[l].len = e - ms->capture[l].init;
+    return e;
+  }
+  if (p[0] == '$' && p[1] == '\0') {
+    for (;;) {
+      if (e == ms->src_end) {
+	ms->capture[l].len = e - ms->capture[l].init;
+	return e;
+      }
+      if (e == s)
+	goto fail;
+      e--;
+    }
+  }
+  if (LJ_LIKELY((str_lit_bits[uchar(*p)] & 1) &&
+		!(str_lit_bits[uchar(p[1])] & 2))) {
+    int c = uchar(*p);
+    for (;;) {
+      if (LJ_LIKELY(e < ms->src_end && uchar(*e) == c)) {
+	const char *res;
+	ms->capture[l].len = e - ms->capture[l].init;
+	/* The first literal byte is already verified, so enter match() at the
+	** following item instead of testing it again. */
+	res = match(ms, e+1, p+1, depth);
+	if (res != NULL)
+	  return res;
+      }
+      if (e == s)
+	goto fail;
+      e--;
+    }
+  }
   for (;;) {
-    const char *res = end_capture(ms, e, p, depth);
+    const char *res;
+    ms->capture[l].len = e - ms->capture[l].init;
+    res = match(ms, e, p, depth);
     if (res != NULL)
       return res;
     if (e == s)
-      return NULL;
+      goto fail;
     e--;
   }
+fail:
+  ms->capture[l].len = CAP_UNFINISHED;
+  ms->pending = l;
+  return NULL;
 }
 
 static LJ_NOINLINE const char *match_capture(MatchState *ms, const char *s,
