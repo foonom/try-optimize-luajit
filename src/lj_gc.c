@@ -671,8 +671,19 @@ static void gc_finalize(lua_State *L)
   makewhite(g, o);
   /* Resolve the __gc metamethod. */
   mo = lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc);
-  if (mo)
+  if (mo) {
+#if LJ_HASBUFFER
+    if (LJ_HASBUFFER && gco2ud(o)->udtype == UDTYPE_BUFFER &&
+	g->hookmask == 0 && lj_buf_is_stock_gc(mo)) {
+      /* The stock buffer finalizer only releases the buffer storage. Skip
+      ** the generic pcall/hook/threshold dance for this C-only path.
+      */
+      lj_bufx_free(L, (SBufExt *)uddata(gco2ud(o)));
+      return;
+    }
+#endif
     gc_call_finalizer(g, L, mo, o);
+  }
 }
 
 /* Finalize all userdata objects from mmudata list. */

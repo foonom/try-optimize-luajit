@@ -152,6 +152,7 @@ static LJ_AINLINE void lj_bufx_free(lua_State *L, SBufExt *sbx)
 }
 
 #if LJ_HASBUFFER
+LJ_FUNC int lj_buf_is_stock_gc(cTValue *mo);
 LJ_FUNC void lj_bufx_set(SBufExt *sbx, const char *p, MSize len, GCobj *o);
 LJ_FUNC void LJ_FASTCALL lj_bufx_setstr(SBufExt *sbx, GCstr *s);
 #if LJ_HASJIT && LJ_HASFFI

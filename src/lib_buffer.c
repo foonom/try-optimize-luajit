@@ -257,6 +257,12 @@ LJLIB_CF(buffer_method___gc)
   return 0;
 }
 
+/* Check whether a resolved __gc metamethod is the stock buffer finalizer. */
+int lj_buf_is_stock_gc(cTValue *mo)
+{
+  return tvisfunc(mo) && funcV(mo)->c.f == lj_cf_buffer_method___gc;
+}
+
 LJLIB_CF(buffer_method___tostring)	LJLIB_REC(.)
 {
   SBufExt *sbx = buffer_tobuf(L);
