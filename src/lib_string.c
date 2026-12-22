@@ -823,9 +823,11 @@ static int matchbracketclass(int c, const char *p, const char *ec)
   return !sig;
 }
 
-/* A run shorter than this is cheaper to scan from the pattern source than to
-** look up (and, on a miss, compile) the accept map. Keeps one-off tests on
-** tiny subjects exactly as cheap as before the cache existed.
+/* A start-scan or standalone single test on a subject shorter than this is
+** cheaper to scan from the pattern source than to look up (and, on a miss,
+** compile) the accept map. Used by bclass_find_start(), singlematch_bclass()
+** and match_frontier(); match() itself resolves cached descriptors at every
+** length so captures with short remainders avoid repeated classend() calls.
 */
 #define LJ_PCLASS_MINSCAN	16
 
@@ -1485,7 +1487,7 @@ dispatch:
 	p+=2;
 	goto init;  /* else s = match(ms, s, p+2) */
       }
-      if (ms->src_end - s >= LJ_PCLASS_MINSCAN) {
+      {
 	PClassSlot *pc = bclass_slot(ms, p);
 	if (pc != NULL) {
 	  const char *ep = p + pc->len;
@@ -1532,14 +1534,12 @@ dispatch:
     if (s != ms->src_end) s = NULL;  /* check end of string */
     break;
   case '[': {  /* bracket class item */
-    /* Compiled bracket class on a subject long enough to amortize it: one
-    ** lookup yields both the class end and the accept set, so neither the
-    ** class source nor the byte test is re-scanned per position. Short
-    ** subjects and classes too long to cache fall through to the plain path. */
-    PClassSlot *pc = NULL;
+    /* Compiled bracket class for all subject lengths: one lookup yields both
+    ** the class end and the accept set, so neither the class source nor the
+    ** byte test is re-scanned per position. Classes too long to cache fall
+    ** through to the plain path. */
+    PClassSlot *pc = bclass_slot(ms, p);
     const char *ep;
-    if (ms->src_end - s >= LJ_PCLASS_MINSCAN)
-      pc = bclass_slot(ms, p);
     if (pc != NULL) {
       ep = p + pc->len;
       switch (*ep) {
