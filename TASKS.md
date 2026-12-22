@@ -16,9 +16,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph80: word-wise lower/upper/reverse stores matching intern loads (`189c4a3`)
 - [x] Ph81: specialized intern hit/miss paths + direct GC rescue check (`5891110`)
 - [x] Ph82: inline small-table hash nodes + lean lifecycle free/dup (`02ff023`)
+- [x] Ph83: lean GC sweep/mark traversal + regression (`35547a2`)
 
 ## Queue
-- [ ] Cut general GC sweep/mark cost (`gc_onestep` 4.7% alloc / 3.1% JSON / 2.0% suite; `gc_sweep` 3.8% tables / 1.9% JSON; `propagatemark` 4.2% tables / 2.0% alloc): trim per-object branches and strong-table traversal work (`lj_gc.c:243-246,472-474`) without child-prefetch experiments already rejected in phase 64; regression for live/dead mixes, weak tables and thread open-upvalues.
+_No queued tasks; add the next `src/`-only optimization here._
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
