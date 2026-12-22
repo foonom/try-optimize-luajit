@@ -9,9 +9,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Phase 100: inline capture result pushes in `push_onecapture()`/`push_captures()` (`951c218`)
 - [x] Phase 101: lean string/base-metatable `__index` lookup (`c817332`)
 - [x] Phase 102: word-wise dense-growth scan and nil fill (`9e1f92c`)
+- [x] Phase 103: lean anchored tokenizer pattern leaf (`4ca36a3`)
 
 ## Queue
-- [ ] **Lean anchored tokenizer pattern leaf** (`src/lib_string.c` `string.find()`/`string.match()` entries, `src/lj_str.c`): handle unadorned anchored `^` patterns that are one class+ (`^%d+`, `^[%a]+`) or two tokenizer items (`^[%a_][%w_]*`) with compiled class descriptors and no `MatchState`/recursive `match()`; fall back on captures, tails and malformed forms. Evidence: parse macro `str_find_aux` 17.14% self (19.44M calls), `match` 20.00% (30.84M), `bclass_slot_lookup` 2.86% (13.44M).
 - [ ] **Dedicated class-run `string.gmatch` iterator leaf** (`src/lib_string.c` `string_gmatch`/`gmatch_aux`, `src/lj_str.c`): route single-class `+` patterns (`[%a]+`, `%S+`) to a lean iterator that reuses the compiled class descriptor and scans the next maximal run without per-yield `MatchState` re-init, `pattern_prefix`, `pattern_find_start` or `max_expand`; keep captures, anchors and empty matches on the current path. Evidence: text macro `string_gmatch_aux` 11.16% self (28.8M calls), `match` 11.59% (115.2M), `bclass_expand` 3.43% + `bclass_find_start` 3.00% + `max_expand` 3.00%.
 
 ## Avoid (already done or measured/rejected)
