@@ -428,6 +428,7 @@ static LJ_NOINLINE uint32_t pclass_gen_wrap(global_State *g)
   int k;
   for (k = 0; k < LJ_PCLASS_N; k++) g->pclass[k].tag = 0;
   for (k = 0; k < LJ_PPFX_N; k++) g->ppfx[k].pat = NULL;
+  for (k = 0; k < LJ_APAT_N; k++) g->apat[k].pat = NULL;
   g->pclass_gen = 1;
   return 1;
 }
@@ -1916,6 +1917,232 @@ static int str_find_aux(lua_State *L, int find)
   return 1;
 }
 
+/* Parse one cacheable class item for the anchored pattern leaf. Only
+** `%class' (not the special %b/%f/%digit forms) and bracket classes up to
+** LJ_PCLASS_MAXSRC are accepted; malformed or longer items return 0 so the
+** normal matcher reports syntax errors or handles the long class itself.
+*/
+static int apat_item(const char *p, const char *pe, const char **epp,
+		     MSize *lenp)
+{
+  if (p >= pe)
+    return 0;
+  if (*p == L_ESC) {
+    int cl;
+    if (p + 1 >= pe)
+      return 0;
+    cl = uchar(p[1]);
+    if (cl == '\0' || cl == 'b' || cl == 'f' || lj_char_isdigit(cl))
+      return 0;
+    *epp = p + 2;
+    *lenp = 2;
+    return 1;
+  } else if (*p == '[') {
+    const char *q = p + 1;
+    MSize len;
+    if (q < pe && *q == '^')
+      q++;
+    for (;;) {
+      if (q >= pe || *q == '\0')
+	return 0;
+      if (*q++ == L_ESC) {
+	if (q >= pe || *q == '\0')
+	  return 0;
+	q++;  /* Skip the escaped byte. */
+      }
+      if (q < pe && *q == ']') {
+	q++;
+	break;
+      }
+    }
+    len = (MSize)(q - p);
+    if (len > LJ_PCLASS_MAXSRC)
+      return 0;
+    *epp = q;
+    *lenp = len;
+    return 1;
+  }
+  return 0;
+}
+
+/* Parse an anchored pattern into one or two compiled class items. Shapes:
+**   ^item                  one unquantified class
+**   ^item[?*+]             one quantified class
+**   ^item1 item2[?*+]      two classes, first unquantified
+** A negative result (kind 0) is cached as well, so unsupported anchored
+** patterns only pay one cache lookup on later calls.
+*/
+static LJ_NOINLINE APatSlot *apat_load(lua_State *L, GCstr *pat,
+				       APatSlot *ap)
+{
+  APatSlot tmp;
+  const char *p = strdata(pat);
+  const char *pe = p + pat->len;
+  const char *p1 = p + 1;
+  const char *e1, *e2;
+  MSize l1, l2;
+  tmp.pat = pat;
+  tmp.p1 = tmp.p2 = NULL;
+  tmp.pc1 = tmp.pc2 = NULL;
+  tmp.tag1 = tmp.tag2 = 0;
+  tmp.len1 = tmp.len2 = 0;
+  tmp.kind = 0;
+  tmp.q1 = tmp.q2 = 0;
+  if (p < pe && *p == '^' && apat_item(p1, pe, &e1, &l1)) {
+    if (e1 == pe) {
+      tmp.kind = 1;
+      tmp.q1 = 0;
+    } else if (e1 + 1 == pe &&
+	       (*e1 == '?' || *e1 == '*' || *e1 == '+')) {
+      tmp.kind = 1;
+      tmp.q1 = (uint8_t)*e1;
+    } else if (apat_item(e1, pe, &e2, &l2)) {
+      if (e2 == pe) {
+	tmp.kind = 2;
+	tmp.q2 = 0;
+      } else if (e2 + 1 == pe &&
+		 (*e2 == '?' || *e2 == '*' || *e2 == '+')) {
+	tmp.kind = 2;
+	tmp.q2 = (uint8_t)*e2;
+      }
+      if (tmp.kind == 2) {
+	tmp.p2 = e1;
+	tmp.len2 = (uint8_t)l2;
+      }
+    }
+    if (tmp.kind != 0) {
+      PClassSlot *pc;
+      tmp.p1 = p1;
+      tmp.len1 = (uint8_t)l1;
+      pc = bclass_lookup_leaf(L, p1, l1);
+      tmp.pc1 = pc;
+      tmp.tag1 = pc->tag;
+      if (tmp.kind == 2) {
+	pc = bclass_lookup_leaf(L, tmp.p2, l2);
+	tmp.pc2 = pc;
+	tmp.tag2 = pc->tag;
+      }
+    }
+  }
+  /* Commit only after both descriptors resolve, so an out-of-memory error
+  ** while compiling cannot leave a partially populated cache entry. */
+  *ap = tmp;
+  return ap;
+}
+
+/* Lean entry for supported anchored patterns from string.find() and
+** string.match(). Mirrors the argument/start normalization of the other
+** class leaves; unsupported anchored patterns fall back to str_find_aux()
+** through the cached negative APatSlot result.
+*/
+static LJ_NOINLINE int str_anchor_entry(lua_State *L, GCstr *s, GCstr *p,
+					int find)
+{
+  TValue *o = L->base+2;
+  int32_t start = 1;
+  MSize st;
+  global_State *g;
+  APatSlot *ap;
+  PClassSlot *pc1, *pc2 = NULL;
+  const char *src, *end, *ms, *me;
+  if (o < L->top && !tvisnil(o)) {
+#if LJ_DUALNUM
+    if (!tvisint(o))
+      return str_find_aux(L, find);
+    start = intV(o);
+#else
+    if (!tvisnumber(o))
+      return str_find_aux(L, find);
+    start = lj_num2int(numV(o));
+#endif
+  }
+  if (start < 0) start += (int32_t)s->len; else start--;
+  if (start < 0) start = 0;
+  st = (MSize)start;
+  if (LJ_UNLIKELY(st > s->len)) {
+#if LJ_52
+    setnilV(L->top-1);
+    return 1;
+#else
+    st = s->len;
+#endif
+  }
+  g = G(L);
+  ap = &g->apat[lj_apat_hash(p) & LJ_APAT_MASK];
+  if (LJ_UNLIKELY(ap->pat != p))
+    apat_load(L, p, ap);
+  if (LJ_UNLIKELY(ap->kind == 0))
+    return str_find_aux(L, find);
+  pc1 = ap->pc1;
+  if (LJ_UNLIKELY(pc1->tag != ap->tag1)) {
+    pc1 = bclass_lookup_leaf(L, ap->p1, ap->len1);
+    ap->pc1 = pc1;
+    ap->tag1 = pc1->tag;
+  }
+  if (ap->kind == 2) {
+    pc2 = ap->pc2;
+    if (LJ_UNLIKELY(pc2->tag != ap->tag2)) {
+      pc2 = bclass_lookup_leaf(L, ap->p2, ap->len2);
+      ap->pc2 = pc2;
+      ap->tag2 = pc2->tag;
+    }
+  }
+  src = strdata(s);
+  end = src + s->len;
+  ms = src + st;
+  if (ap->kind == 1) {
+    uint8_t q = ap->q1;
+    const char *cur = ms;
+    if (q == '+') {
+      if (cur >= end || !bclass_ismatch(pc1, uchar(*cur)))
+	goto fail;
+      me = cur + bclass_scan_run(pc1, cur, end);
+    } else if (q == '*') {
+      me = cur + bclass_scan_run(pc1, cur, end);
+    } else if (q == '?') {
+      if (cur < end && bclass_ismatch(pc1, uchar(*cur)))
+	cur++;
+      me = cur;
+    } else {
+      if (cur >= end || !bclass_ismatch(pc1, uchar(*cur)))
+	goto fail;
+      me = cur + 1;
+    }
+  } else {
+    uint8_t q = ap->q2;
+    const char *cur = ms;
+    if (cur >= end || !bclass_ismatch(pc1, uchar(*cur)))
+      goto fail;
+    cur++;
+    if (q == '*') {
+      me = cur + bclass_scan_run(pc2, cur, end);
+    } else if (q == '+') {
+      if (cur >= end || !bclass_ismatch(pc2, uchar(*cur)))
+	goto fail;
+      me = cur + bclass_scan_run(pc2, cur, end);
+    } else if (q == '?') {
+      if (cur < end && bclass_ismatch(pc2, uchar(*cur)))
+	cur++;
+      me = cur;
+    } else {
+      if (cur >= end || !bclass_ismatch(pc2, uchar(*cur)))
+	goto fail;
+      me = cur + 1;
+    }
+  }
+  if (find) {
+    setintV(L->top-2, (int32_t)(ms - src) + 1);
+    setintV(L->top-1, (int32_t)(me - src));
+    return 2;
+  }
+  lj_gc_check(L);
+  setstrV(L, L->top-1, lj_str_new(L, ms, (size_t)(me - ms)));
+  return 1;
+fail:
+  setnilV(L->top-1);
+  return 1;
+}
+
 /* Lean fixed-string search used by string.find(). It handles already-validated
 ** string arguments and a plain start index, so it avoids the MatchState frame
 ** and six callee-saved registers str_find_aux() needs for the pattern path.
@@ -2014,13 +2241,16 @@ LJLIB_CF(string_find)		LJLIB_REC(.)
   } else if (o+1 < L->top && tvisstr(o+1)) {
     GCstr *p = strV(o+1);
     if (o < L->top && tvisstr(o)) {
+      GCstr *s = strV(o);
+      if (*strdata(p) == '^')
+	return str_anchor_entry(L, s, p, 1);
       if ((p->hashalg & (STR_PATTERN_KNOWN|STR_PATTERN_YES)) ==
 	  STR_PATTERN_KNOWN)
-	return str_find_fixed(L, strV(o), p);
+	return str_find_fixed(L, s, p);
       {
 	int ck = lj_str_class_kind(p);
 	if (LJ_UNLIKELY(ck != 0))
-	  return str_find_class_entry(L, strV(o), p, ck == 2);
+	  return str_find_class_entry(L, s, p, ck == 2);
       }
     }
   }
@@ -2085,6 +2315,8 @@ LJLIB_CF(string_match)
   TValue *o = L->base;
   if (LJ_LIKELY(o+1 < L->top && tvisstr(o) && tvisstr(o+1))) {
     GCstr *p = strV(o+1);
+    if (*strdata(p) == '^')
+      return str_anchor_entry(L, strV(o), p, 0);
     if (lj_str_class_kind(p) == 1)
       return str_match_class_entry(L, strV(o), p);
   }

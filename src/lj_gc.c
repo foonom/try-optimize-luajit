@@ -482,6 +482,7 @@ static LJ_AINLINE void gc_ppfx_clear(global_State *g)
 {
   int i;
   for (i = 0; i < LJ_PPFX_N; i++) g->ppfx[i].pat = NULL;
+  for (i = 0; i < LJ_APAT_N; i++) g->apat[i].pat = NULL;
 }
 
 /* Partial sweep of a GC list. */

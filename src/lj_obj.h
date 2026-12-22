@@ -721,6 +721,31 @@ typedef struct PPfxSlot {
   uint8_t c;		/* Literal byte for PAT_LITERAL. */
 } PPfxSlot;
 
+/* Cache of parsed anchored pattern leaves (`^class+', `^class', and
+** `^class class[?*+]' with compiled class descriptors). Keyed by the
+** interned pattern string object and cleared at the start of the GC string
+** sweep before any string can be recycled.
+*/
+#define LJ_APAT_BITS		5
+#define LJ_APAT_N		(1 << LJ_APAT_BITS)
+#define LJ_APAT_MASK		(LJ_APAT_N - 1)
+#define lj_apat_hash(pat)	lj_ppfx_hash(pat)
+
+typedef struct APatSlot {
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  const char *p1;	/* First class item source (inside pat). */
+  const char *p2;	/* Second class item source (inside pat). */
+  PClassSlot *pc1;	/* Compiled first class descriptor. */
+  PClassSlot *pc2;	/* Compiled second class descriptor. */
+  uint32_t tag1;	/* PClassSlot install tag at resolution. */
+  uint32_t tag2;	/* PClassSlot install tag at resolution. */
+  uint8_t len1;		/* First item source length. */
+  uint8_t len2;		/* Second item source length. */
+  uint8_t kind;		/* 0: unsupported, 1: one item, 2: two items. */
+  uint8_t q1;		/* Quantifier after item1 (0, '?', '*', '+'). */
+  uint8_t q2;		/* Quantifier after item2 (0, '?', '*', '+'). */
+} APatSlot;
+
 /* Global state, shared by all threads of a Lua universe. */
 /* Per-size-class short-string free list and bump chunk pointers. Keeping the
 ** three pointers adjacent lets the allocator address one class with a single
@@ -771,6 +796,7 @@ typedef struct global_State {
   uint32_t pclass_gen;		/* Class-slot install generation. */
   uint8_t pclass_rr;		/* Round-robin victim once full. */
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
+  APatSlot apat[LJ_APAT_N];  /* Parsed anchored pattern leaves. */
   StrHitSlot strhit[LJ_STRHIT_N];  /* Packed intern hit cache. */
 } global_State;
 
