@@ -33,6 +33,10 @@
 #include "lj_strfmt.h"
 #include "lj_lib.h"
 
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+#include <emmintrin.h>
+#endif
+
 /* ------------------------------------------------------------------------ */
 
 #define LJLIB_MODULE_string
@@ -242,11 +246,11 @@ static int match_class(int c, int cl)
 ** Compilation runs once per class (the result is cached), so the per-byte
 ** loop below is not on the hot path.
 */
-static LJ_NOINLINE void bclass_compile(uint32_t *map, const char *p,
+static LJ_NOINLINE void bclass_compile(uint8_t *map, const char *p,
 				       const char *ec)
 {
   int i, neg = 0;
-  for (i = 0; i < 8; i++) map[i] = 0;
+  memset(map, 0, 256);
   if (*(p+1) == '^') {
     neg = 1;
     p++;  /* skip the `^' */
@@ -256,45 +260,67 @@ static LJ_NOINLINE void bclass_compile(uint32_t *map, const char *p,
       int cl = uchar(*++p), c;
       for (c = 0; c < 256; c++)
 	if (match_class(c, cl))
-	  map[c >> 5] |= 1u << (c & 31);
+	  map[c] = 1;
     } else if ((*(p+1) == '-') && (p+2 < ec)) {
       int lo = uchar(*p), hi = uchar(p[2]);
       p += 2;
       for (i = lo; i <= hi; i++)
-	map[i >> 5] |= 1u << (i & 31);
+	map[i] = 1;
     } else {
-      int c = uchar(*p);
-      map[c >> 5] |= 1u << (c & 31);
+      map[uchar(*p)] = 1;
     }
   }
   if (neg)
-    for (i = 0; i < 8; i++) map[i] = ~map[i];
+    for (i = 0; i < 256; i++) map[i] ^= 1;
 }
 
-/* For a single `%class' item that is one of the frequent character classes,
-** return its lj_char_bits mask (high bit set: the class is negated, as in
-** `%A'), else 0. Such an item is tested with the one-byte character table
-** instead of the 256-bit map, which keeps the common `%a'/`%d' loops as cheap
-** as the direct lj_char_isa scan they always had; the map covers the rest
-** (`%A', `%z', punctuation escapes) without re-parsing bytes.
-*/
-static LJ_AINLINE int class_charbits(int cl)
-{
-  if ((cl & 0xc0) == 0x40) {
-    int t = match_class_map[(cl & 0x1f)];
-    if (t)
-      return (cl & 0x20) ? t : (0x80 | t);
-  }
-  return 0;
-}
-
-static LJ_NOINLINE void escclass_compile(uint32_t *map, int cl)
+static LJ_NOINLINE void escclass_compile(uint8_t *map, int cl)
 {
   int c;
-  for (c = 0; c < 8; c++) map[c] = 0;
   for (c = 0; c < 256; c++)
-    if (match_class(c, cl))
-      map[c >> 5] |= 1u << (c & 31);
+    map[c] = match_class(c, cl) ? 1 : 0;
+}
+
+/* Test one byte against a compiled class descriptor. */
+static LJ_AINLINE int bclass_ismatch(const PClassSlot *pc, int c)
+{
+  return pc->map[c];
+}
+
+/* Summarise a compiled class as at most LJ_PCLASS_RANGES inclusive byte
+** ranges, splitting any run that crosses 128 so the 64-bit word scans can
+** compare the low seven bits of each byte without cross-byte borrows. Classes
+** with more ranges keep nranges == 0 and use the exact scalar scan.
+*/
+static void bclass_ranges_init(PClassSlot *pc)
+{
+  int c = 0, n = 0;
+  while (c < 256) {
+    if (bclass_ismatch(pc, c)) {
+      int lo = c;
+      do { c++; } while (c < 256 && bclass_ismatch(pc, c));
+      if (lo < 128 && c > 128) {
+	if (n + 2 > LJ_PCLASS_RANGES) goto fallback;
+	pc->rlo[n] = (uint8_t)lo;
+	pc->rhi[n] = 127;
+	n++;
+	pc->rlo[n] = 128;
+	pc->rhi[n] = (uint8_t)(c - 1);
+	n++;
+      } else {
+	if (n + 1 > LJ_PCLASS_RANGES) goto fallback;
+	pc->rlo[n] = (uint8_t)lo;
+	pc->rhi[n] = (uint8_t)(c - 1);
+	n++;
+      }
+    } else {
+      c++;
+    }
+  }
+  pc->nranges = (uint8_t)n;
+  return;
+fallback:
+  pc->nranges = 0;
 }
 
 /* Return the compiled accept set for a class item, or NULL if the item is too
@@ -333,14 +359,12 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p,
   global_State *g = G(ms->L);
   const char *ec;
   MSize len;
-  int cbits = 0;
   PClassSlot *pc;
   if (*p == L_ESC) {  /* Single `%class' item: two source bytes. */
     if (LJ_UNLIKELY(p[1] == '\0'))
       lj_err_caller(ms->L, LJ_ERR_STRPATE);  /* Same as classend(). */
     ec = p + 1;
     len = 2;
-    cbits = class_charbits(uchar(p[1]));
   } else {
     ec = classend(ms, p) - 1;  /* At the closing ']'. */
     len = (MSize)(ec - p) + 1;
@@ -356,13 +380,11 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p,
   pc->len = (uint8_t)len;
   pc->p = p;
   pc->ep = ec + 1;
-  pc->cbits = (uint8_t)cbits;
-  if (cbits == 0) {
-    if (*p == L_ESC)
-      escclass_compile(pc->map, uchar(p[1]));
-    else
-      bclass_compile(pc->map, p, ec);
-  }
+  if (*p == L_ESC)
+    escclass_compile(pc->map, uchar(p[1]));
+  else
+    bclass_compile(pc->map, p, ec);
+  bclass_ranges_init(pc);
   pc->tag = ++g->pclass_gen;
   if (LJ_UNLIKELY(pc->tag == 0))
     pc->tag = pclass_gen_wrap(g);
@@ -442,18 +464,251 @@ static LJ_AINLINE PClassSlot *bclass_lookup_leaf(lua_State *L, const char *p)
   return bclass_install_leaf(L, p, -1);
 }
 
-/* Test one byte against a compiled class descriptor. Frequent single-char
-** classes test the lj_char_bits table (with the optional negation folded in);
-** everything else tests its accept map.
+/* Word-wise scans for compiled classes. The compiled class is summarised by
+** bclass_ranges_init() as a few inclusive byte ranges; each chunk of eight
+** bytes is tested in parallel (SWAR), with a 16-byte SSE2 path on x86/x64.
+** Only matching bytes are found by the masks; the scalar tail and classes with
+** too many ranges use the exact byte-wise predicates.
 */
-static LJ_AINLINE int bclass_ismatch(PClassSlot *pc, int c)
+#define LJ_PCLASS_PREFIX	12
+/* Exact scalar class scans through the accept table, so short runs and
+** classes with too many ranges stay as cheap as the plain per-byte loops.
+*/
+static LJ_AINLINE const char *bclass_scalar_find(const PClassSlot *pc,
+						 const char *s, const char *e)
 {
-  uint32_t cb = pc->cbits;
-  if (LJ_LIKELY(cb != 0)) {
-    uint32_t v = lj_char_isa(c, cb & 0x7f);
-    return (cb & 0x80) ? !v : v != 0;
+  const uint8_t *map = pc->map;
+  while (s < e && !map[uchar(*s)]) s++;
+  return s;
+}
+
+static LJ_AINLINE const char *bclass_scalar_skip(const PClassSlot *pc,
+						 const char *s, const char *e)
+{
+  const uint8_t *map = pc->map;
+  while (s < e && map[uchar(*s)]) s++;
+  return s;
+}
+
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+#define BCLASS_SIMD_RANGE_DEF(k) \
+  __m128i b_lo##k = _mm_set1_epi8((char)(pc->rlo[k] ^ 0x80)); \
+  __m128i b_hi##k = _mm_set1_epi8((char)(pc->rhi[k] ^ 0x80))
+/* Both bounds are compared in the biased signed domain: a byte is in range
+** iff it is neither below rlo nor above rhi. This also covers rhi == 255
+** without a special case, since 255 ^ 0x80 is the maximum signed byte. */
+#define BCLASS_SIMD_RANGE(k) \
+  _mm_cmpeq_epi8(_mm_or_si128(_mm_cmpgt_epi8(b_lo##k, vx), \
+			      _mm_cmpgt_epi8(vx, b_hi##k)), zero)
+#define BCLASS_SIMD_FIND_LOOP(mask) \
+  while (e - s >= 16) { \
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)s); \
+    __m128i vx = _mm_xor_si128(v, bias); \
+    uint32_t m = (uint32_t)_mm_movemask_epi8(mask); \
+    if (m != 0) return s + lj_ffs(m); \
+    s += 16; \
   }
-  return (int)((pc->map[c >> 5] >> (c & 31)) & 1u);
+#define BCLASS_SIMD_SKIP_LOOP(mask) \
+  while (e - p >= 16) { \
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p); \
+    __m128i vx = _mm_xor_si128(v, bias); \
+    uint32_t m = (uint32_t)_mm_movemask_epi8(mask); \
+    if (m != 0xffffu) return p + lj_ffs((~m) & 0xffffu); \
+    p += 16; \
+  }
+#endif
+
+#if LJ_LE
+static LJ_AINLINE uint64_t bclass_swar_mask8(uint64_t x,
+					     const PClassSlot *pc)
+{
+  const uint64_t H = 0x8080808080808080ull;
+  const uint64_t O = 0x0101010101010101ull;
+  uint64_t xhi = x & H;
+  uint64_t g = (x & ~H) | H;  /* High bit set in every byte. */
+  uint64_t m = 0;
+  int k, n = pc->nranges;
+  for (k = 0; k < n; k++) {
+    uint32_t lo = pc->rlo[k], hi = pc->rhi[k];
+    uint32_t lo7 = lo & 0x7f, hi7 = hi & 0x7f;
+    uint64_t ge = (g - (uint64_t)lo7 * O) & H;
+    uint64_t gt = hi7 < 127 ?
+      ((g - (uint64_t)(hi7 + 1) * O) & H) : (uint64_t)0;
+    uint64_t hm = (uint64_t)0 - (uint64_t)(lo >> 7);
+    m |= (ge & ~gt) & ~(xhi ^ (hm & H));
+  }
+  return m;
+}
+#endif
+
+/* Word-wise scans are out of line so the common short-scan paths do not pay
+** their prologue or register pressure. The 16-byte SSE2 loops are specialised
+** for one to four ranges so all range bounds stay hoisted out of the chunk
+** loop; shorter remainders and other targets use the 8-byte SWAR loop and the
+** exact scalar scan.
+*/
+static LJ_NOINLINE const char *bclass_word_find(const PClassSlot *pc,
+						const char *s, const char *e)
+{
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+  const __m128i bias = _mm_set1_epi8((char)0x80);
+  const __m128i zero = _mm_setzero_si128();
+  switch (pc->nranges) {
+  case 1: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_FIND_LOOP(BCLASS_SIMD_RANGE(0));
+    break;
+  }
+  case 2: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_RANGE_DEF(1);
+    BCLASS_SIMD_FIND_LOOP(_mm_or_si128(BCLASS_SIMD_RANGE(0),
+				       BCLASS_SIMD_RANGE(1)));
+    break;
+  }
+  case 3: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_RANGE_DEF(1);
+    BCLASS_SIMD_RANGE_DEF(2);
+    BCLASS_SIMD_FIND_LOOP(_mm_or_si128(_mm_or_si128(BCLASS_SIMD_RANGE(0),
+						    BCLASS_SIMD_RANGE(1)),
+				       BCLASS_SIMD_RANGE(2)));
+    break;
+  }
+  case 4: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_RANGE_DEF(1);
+    BCLASS_SIMD_RANGE_DEF(2);
+    BCLASS_SIMD_RANGE_DEF(3);
+    BCLASS_SIMD_FIND_LOOP(_mm_or_si128(
+      _mm_or_si128(BCLASS_SIMD_RANGE(0), BCLASS_SIMD_RANGE(1)),
+      _mm_or_si128(BCLASS_SIMD_RANGE(2), BCLASS_SIMD_RANGE(3))));
+    break;
+  }
+  default:
+    break;
+  }
+#endif
+#if LJ_LE
+  while (e - s >= 8) {
+    uint64_t x = lj_getu64(s);
+    uint64_t m = bclass_swar_mask8(x, pc);
+    if (m != 0)
+      return s + (lj_ffs64(m) >> 3);
+    s += 8;
+  }
+#endif
+  return bclass_scalar_find(pc, s, e);
+}
+
+static LJ_NOINLINE const char *bclass_word_skip(const PClassSlot *pc,
+						const char *s, const char *e)
+{
+  const char *p = s;
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+  const __m128i bias = _mm_set1_epi8((char)0x80);
+  const __m128i zero = _mm_setzero_si128();
+  switch (pc->nranges) {
+  case 1: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_SKIP_LOOP(BCLASS_SIMD_RANGE(0));
+    break;
+  }
+  case 2: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_RANGE_DEF(1);
+    BCLASS_SIMD_SKIP_LOOP(_mm_or_si128(BCLASS_SIMD_RANGE(0),
+				       BCLASS_SIMD_RANGE(1)));
+    break;
+  }
+  case 3: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_RANGE_DEF(1);
+    BCLASS_SIMD_RANGE_DEF(2);
+    BCLASS_SIMD_SKIP_LOOP(_mm_or_si128(_mm_or_si128(BCLASS_SIMD_RANGE(0),
+						    BCLASS_SIMD_RANGE(1)),
+				       BCLASS_SIMD_RANGE(2)));
+    break;
+  }
+  case 4: {
+    BCLASS_SIMD_RANGE_DEF(0);
+    BCLASS_SIMD_RANGE_DEF(1);
+    BCLASS_SIMD_RANGE_DEF(2);
+    BCLASS_SIMD_RANGE_DEF(3);
+    BCLASS_SIMD_SKIP_LOOP(_mm_or_si128(
+      _mm_or_si128(BCLASS_SIMD_RANGE(0), BCLASS_SIMD_RANGE(1)),
+      _mm_or_si128(BCLASS_SIMD_RANGE(2), BCLASS_SIMD_RANGE(3))));
+    break;
+  }
+  default:
+    break;
+  }
+#endif
+#if LJ_LE
+  while (e - p >= 8) {
+    uint64_t x = lj_getu64(p);
+    uint64_t m = bclass_swar_mask8(x, pc);
+    const uint64_t H = 0x8080808080808080ull;
+    if (m != H)
+      return p + (lj_ffs64((~m) & H) >> 3);
+    p += 8;
+  }
+#endif
+  return bclass_scalar_skip(pc, p, e);
+}
+
+/* Find the first matching byte at or after s, or NULL if none matches.
+** A few scalar bytes first keep short gaps on the original table-lookup path;
+** longer gaps then use the word-wise range scans.
+*/
+static LJ_AINLINE const char *bclass_scan_find(const PClassSlot *pc,
+					       const char *s, const char *e)
+{
+  const char *r;
+  if (LJ_LIKELY(pc->nranges == 0 || e - s <= LJ_PCLASS_PREFIX)) {
+    r = bclass_scalar_find(pc, s, e);
+  } else {
+    const char *lim = s + LJ_PCLASS_PREFIX;
+    r = bclass_scalar_find(pc, s, lim);
+    if (r >= lim)
+      r = bclass_word_find(pc, lim, e);
+  }
+  return r < e ? r : NULL;
+}
+
+/* Count the leading matching bytes at s (up to e). The first
+** LJ_PCLASS_PREFIX bytes are tested with straight-line scalar probes, so a
+** short run pays no word-scan setup and exits on its first mismatch; only a
+** run that fills the whole probe enters the out-of-line word scan.
+*/
+#define BCLASS_PROBE_STEP(p, s, e, test) \
+  do { \
+    if ((p) >= (e) || !(test)) return (ptrdiff_t)((p) - (s)); \
+    (p)++; \
+  } while (0)
+
+static LJ_AINLINE ptrdiff_t bclass_scan_run(const PClassSlot *pc,
+					    const char *s, const char *e)
+{
+  if (LJ_UNLIKELY(pc->nranges != 0)) {
+    const char *p = s;
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    if (p < e)
+      p = bclass_word_skip(pc, p, e);
+    return (ptrdiff_t)(p - s);
+  }
+  return (ptrdiff_t)(bclass_scalar_skip(pc, s, e) - s);
 }
 
 /* Plain per-byte scan of a bracket class. Still used for single-byte tests
@@ -528,24 +783,8 @@ static LJ_NOINLINE const char *bclass_find_start(MatchState *ms,
   const char *e = ms->src_end;
   if (LJ_LIKELY(e - s >= LJ_PCLASS_MINSCAN)) {
     PClassSlot *pc = bclass_slot(ms, p);
-    if (LJ_LIKELY(pc != NULL)) {
-      uint32_t cb = pc->cbits;
-      if (cb) {
-	uint32_t t = cb & 0x7f;
-	if (cb & 0x80)
-	  while (s < e && lj_char_isa(uchar(*s), t)) s++;
-	else
-	  while (s < e && !lj_char_isa(uchar(*s), t)) s++;
-      } else {
-	const uint32_t *map = pc->map;
-	while (s < e) {
-	  int c = uchar(*s);
-	  if ((map[c >> 5] >> (c & 31)) & 1u) break;
-	  s++;
-	}
-      }
-      return s < e ? s : NULL;
-    }
+    if (LJ_LIKELY(pc != NULL))
+      return bclass_scan_find(pc, s, e);
   }
   if (*p == '[') {
     const char *ec = ep - 1;
@@ -590,31 +829,13 @@ static LJ_NOINLINE const char *bclass_frontier_find(MatchState *ms,
   }
 }
 
-/* Count the maximum expansion of a compiled class item: one pass over the
-** character-class bitmask for frequent `%class' items, or over the accept map
-** for everything else.
+/* Count the maximum expansion of a compiled class item with the word-wise
+** range scan (exact scalar fallback inside bclass_scan_run()).
 */
 static LJ_NOINLINE ptrdiff_t bclass_max_expand(MatchState *ms, PClassSlot *pc,
 					       const char *s)
 {
-  ptrdiff_t i = 0;
-  const char *e = ms->src_end;
-  uint32_t cb = pc->cbits;
-  if (cb) {
-    uint32_t t = cb & 0x7f;
-    if (cb & 0x80)
-      while ((s+i) < e && !lj_char_isa(uchar(*(s+i)), t)) i++;
-    else
-      while ((s+i) < e && lj_char_isa(uchar(*(s+i)), t)) i++;
-  } else {
-    const uint32_t *map = pc->map;
-    while ((s+i) < e) {
-      int c = uchar(*(s+i));
-      if (!((map[c >> 5] >> (c & 31)) & 1u)) break;
-      i++;
-    }
-  }
-  return i;
+  return bclass_scan_run(pc, s, ms->src_end);
 }
 
 /* Description of the first item in a pattern that consumes input. The
@@ -865,6 +1086,7 @@ static const char *bclass_min_expand(MatchState *ms, const char *s,
 				     const char *p, const char *ep,
 				     PClassSlot *pc, int depth)
 {
+  const char *e = ms->src_end;
   for (;;) {
     const char *res = match(ms, s, ep+1, depth);
     if (res != NULL)
@@ -874,7 +1096,7 @@ static const char *bclass_min_expand(MatchState *ms, const char *s,
       if (LJ_UNLIKELY(pc == NULL))
 	return NULL;
     }
-    if (s < ms->src_end && bclass_ismatch(pc, uchar(*s)))
+    if (s < e && bclass_ismatch(pc, uchar(*s)))
       s++;  /* try with one more repetition */
     else
       return NULL;
@@ -1346,22 +1568,7 @@ static LJ_AINLINE int pattern_single_class(const char *p, MSize len,
 static LJ_AINLINE const char *bclass_slot_find(PClassSlot *pc, const char *s,
 					       const char *e)
 {
-  uint32_t cb = pc->cbits;
-  if (cb) {
-    uint32_t t = cb & 0x7f;
-    if (cb & 0x80)
-      while (s < e && lj_char_isa(uchar(*s), t)) s++;
-    else
-      while (s < e && !lj_char_isa(uchar(*s), t)) s++;
-  } else {
-    const uint32_t *map = pc->map;
-    while (s < e) {
-      int c = uchar(*s);
-      if ((map[c >> 5] >> (c & 31)) & 1u) break;
-      s++;
-    }
-  }
-  return s < e ? s : NULL;
+  return bclass_scan_find(pc, s, e);
 }
 
 /* First position at or after s where the single compiled class at p matches,

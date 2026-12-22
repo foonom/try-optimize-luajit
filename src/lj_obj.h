@@ -665,15 +665,18 @@ typedef struct StrInternState {
 #define LJ_PCLASS_BITS		4
 #define LJ_PCLASS_N		(1 << LJ_PCLASS_BITS)
 #define LJ_PCLASS_MAXSRC	16	/* Longer classes keep the per-byte scan. */
+#define LJ_PCLASS_RANGES	4	/* Max half-split ranges for word scans. */
 
 typedef struct PClassSlot {
   const char *p;	/* Start of the item in the pattern (NULL: empty). */
   const char *ep;	/* One past the item (classend result). */
-  uint8_t len;		/* Item source length. */
-  uint8_t cbits;	/* Char-class bit mask (high bit: negated), 0: use map. */
-  uint8_t src[LJ_PCLASS_MAXSRC];  /* Source bytes, for the identity check. */
-  uint32_t map[8];	/* 256-bit accept set: bit c set if byte c matches. */
   uint32_t tag;		/* Install generation: changes on every reinstall. */
+  uint8_t len;		/* Item source length. */
+  uint8_t nranges;	/* Number of rlo/rhi pairs, 0: use scalar scan. */
+  uint8_t rlo[LJ_PCLASS_RANGES];  /* Inclusive range starts (split at 128). */
+  uint8_t rhi[LJ_PCLASS_RANGES];  /* Inclusive range ends (split at 128). */
+  uint8_t src[LJ_PCLASS_MAXSRC];  /* Source bytes, for the identity check. */
+  uint8_t map[256];	/* Accept table: map[c] is 1 if byte c matches. */
 } PClassSlot;
 
 /* Cache of parsed pattern prefixes (leading captures and first item). gmatch
