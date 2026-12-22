@@ -21,9 +21,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph86: shared inline digit writer + short buffer puts (`897a74f`)
 - [x] Ph87: out-of-line non-greedy `min_expand()` shrinks `match()` frame (`be6e13c`)
 - [x] Ph88: packed intern hit-cache low-16 tag + shared hash product (`3d2ef1b`)
+- [x] Ph89: cached single-class `find()`/`gsub()` pattern leaf + regression (`2119e22`)
 
 ## Queue
-- [ ] Task 1 (`src/lib_string.c`): add a lean single-compiled-class pattern leaf for `string.find`/`gsub` (`[...]`/`%class` with no captures, quantifiers or anchor) that scans through the cached `PClassSlot`/`bclass_find_start()` without building `MatchState` or recursing through `match()`; measure JSON/text macros, `string/find`, `pattern/*` and full-suite A/B, with deterministic fuzz + regression test.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
