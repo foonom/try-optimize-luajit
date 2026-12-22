@@ -339,6 +339,9 @@ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 
 /* -- Table resizing ------------------------------------------------------ */
 
+static TValue *tab_setinth_slow(lua_State *L, GCtab *t, int32_t key);
+static TValue *tab_set_slow(lua_State *L, GCtab *t, cTValue *key);
+
 /* Resize a table to fit the new array/hash part sizes. */
 void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 {
@@ -384,7 +387,7 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     t->asize = asize;  /* Note: This 'shrinks' even colocated arrays. */
     for (i = asize; i < oldasize; i++)  /* Reinsert old array values. */
       if (!tvisnil(&array[i]))
-	copyTV(L, lj_tab_setinth(L, t, (int32_t)i), &array[i]);
+	copyTV(L, tab_setinth_slow(L, t, (int32_t)i), &array[i]);
     /* Physically shrink only non-colocated arrays. */
     if (LJ_MAX_COLOSIZE != 0 && !TAB_COLO_HASARRAY(t->colo))
       setmref(t->array, lj_mem_realloc(L, array,
@@ -396,7 +399,7 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     for (i = 0; i <= oldhmask; i++) {
       Node *n = &oldnode[i];
       if (!tvisnil(&n->val))
-	copyTV(L, lj_tab_set(L, t, &n->key), &n->val);
+	copyTV(L, tab_set_slow(L, t, &n->key), &n->val);
     }
     g = G(L);
     if (oldnode != tab_inlinenode(t))
@@ -636,12 +639,96 @@ static LJ_AINLINE TValue *lj_tab_newkey_node(lua_State *L, GCtab *t,
   return &n->val;
 }
 
+/* Grow an array-only table for a sequential integer append. This mirrors
+** the bestasize() result of rehashtab() for the accepted cases: the table
+** has no hash part and either is empty (keys 0..2 select asize 3) or appends
+** key == asize with enough existing array entries that bestasize() keeps all
+** entries and grows to (2 << fls(asize-1)) + 1. Other sparse/hash cases
+** return NULL and use the regular rehash fallback.
+*/
+static LJ_NOINLINE TValue *tab_setint_grow(lua_State *L, GCtab *t,
+					   uint32_t key)
+{
+  uint32_t asize = t->asize;
+  uint32_t nasize;
+  TValue *array, *oarray;
+  uint32_t i;
+  if (asize == 0) {
+    nasize = 3;
+  } else if (key == asize) {
+    if (asize == 1) {
+      nasize = 3;
+    } else {
+      uint32_t q = lj_fls(asize - 1);
+      uint32_t need = q ? (1u << (q - 1)) : 0;
+      if (need) {
+	TValue *a = tvref(t->array);
+	uint32_t cnt = 0;
+	for (i = 0; i < asize && cnt < need; i++)
+	  if (!tvisnil(&a[i]))
+	    cnt++;
+	if (cnt < need)
+	  return NULL;
+      }
+      nasize = (2u << q) + 1;
+    }
+  } else {
+    return NULL;
+  }
+  if (nasize > LJ_MAX_ASIZE)
+    lj_err_msg(L, LJ_ERR_TABOV);
+  oarray = tvref(t->array);
+  if (LJ_MAX_COLOSIZE != 0 && TAB_COLO_HASARRAY(t->colo)) {
+    array = lj_mem_newvec(L, nasize, TValue);
+    t->colo = (int8_t)((uint8_t)t->colo | 0x80);  /* Mark as separated. */
+    for (i = 0; i < asize; i++)
+      copyTV(L, &array[i], &oarray[i]);
+  } else {
+    array = (TValue *)lj_mem_realloc(L, oarray,
+			asize*sizeof(TValue), nasize*sizeof(TValue));
+  }
+  setmref(t->array, array);
+  t->asize = nasize;
+  for (i = asize; i < nasize; i++)
+    setnilV(&array[i]);
+  return &array[key];
+}
+
+static LJ_AINLINE int tab_key2int(cTValue *key, uint32_t *kp)
+{
+  int32_t k;
+  if (tvisint(key)) {
+    k = intV(key);
+  } else if (tvisnum(key)) {
+    int64_t i64;
+    if (!lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < LJ_MAX_ASIZE))
+      return 0;
+  } else {
+    return 0;
+  }
+  if (k < 0)
+    return 0;
+  *kp = (uint32_t)k;
+  return 1;
+}
+
 TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 {
+  if (LJ_UNLIKELY(t->hmask == 0)) {
+    uint32_t k;
+    if (tab_key2int(key, &k)) {
+      uint32_t asize = t->asize;
+      if (k == asize || (asize == 0 && k <= 2)) {
+	TValue *tv = tab_setint_grow(L, t, k);
+	if (tv)
+	  return tv;
+      }
+    }
+  }
   return lj_tab_newkey_node(L, t, key, hashkey(t, key));
 }
 
-TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
+static TValue *tab_setinth_slow(lua_State *L, GCtab *t, int32_t key)
 {
   TValue k;
   Node *n, *p;
@@ -652,6 +739,20 @@ TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
       return &p->val;
   } while ((p = nextnode(p)));
   return lj_tab_newkey_node(L, t, &k, n);
+}
+
+TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
+{
+  if (LJ_UNLIKELY(t->hmask == 0) && key >= 0) {
+    uint32_t k = (uint32_t)key;
+    uint32_t asize = t->asize;
+    if (k == asize || (asize == 0 && k <= 2)) {
+      TValue *tv = tab_setint_grow(L, t, k);
+      if (tv)
+	return tv;
+    }
+  }
+  return tab_setinth_slow(L, t, key);
 }
 
 TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
@@ -665,6 +766,37 @@ TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
   } while ((p = nextnode(p)));
   setstrV(L, &k, key);
   return lj_tab_newkey_node(L, t, &k, n);
+}
+
+static TValue *tab_set_slow(lua_State *L, GCtab *t, cTValue *key)
+{
+  Node *n;
+  t->nomm = 0;  /* Invalidate negative metamethod cache. */
+  if (tvisstr(key)) {
+    return lj_tab_setstr(L, t, strV(key));
+  } else if (tvisint(key)) {
+    int32_t k = intV(key);
+    return inarray(t, k) ? arrayslot(t, k) : tab_setinth_slow(L, t, k);
+  } else if (tvisnum(key)) {
+    int64_t i64;
+    int32_t k;
+    if (lj_num2int_check(numV(key), i64, k))
+      return inarray(t, k) ? arrayslot(t, k) : tab_setinth_slow(L, t, k);
+    if (tvisnan(key))
+      lj_err_msg(L, LJ_ERR_NANIDX);
+    /* Else use the generic lookup. */
+  } else if (tvisnil(key)) {
+    lj_err_msg(L, LJ_ERR_NILIDX);
+  }
+  n = hashkey(t, key);
+  {
+    Node *p = n;
+    do {
+      if (lj_obj_equal(&p->key, key))
+	return &p->val;
+    } while ((p = nextnode(p)));
+  }
+  return lj_tab_newkey_node(L, t, key, n);
 }
 
 TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
