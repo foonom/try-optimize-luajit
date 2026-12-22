@@ -4,21 +4,15 @@ measurements, A/B tables and regression notes for every done item live in
 `BENCH_LOG.md` (section per phase); this file only keeps the index.
 
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
-- [x] Ph36-67: string/buffer/format/pattern/JIT/GC/sort/table phases (`547fb0c`..`140b4a6`)
-- [x] Ph68-72: table node reuse, decimal writers, GC string sweep, intern chain walk, allocator free path (`984ad63`..`4f472db`)
-- [x] Ph73-83: intern split/cache, pattern/allocator/GC/table phases (`c1c800e`..`35547a2`)
-- [x] Ph85: word-wise compiled-class scans + matrix regression (`d3974bc`)
-- [x] Ph86: shared inline digit writer + short buffer puts (`897a74f`)
-- [x] Ph87: out-of-line non-greedy `min_expand()` shrinks `match()` frame (`be6e13c`)
-- [x] Ph88: packed intern hit-cache low-16 tag + shared hash product (`3d2ef1b`)
-- [x] Ph89: cached single-class `find()`/`gsub()` pattern leaf + regression (`2119e22`)
-- [x] Ph91: branchless short-string tail compare in `lj_str_cmp()` + regression (`4d31dcb`)
-- [x] Task 1: quantified single-class `string.find()` leaf + regression (`6c52457`)
-- [x] Task 2: capture-close retry fast path in `expand_capture_close()` + regression (`99cf578`)
-- [x] Task 4: inline empty-main-slot string-key insert path + regression (`965223f`)
-- [x] Task 5: Lua-comparator `table.sort` insertion-sort leaves + regression (`b83e0b2`)
+- [x] Ph36-89: string/buffer/format/pattern/JIT/GC/sort/table/allocator phases (`547fb0c`..`2119e22`)
+- [x] Ph91-94 + Tasks 1-5: short-string compare, capture-close retry, single-class find, string-key insert, Lua-comparator sort leaves (`4d31dcb`..`b83e0b2`)
 
 ## Queue
+- [ ] Lean cached single-class `string.match()` leaf (`src/lib_string.c`): reuse the phase-89 `STR_CLASS_KIND` classification, inline string/string/start arguments, and scan via `PClassSlot` like `str_find_class_entry()`; fall back to `str_find_aux()` for captures, quantifiers or unusual arguments. Target: parse macro `lj_cf_string_match` 10.35M calls, `str_find_aux` 10.35M and `match_class` 14.22M (gprof).
+- [ ] Content-deduplicated compiled pattern-class cache (`src/lib_string.c`, `src/lj_obj.h`): stop keying `PClassSlot` validity only by pattern occurrence pointer so repeated `%class`/bracket items in one pattern cannot evict and recompile the 16-slot cache every match. Target: text macro `bclass_install` 5.79M calls (35.96% gprof), `escclass_compile` 5.06M (24.16%), `bclass_slot_lookup` 24.7M (6.18%).
+- [ ] Direct dense-integer array-growth path in `lj_tab_setinth()`/`lj_tab_set()` (`src/lj_tab.c`): when appending sequential integer keys to a table whose hash part is empty, grow the array part without a full `rehashtab()`/`lj_tab_resize()` count-and-reinsert at each growth step, keeping `bestasize()` shape/sizing and the sparse/hash fallbacks. Target: callbacks macro 2.0M `rehashtab` calls (20/round, 13.3% gprof); tables macro 3.19M `lj_tab_resize` calls (4.35%).
+- [ ] Specialized all-string default `table.sort` path (`src/lib_table.c`): detect an all-string array once and instantiate `AUXSORT_FUNC` with a direct `lj_str_cmp()` comparator, eliminating per-comparison type dispatch and metamethod fallback; mixed/metatable arrays keep `sort_comp_def()`. Target: parse macro `auxsort_def` 11.54% gprof; tables macro `auxsort_def` 4.35% and `lj_str_cmp` 6.54M calls (6.52%).
+- [ ] Fast-path stock buffer userdata finalization in `gc_finalize()` (`src/lj_gc.c`): when a `UDTYPE_BUFFER` userdata's resolved `__gc` is the built-in `buffer_method___gc`, release its buffer storage directly instead of paying the generic `gc_call_finalizer()` pcall/hook save-restore; keep the generic path for overridden metatables/finalizers, hooks and cdata. Target: alloc macro 2.4M `gc_call_finalizer` + 2.4M `lj_cf_buffer_method___gc` calls (2.47% each gprof) beside 20.99% `gc_onestep`.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).

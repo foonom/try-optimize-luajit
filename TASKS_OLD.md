@@ -218,3 +218,19 @@ are in the matching `BENCH_LOG.md` phase section.
 - [x] Ph81 Specialized intern hit/miss paths + direct GC rescue check (`5891110`)
 - [x] Ph82 Inline small-table hash nodes + lean lifecycle free/dup (`02ff023`)
 - [x] Ph83 Lean GC sweep/mark traversal + regression (`35547a2`)
+
+## Archived `src/` optimization index (Ph85-Ph94 and Tasks 1-5)
+These entries were pruned from `TASKS.md` to keep the active queue short.
+Each one is a one-line pointer; the measurements, A/B tables and regression
+notes are in the matching `BENCH_LOG.md` phase/task section.
+
+- [x] Ph85 word-wise compiled-class scans + matrix regression (`d3974bc`)
+- [x] Ph86 shared inline digit writer + short buffer puts (`897a74f`)
+- [x] Ph87 out-of-line non-greedy `min_expand()` shrinks `match()` frame (`be6e13c`)
+- [x] Ph88 packed intern hit-cache low-16 tag + shared hash product (`3d2ef1b`)
+- [x] Ph89 cached single-class `find()`/`gsub()` pattern leaf (`2119e22`)
+- [x] Ph91 branchless short-string tail compare in `lj_str_cmp()` (`4d31dcb`)
+- [x] Task 1: quantified single-class `string.find()` leaf (`6c52457`)
+- [x] Task 2: capture-close retry fast path in `expand_capture_close()` (`99cf578`)
+- [x] Task 4: inline empty-main-slot string-key insert path (`965223f`)
+- [x] Task 5: Lua-comparator `table.sort` insertion-sort leaves (`b83e0b2`)
