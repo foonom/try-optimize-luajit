@@ -13,11 +13,11 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph88: packed intern hit-cache low-16 tag + shared hash product (`3d2ef1b`)
 - [x] Ph89: cached single-class `find()`/`gsub()` pattern leaf + regression (`2119e22`)
 - [x] Ph91: branchless short-string tail compare in `lj_str_cmp()` + regression (`4d31dcb`)
+- [x] Task 1: quantified single-class `string.find()` leaf + regression (`6c52457`)
+- [x] Task 2: capture-close retry fast path in `expand_capture_close()` + regression (`99cf578`)
+- [x] Task 4: inline empty-main-slot string-key insert path + regression (`965223f`)
 
 ## Queue
-- [ ] Task 1: Add a lean quantified single compiled-class `string.find()` leaf (`%w+`, `[%w_]+`, no captures/anchors) that bypasses `str_find_aux()`/`match()` and add a focused regression test.
-- [ ] Task 2: Cut per-match capture close/rollback overhead in `expand_capture_close()`/`end_capture()` and `string_gmatch_aux()` (text macro 7.3%/4.6% self-time, `gmatch_aux` 6.8%) while preserving capture depth/rollback semantics with regression coverage.
-- [ ] Task 4: Streamline the string-key set/insert path in `lj_tab_setstr()`/`lj_tab_newkey_node()` (redundant colliding-chain/relink work; tables macro 7.34%/4.17%, JSON 3.57%/2.40%) with a regression test; do not re-add rejected phase-60 splits.
 - [ ] Task 5: Trim Lua-comparator `table.sort` call overhead in `sort_comp()`/`auxsort()` (tables macro `auxsort` 5.61% + `sort_comp` 3.84% + call dispatch 3.98%) with a regression test.
 
 ## Avoid (already done or measured/rejected)
