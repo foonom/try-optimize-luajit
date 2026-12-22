@@ -137,8 +137,10 @@ static LJ_AINLINE char *strfmt_wint4z(char *p, uint32_t u)
 /* Write integer to buffer. Two digits are emitted per step, from a table of
 ** the 100 digit pairs. The value is split at 1e4 so the digit groups are
 ** independent, which keeps the constant divisions off one dependency chain.
+** Kept inline so lj_strfmt_putint() can write directly without a C call; the
+** exported lj_strfmt_wint() wrapper shares the same body.
 */
-char * LJ_FASTCALL lj_strfmt_wint(char *p, int32_t k)
+static LJ_AINLINE char *strfmt_wint_core(char *p, int32_t k)
 {
   uint32_t u = (uint32_t)k;
   if (k < 0) { u = ~u+1u; *p++ = '-'; }
@@ -159,6 +161,11 @@ char * LJ_FASTCALL lj_strfmt_wint(char *p, int32_t k)
     }
     return strfmt_wint4z(p, r);
   }
+}
+
+char * LJ_FASTCALL lj_strfmt_wint(char *p, int32_t k)
+{
+  return strfmt_wint_core(p, k);
 }
 
 /* Write pointer to buffer. */
@@ -214,10 +221,21 @@ const char *lj_strfmt_wstrnum(lua_State *L, cTValue *o, MSize *lenp)
 
 /* -- Unformatted conversions to buffer ----------------------------------- */
 
+/* Cold grow path for lj_strfmt_putint(), kept out of line so the common
+** in-capacity path is a leaf with no prologue or saved registers. */
+static LJ_NOINLINE SBuf *lj_strfmt_putint_slow(SBuf *sb, int32_t k)
+{
+  sb->w = strfmt_wint_core(lj_buf_more2(sb, STRFMT_MAXBUF_INT), k);
+  return sb;
+}
+
 /* Add integer to buffer. */
 SBuf * LJ_FASTCALL lj_strfmt_putint(SBuf *sb, int32_t k)
 {
-  sb->w = lj_strfmt_wint(lj_buf_more(sb, STRFMT_MAXBUF_INT), k);
+  char *w = sb->w;
+  if (LJ_UNLIKELY(STRFMT_MAXBUF_INT > (MSize)(sb->e - w)))
+    return lj_strfmt_putint_slow(sb, k);
+  sb->w = strfmt_wint_core(w, k);
   return sb;
 }
 

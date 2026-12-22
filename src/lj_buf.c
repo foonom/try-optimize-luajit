@@ -191,13 +191,43 @@ SBuf * LJ_FASTCALL lj_buf_putchar(SBuf *sb, int c)
 }
 #endif
 
-SBuf * LJ_FASTCALL lj_buf_putstr(SBuf *sb, GCstr *s)
+/* Cold grow/long-copy path for lj_buf_putstr(). Keeping it out of line lets
+** the common short-string path inline its copy without saving registers for
+** a libc memcpy call. */
+static LJ_NOINLINE SBuf *lj_buf_putstr_slow(SBuf *sb, GCstr *s)
 {
   MSize len = s->len;
   char *w = lj_buf_more(sb, len);
   w = lj_buf_wmem(w, strdata(s), len);
   sb->w = w;
   return sb;
+}
+
+SBuf * LJ_FASTCALL lj_buf_putstr(SBuf *sb, GCstr *s)
+{
+  MSize len = s->len;
+  char *w = sb->w;
+  if (LJ_LIKELY(len <= 16 && len <= (MSize)(sb->e - w))) {
+    const char *q = strdata(s);
+    if (len >= 8) {
+      uint64_t a = lj_getu64(q), b = lj_getu64(q+len-8);
+      memcpy(w, &a, 8);
+      memcpy(w+len-8, &b, 8);
+    } else if (len >= 4) {
+      uint32_t a = lj_getu32(q), b = lj_getu32(q+len-4);
+      memcpy(w, &a, 4);
+      memcpy(w+len-4, &b, 4);
+    } else if (len >= 2) {
+      uint16_t a = lj_getu16(q), b = lj_getu16(q+len-2);
+      memcpy(w, &a, 2);
+      memcpy(w+len-2, &b, 2);
+    } else if (len == 1) {
+      *w = *q;
+    }
+    sb->w = w + len;
+    return sb;
+  }
+  return lj_buf_putstr_slow(sb, s);
 }
 
 /* -- High-level buffer put operations ------------------------------------ */
