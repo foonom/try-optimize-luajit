@@ -242,24 +242,28 @@ lua_Number lj_lib_checknum(lua_State *L, int narg)
   }
 }
 
-int32_t lj_lib_checkint(lua_State *L, int narg)
+int32_t lj_lib_checkint_slow(lua_State *L, int narg)
 {
   TValue *o = L->base + narg-1;
   if (!(o < L->top && lj_strscan_numberobj(o)))
     lj_err_argt(L, narg, LUA_TNUMBER);
+#if LJ_DUALNUM
   if (LJ_LIKELY(tvisint(o))) {
     return intV(o);
   } else {
     int32_t i = lj_num2int(numV(o));
-    if (LJ_DUALNUM) setintV(o, i);
+    setintV(o, i);
     return i;
   }
+#else
+  return lj_num2int(numV(o));
+#endif
 }
 
-int32_t lj_lib_optint(lua_State *L, int narg, int32_t def)
+int32_t lj_lib_optint_slow(lua_State *L, int narg, int32_t def)
 {
   TValue *o = L->base + narg-1;
-  return (o < L->top && !tvisnil(o)) ? lj_lib_checkint(L, narg) : def;
+  return (o < L->top && !tvisnil(o)) ? lj_lib_checkint_slow(L, narg) : def;
 }
 
 GCfunc *lj_lib_checkfunc(lua_State *L, int narg)

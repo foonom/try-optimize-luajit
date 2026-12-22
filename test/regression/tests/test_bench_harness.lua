@@ -157,29 +157,43 @@ h.eq(diag["algorithms.lua"] and diag["algorithms.lua"].traces >= 1, true,
   "diagnostics recorded at least one trace")
 -- The Lua-comparator table.sort helper can start a builtin:sort_lua trace
 -- that hits a retried "guard would always fail" abort before the retry
--- records (test_bench_suite gates on unretried aborts, not raw ones). Accept
--- zero aborts or that one known shape, and require the report's reason row
--- to name it when it appears. The gate's exact unretried-abort check lives in
--- test_bench_suite.lua.
+-- records. Depending on the hotcount schedule, the algorithms.lua:28 return
+-- trace can also record first, after which the builtin:sort_lua side trace
+-- retries "loop unroll limit reached at builtin:sort_lua" before falling back
+-- to the interpreter. Both shapes are fully retried (test_bench_suite gates on
+-- unretried aborts, not raw ones). Accept zero aborts or one of those known
+-- shapes, and require the report's reason rows to match the diagnostics count.
 local alg_aborts = diag["algorithms.lua"] and diag["algorithms.lua"].aborts
-h.ok(alg_aborts == 0 or alg_aborts == 1,
-  "diagnostics recorded no aborted trace or only the known retried guard abort")
-
 local reasons = section(out, "### Abort reasons") or ""
 local stray_reasons = 0
 local guard_reasons = 0
+local unroll_reasons = 0
+local reported_aborts = 0
 for line in reasons:gmatch("[^\n]+") do
   local file, count, reason =
     line:match("^|%s*([%w_%.]+%.lua)%s*|%s*(%d+)%s*|%s*(.-)%s*|$")
-  if file and file ~= "algorithms.lua" then
-    stray_reasons = stray_reasons + 1
-  elseif file and reason == "guard would always fail" then
-    guard_reasons = guard_reasons + tonumber(count)
+  if file then
+    count = tonumber(count)
+    reported_aborts = reported_aborts + count
+    if file ~= "algorithms.lua" then
+      stray_reasons = stray_reasons + 1
+    elseif reason == "guard would always fail" then
+      guard_reasons = guard_reasons + count
+    elseif reason == "loop unroll limit reached at builtin:sort_lua" then
+      unroll_reasons = unroll_reasons + count
+    end
   end
 end
 h.eq(stray_reasons, 0, "abort reasons only name the selected file")
-h.eq(guard_reasons, alg_aborts == 1 and 1 or 0,
-  "the known retried guard abort is the only reported abort reason")
+h.eq(reported_aborts, alg_aborts,
+  "abort reason counts match the diagnostics abort count")
+local known_shape =
+  (alg_aborts == 0 and guard_reasons == 0 and unroll_reasons == 0) or
+  (alg_aborts == 1 and guard_reasons == 1 and unroll_reasons == 0) or
+  (guard_reasons == 1 and unroll_reasons > 0 and
+   alg_aborts == guard_reasons + unroll_reasons)
+h.ok(known_shape,
+  "diagnostics recorded only a known benign retried abort shape")
 
 -- The appendix must be byte-identical to the printed report.
 local printed = out:gsub("run_bench%.sh: appended report to [^\n]*\n$", "")

@@ -39,8 +39,8 @@ LJ_FUNC void lj_lib_checknumber(lua_State *L, int narg);
 #define lj_lib_checknumber(L, narg)	lj_lib_checknum((L), (narg))
 #endif
 LJ_FUNC lua_Number lj_lib_checknum(lua_State *L, int narg);
-LJ_FUNC int32_t lj_lib_checkint(lua_State *L, int narg);
-LJ_FUNC int32_t lj_lib_optint(lua_State *L, int narg, int32_t def);
+LJ_FUNC int32_t lj_lib_checkint_slow(lua_State *L, int narg);
+LJ_FUNC int32_t lj_lib_optint_slow(lua_State *L, int narg, int32_t def);
 LJ_FUNC GCfunc *lj_lib_checkfunc(lua_State *L, int narg);
 LJ_FUNC GCproto *lj_lib_checkLproto(lua_State *L, int narg, int nolua);
 LJ_FUNC GCtab *lj_lib_checktab(lua_State *L, int narg);
@@ -52,6 +52,47 @@ LJ_FUNC GCstr *lj_lib_checkstrx(lua_State *L, int narg);
 LJ_FUNC int32_t lj_lib_checkintrange(lua_State *L, int narg,
 				     int32_t a, int32_t b);
 #endif
+
+/* Inline integer/nil fast paths; coercion and errors stay out of line. */
+static LJ_AINLINE int32_t lj_lib_checkint(lua_State *L, int narg)
+{
+  TValue *o = L->base + narg-1;
+  if (LJ_LIKELY(o < L->top)) {
+#if LJ_DUALNUM
+    if (LJ_LIKELY(tvisint(o))) return intV(o);
+    if (LJ_LIKELY(tvisnum(o))) {
+      int32_t i = lj_num2int(numV(o));
+      setintV(o, i);
+      return i;
+    }
+#else
+    if (LJ_LIKELY(tvisnumber(o)))
+      return lj_num2int(numV(o));
+#endif
+  }
+  return lj_lib_checkint_slow(L, narg);
+}
+
+static LJ_AINLINE int32_t lj_lib_optint(lua_State *L, int narg, int32_t def)
+{
+  TValue *o = L->base + narg-1;
+  if (LJ_LIKELY(o < L->top)) {
+#if LJ_DUALNUM
+    if (LJ_LIKELY(tvisint(o))) return intV(o);
+    if (LJ_LIKELY(tvisnum(o))) {
+      int32_t i = lj_num2int(numV(o));
+      setintV(o, i);
+      return i;
+    }
+#else
+    if (LJ_LIKELY(tvisnumber(o)))
+      return lj_num2int(numV(o));
+#endif
+    if (tvisnil(o)) return def;
+    return lj_lib_optint_slow(L, narg, def);
+  }
+  return def;
+}
 
 /* Avoid including lj_frame.h. */
 #if LJ_GC64
