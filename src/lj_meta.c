@@ -171,6 +171,11 @@ cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
 	lj_err_optype(L, o, LJ_ERR_OPINDEX);
 	return NULL;  /* unreachable */
       }
+      if (tvistab(mo) && tvisstr(k)) {
+	cTValue *tv = lj_tab_getstr_fast(tabV(mo), strV(k));
+	if (tv && !tvisnil(tv))
+	  return tv;
+      }
     }
     if (tvisfunc(mo)) {
       L->top = mmcall(L, lj_cont_ra, mo, o, k);

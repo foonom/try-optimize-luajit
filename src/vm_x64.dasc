@@ -2861,6 +2861,52 @@ static void build_subroutines(BuildCtx *ctx)
   |  jmp ->vm_leave_unw
   |.endif
   |
+  |->tgets_str:  // Direct string receiver + string key: probe string base mt.__index.
+  |  cmp ITYPEd, LJ_TSTR
+  |  jne ->vmeta_tgets
+  |  mov TAB:TMPR, [DISPATCH+DISPATCH_GL(gcroot[GCROOT_BASEMT+~LJ_TSTR])]
+  |  test TAB:TMPR, TAB:TMPR
+  |  jz ->vmeta_tgets
+  |  mov STR:ITYPE, [DISPATCH+DISPATCH_GL(gcroot)+8*(GCROOT_MMNAME+MM_index)]
+  |  settp RA, ITYPE, LJ_TSTR
+  |  mov RBd, TAB:TMPR->hmask
+  |  and RBd, STR:ITYPE->sid
+  |  imul RBd, #NODE
+  |  add RB, TAB:TMPR->node
+  |->tgets_mtloop:
+  |  cmp NODE:RB->key, RA
+  |  je ->tgets_mtfound
+  |  mov NODE:RB, NODE:RB->next
+  |  test NODE:RB, NODE:RB
+  |  jnz ->tgets_mtloop
+  |  jmp ->vmeta_tgets
+  |->tgets_mtfound:
+  |  mov RB, NODE:RB->val
+  |  mov ITYPE, RB
+  |  sar ITYPE, 47
+  |  cmp ITYPEd, LJ_TTAB
+  |  jne ->vmeta_tgets
+  |  cleartp TAB:RB
+  |  settp RA, RC, LJ_TSTR
+  |  mov TMPRd, TAB:RB->hmask
+  |  and TMPRd, STR:RC->sid
+  |  imul TMPRd, #NODE
+  |  add NODE:TMPR, TAB:RB->node
+  |->tgets_tbloop:
+  |  cmp NODE:TMPR->key, RA
+  |  jne ->tgets_tbnext
+  |  mov ITYPE, NODE:TMPR->val
+  |  cmp ITYPE, LJ_TNIL
+  |  je ->vmeta_tgets
+  |  movzx RAd, PC_RA
+  |  mov [BASE+RA*8], ITYPE
+  |  ins_next
+  |
+  |->tgets_tbnext:
+  |  mov NODE:TMPR, NODE:TMPR->next
+  |  test NODE:TMPR, NODE:TMPR
+  |  jnz ->tgets_tbloop
+  |  jmp ->vmeta_tgets
   |->vm_ffi_call:			// Call C function via FFI.
   |  // Caveat: needs special frame unwinding, see below.
   |.if FFI
@@ -3917,7 +3963,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov TAB:RB, [BASE+RB*8]
     |  not RC
     |  mov STR:RC, [KBASE+RC*8]
-    |  checktab TAB:RB, ->vmeta_tgets
+    |  checktab TAB:RB, ->tgets_str
     |->BC_TGETS_Z:	// RB = GCtab *, RC = GCstr *
     |  mov TMPRd, TAB:RB->hmask
     |  and TMPRd, STR:RC->sid
@@ -3949,6 +3995,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  test byte TAB:TMPR->nomm, 1<<MM_index
     |  jnz <2				// 'no __index' flag set: done.
     |  jmp ->vmeta_tgets		// Caveat: preserve STR:RC.
+    |
     break;
   case BC_TGETB:
     |  ins_ABC	// RA = dst, RB = table, RC = byte literal
