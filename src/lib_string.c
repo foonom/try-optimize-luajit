@@ -1118,8 +1118,9 @@ static const char *bclass_min_expand(MatchState *ms, const char *s,
   }
 }
 
-static const char *min_expand(MatchState *ms, const char *s,
-			      const char *p, const char *ep, int depth)
+static LJ_NOINLINE const char *min_expand(MatchState *ms, const char *s,
+					  const char *p, const char *ep,
+					  int depth)
 {
   for (;;) {
     const char *res = match(ms, s, ep+1, depth);
