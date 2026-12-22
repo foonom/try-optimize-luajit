@@ -16,9 +16,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Task 1: quantified single-class `string.find()` leaf + regression (`6c52457`)
 - [x] Task 2: capture-close retry fast path in `expand_capture_close()` + regression (`99cf578`)
 - [x] Task 4: inline empty-main-slot string-key insert path + regression (`965223f`)
+- [x] Task 5: Lua-comparator `table.sort` insertion-sort leaves + regression (`b83e0b2`)
 
 ## Queue
-- [ ] Task 5: Trim Lua-comparator `table.sort` call overhead in `sort_comp()`/`auxsort()` (tables macro `auxsort` 5.61% + `sort_comp` 3.84% + call dispatch 3.98%) with a regression test.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
