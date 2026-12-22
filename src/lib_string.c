@@ -1630,18 +1630,30 @@ dispatch:
 
 static void push_onecapture(MatchState *ms, int i, const char *s, const char *e)
 {
+  lua_State *L = ms->L;
   if (i >= ms->level) {
-    if (i == 0)  /* ms->level == 0, too */
-      lua_pushlstring(ms->L, s, (size_t)(e - s));  /* add whole match */
-    else
-      lj_err_caller(ms->L, LJ_ERR_STRCAPI);
+    if (i == 0) {  /* ms->level == 0, too */
+      GCstr *cs;  /* add whole match */
+      lj_gc_check(L);
+      cs = lj_str_new(L, s, (size_t)(e - s));
+      setstrV(L, L->top, cs);
+      incr_top(L);
+    } else {
+      lj_err_caller(L, LJ_ERR_STRCAPI);
+    }
   } else {
     ptrdiff_t l = ms->capture[i].len;
-    if (l == CAP_UNFINISHED) lj_err_caller(ms->L, LJ_ERR_STRCAPU);
-    if (l == CAP_POSITION)
-      lua_pushinteger(ms->L, ms->capture[i].init - ms->src_init + 1);
-    else
-      lua_pushlstring(ms->L, ms->capture[i].init, (size_t)l);
+    if (l == CAP_UNFINISHED) lj_err_caller(L, LJ_ERR_STRCAPU);
+    if (l == CAP_POSITION) {
+      setintptrV(L->top, ms->capture[i].init - ms->src_init + 1);
+      incr_top(L);
+    } else {
+      GCstr *cs;
+      lj_gc_check(L);
+      cs = lj_str_new(L, ms->capture[i].init, (size_t)l);
+      setstrV(L, L->top, cs);
+      incr_top(L);
+    }
   }
 }
 
@@ -1654,10 +1666,37 @@ static LJ_AINLINE int push_captures(MatchState *ms, const char *s, const char *e
   ** the current stack frame already has room for the captures. */
   if (LJ_UNLIKELY(nlevels > LUAI_MAXCSTACK ||
       (L->top - L->base + nlevels) > LUAI_MAXCSTACK ||
-      (mref(L->maxstack, TValue) - L->top) < nlevels))
+      (mref(L->maxstack, TValue) - L->top) <= nlevels))
     luaL_checkstack(L, nlevels, "too many captures");
-  for (i = 0; i < nlevels; i++)
-    push_onecapture(ms, i, s, e);
+  /* One GC check covers the whole batch (skipped when nothing is pushed).
+  ** Each string is stored into its stack slot before the next lj_str_new()
+  ** call, so every earlier result stays anchored for the rest of the batch.
+  ** The hoisted stack check above guarantees room below maxstack, so the
+  ** stores need no per-capture overflow branch. */
+  if (nlevels)
+    lj_gc_check(L);
+  for (i = 0; i < nlevels; i++) {
+    if (i >= ms->level) {
+      if (i == 0) {  /* ms->level == 0, too */
+	GCstr *cs = lj_str_new(L, s, (size_t)(e - s));
+	setstrV(L, L->top, cs);
+	L->top++;
+      } else {
+	lj_err_caller(L, LJ_ERR_STRCAPI);
+      }
+    } else {
+      ptrdiff_t l = ms->capture[i].len;
+      if (l == CAP_UNFINISHED) lj_err_caller(L, LJ_ERR_STRCAPU);
+      if (l == CAP_POSITION) {
+	setintptrV(L->top, ms->capture[i].init - ms->src_init + 1);
+	L->top++;
+      } else {
+	GCstr *cs = lj_str_new(L, ms->capture[i].init, (size_t)l);
+	setstrV(L, L->top, cs);
+	L->top++;
+      }
+    }
+  }
   return nlevels;  /* number of strings pushed */
 }
 
