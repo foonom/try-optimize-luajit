@@ -1901,8 +1901,67 @@ LJLIB_CF(string_find)		LJLIB_REC(.)
   return str_find_aux(L, 1);
 }
 
+/* Lean leaf for an unadorned single-class `string.match()`. The cached
+** GCstr classification in string_match() already rejected captures, anchors
+** and quantifiers, so the match is exactly the first byte accepted by the
+** leading class. Reuse the class-scan leaf without reserving str_find_aux()'s
+** pattern frame or a MatchState; unusual arguments fall back for coercion.
+*/
+static LJ_NOINLINE int str_match_class(lua_State *L, GCstr *s, MSize st,
+				       GCstr *p)
+{
+  const char *src = strdata(s);
+  const char *pstr = strdata(p);
+  const char *q = bclass_leaf_find(L, pstr, pstr + p->len, src + st,
+				   src + s->len);
+  if (LJ_LIKELY(q != NULL)) {
+    lj_gc_check(L);
+    setstrV(L, L->top-1, lj_str_new(L, q, 1));
+    return 1;
+  }
+  setnilV(L->top-1);
+  return 1;
+}
+
+static LJ_NOINLINE int str_match_class_entry(lua_State *L, GCstr *s,
+					     GCstr *p)
+{
+  TValue *o = L->base+2;
+  int32_t start = 1;
+  MSize st;
+  if (o < L->top && !tvisnil(o)) {
+#if LJ_DUALNUM
+    if (!tvisint(o))
+      return str_find_aux(L, 0);
+    start = intV(o);
+#else
+    if (!tvisnumber(o))
+      return str_find_aux(L, 0);
+    start = lj_num2int(numV(o));
+#endif
+  }
+  if (start < 0) start += (int32_t)s->len; else start--;
+  if (start < 0) start = 0;
+  st = (MSize)start;
+  if (LJ_UNLIKELY(st > s->len)) {
+#if LJ_52
+    setnilV(L->top-1);
+    return 1;
+#else
+    st = s->len;
+#endif
+  }
+  return str_match_class(L, s, st, p);
+}
+
 LJLIB_CF(string_match)
 {
+  TValue *o = L->base;
+  if (LJ_LIKELY(o+1 < L->top && tvisstr(o) && tvisstr(o+1))) {
+    GCstr *p = strV(o+1);
+    if (lj_str_class_kind(p) == 1)
+      return str_match_class_entry(L, strV(o), p);
+  }
   return str_find_aux(L, 0);
 }
 
