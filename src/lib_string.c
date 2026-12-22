@@ -1607,6 +1607,51 @@ static LJ_NOINLINE int str_find_class(lua_State *L, GCstr *s,
   return 1;
 }
 
+/* Lean leaf for `class+' patterns (cached kind 2). Find the first class
+** match and return the end of its maximal run, matching the greedy `+'
+** semantics of the normal matcher without reserving str_find_aux()'s
+** pattern frame, a MatchState or a recursive match() call.
+*/
+static LJ_NOINLINE int str_find_classplus(lua_State *L, GCstr *s,
+					  MSize st, GCstr *p)
+{
+  const char *src = strdata(s);
+  const char *end = src + s->len;
+  const char *pstr = strdata(p);
+  const char *q = src + st;
+  const char *run;
+  PClassSlot *pc = bclass_lookup_leaf(L, pstr);
+  if (LJ_LIKELY(pc != NULL)) {
+    q = bclass_slot_find(pc, q, end);
+    if (LJ_UNLIKELY(q == NULL)) {
+      setnilV(L->top-1);
+      return 1;
+    }
+    run = q + bclass_scan_run(pc, q, end);
+  } else if (*pstr == '[') {
+    const char *ec = pstr + p->len - 2;  /* At the closing ']'. */
+    while (q < end && !matchbracketclass(uchar(*q), pstr, ec)) q++;
+    if (q >= end) {
+      setnilV(L->top-1);
+      return 1;
+    }
+    run = q + 1;
+    while (run < end && matchbracketclass(uchar(*run), pstr, ec)) run++;
+  } else {
+    int cl = uchar(pstr[1]);
+    while (q < end && !match_class(uchar(*q), cl)) q++;
+    if (q >= end) {
+      setnilV(L->top-1);
+      return 1;
+    }
+    run = q + 1;
+    while (run < end && match_class(uchar(*run), cl)) run++;
+  }
+  setintV(L->top-2, (int32_t)(q - src) + 1);
+  setintV(L->top-1, (int32_t)(run - src));
+  return 2;
+}
+
 static int str_find_aux(lua_State *L, int find)
 {
   TValue *o = L->base;
@@ -1740,12 +1785,14 @@ static LJ_NOINLINE int str_find_fixed(lua_State *L, GCstr *s, GCstr *p)
   return 1;
 }
 
-/* Lean entry for a single-class pattern already classified by the cached
-** GCstr bit. Mirrors the argument/start handling of str_find_fixed(), then
-** hands off to the class leaf without reserving str_find_aux()'s pattern
-** frame or a MatchState. Non-integer start values fall back for coercion.
+/* Lean entry for a single-class or `class+' pattern already classified by
+** the cached GCstr bits. Mirrors the argument/start handling of
+** str_find_fixed(), then hands off to the class leaf without reserving
+** str_find_aux()'s pattern frame or a MatchState. Non-integer start values
+** fall back for coercion.
 */
-static LJ_NOINLINE int str_find_class_entry(lua_State *L, GCstr *s, GCstr *p)
+static LJ_NOINLINE int str_find_class_entry(lua_State *L, GCstr *s,
+					    GCstr *p, int plus)
 {
   TValue *o = L->base+2;
   int32_t start = 1;
@@ -1772,7 +1819,8 @@ static LJ_NOINLINE int str_find_class_entry(lua_State *L, GCstr *s, GCstr *p)
     st = s->len;
 #endif
   }
-  return str_find_class(L, s, st, p);
+  return plus ? str_find_classplus(L, s, st, p) :
+		str_find_class(L, s, st, p);
 }
 
 LJLIB_CF(string_find)		LJLIB_REC(.)
@@ -1790,11 +1838,16 @@ LJLIB_CF(string_find)		LJLIB_REC(.)
       return str_find_fixed(L, strV(o), strV(o+1));
   } else if (o+1 < L->top && tvisstr(o+1)) {
     GCstr *p = strV(o+1);
-    if ((p->hashalg & (STR_PATTERN_KNOWN|STR_PATTERN_YES)) ==
-	STR_PATTERN_KNOWN && o < L->top && tvisstr(o))
-      return str_find_fixed(L, strV(o), p);
-    if (o < L->top && tvisstr(o) && lj_str_is_singleclass(p))
-      return str_find_class_entry(L, strV(o), p);
+    if (o < L->top && tvisstr(o)) {
+      if ((p->hashalg & (STR_PATTERN_KNOWN|STR_PATTERN_YES)) ==
+	  STR_PATTERN_KNOWN)
+	return str_find_fixed(L, strV(o), p);
+      {
+	int ck = lj_str_class_kind(p);
+	if (LJ_UNLIKELY(ck != 0))
+	  return str_find_class_entry(L, strV(o), p, ck == 2);
+      }
+    }
   }
   return str_find_aux(L, 1);
 }

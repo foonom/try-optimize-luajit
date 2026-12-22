@@ -16,7 +16,7 @@ LJ_FUNC int32_t LJ_FASTCALL lj_str_cmp(GCstr *a, GCstr *b);
 LJ_FUNC const char *lj_str_find(const char *s, const char *f,
 				MSize slen, MSize flen);
 LJ_FUNC int lj_str_haspattern_slow(GCstr *s);
-LJ_FUNC int lj_str_singleclass_slow(GCstr *s);
+LJ_FUNC int lj_str_class_kind_slow(GCstr *s);
 
 /* String interning. */
 LJ_FUNC void lj_str_resize(lua_State *L, MSize newmask);
@@ -37,9 +37,11 @@ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
 ** hash-algorithm test masks it off and every reassignment preserves it.
 ** Bits 2-3 cache the immutable lj_str_haspattern() result: KNOWN says the
 ** scan already ran, YES records that a pattern character was found.
-** Bits 4-5 cache whether the whole string is one single-class pattern item
-** (`%c' or `[...]', with no captures, quantifiers or tail): CLASS_KNOWN says
-** the parse already ran, CLASS_YES records that the single-class leaf applies.
+** Bits 4-6 cache whether the whole string is one single-class pattern item
+** (`%c' or `[...]') or that item followed by one `+': CLASS_KNOWN says the
+** parse already ran, CLASS_YES records the single-class leaf, and CLASS_PLUS
+** records the quantified greedy-run leaf. Both leaves have no captures,
+** anchors or tail.
 */
 #define STR_ARENA		0x80
 #define STR_CACHED		0x02
@@ -47,6 +49,7 @@ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
 #define STR_PATTERN_YES		0x08
 #define STR_CLASS_KNOWN		0x10
 #define STR_CLASS_YES		0x20
+#define STR_CLASS_PLUS		0x40
 
 /* Check whether a string has a pattern matching character. The scan is run
 ** at most once per interned string and the result cached in hashalg.
@@ -59,15 +62,22 @@ static LJ_AINLINE int lj_str_haspattern(GCstr *s)
   return lj_str_haspattern_slow(s);
 }
 
-/* Check whether a string is exactly one character-class pattern item. The
-** result is immutable for an interned string, so it is cached in hashalg too.
+/* Classify a string as a whole single-class pattern item: 0 = not one,
+** 1 = exactly one class item, 2 = one class item followed by `+'. The
+** result is immutable for an interned string, so it is cached in hashalg.
 */
-static LJ_AINLINE int lj_str_is_singleclass(GCstr *s)
+static LJ_AINLINE int lj_str_class_kind(GCstr *s)
 {
   uint8_t alg = s->hashalg;
   if (LJ_LIKELY(alg & STR_CLASS_KNOWN))
-    return (alg & STR_CLASS_YES) != 0;
-  return lj_str_singleclass_slow(s);
+    return (alg & STR_CLASS_YES) ? 1 : (alg & STR_CLASS_PLUS) ? 2 : 0;
+  return lj_str_class_kind_slow(s);
+}
+
+/* Check whether a string is exactly one character-class pattern item. */
+static LJ_AINLINE int lj_str_is_singleclass(GCstr *s)
+{
+  return lj_str_class_kind(s) == 1;
 }
 
 /* Cheap content signature for the direct-mapped intern hit cache. It selects

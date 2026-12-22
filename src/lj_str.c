@@ -98,39 +98,49 @@ int lj_str_haspattern_slow(GCstr *s)
 }
 
 /* Cold path: parse the whole pattern once and cache whether it is exactly
-** one class item (`%class' or `[class]') with no quantifier, capture, anchor
-** or tail. Malformed forms are rejected here without raising; the normal
-** matcher reports their syntax errors unchanged.
+** one class item (`%class' or `[class]'), optionally followed by one `+',
+** with no capture, anchor or tail. Malformed forms are rejected here without
+** raising; the normal matcher reports their syntax errors unchanged.
 */
-int lj_str_singleclass_slow(GCstr *s)
+int lj_str_class_kind_slow(GCstr *s)
 {
   const char *p = strdata(s), *pe = p + s->len;
-  int yes = 0;
+  const char *q = NULL;
+  int kind = 0;
   if (s->len >= 2) {
     if (*p == '%') {
       int c = (unsigned char)p[1];
-      if (s->len == 2 && c != '\0' && c != 'b' && c != 'f' &&
-	  (c < '0' || c > '9'))
-	yes = 1;
+      if (c != '\0' && c != 'b' && c != 'f' && (c < '0' || c > '9'))
+	q = p + 2;
     } else if (*p == '[') {
-      const char *q = p + 1;
+      q = p + 1;
       if (*q == '^') q++;
       for (;;) {
-	if (q >= pe || *q == '\0')
-	  goto done;
+	if (q >= pe || *q == '\0') {
+	  q = NULL;
+	  break;
+	}
 	if (*q++ == '%' && q < pe && *q != '\0')
 	  q++;  /* Skip escaped class byte. */
 	if (q >= pe || *q == ']')
 	  break;
       }
-      if (q < pe && *q == ']' && q + 1 == pe)
-	yes = 1;
+      if (q != NULL)
+	q = (q < pe && *q == ']') ? q + 1 : NULL;
+    }
+    if (q != NULL) {
+      if (q == pe)
+	kind = 1;
+      else if (q + 1 == pe && *q == '+')
+	kind = 2;
     }
   }
-done:
-  s->hashalg = (uint8_t)((s->hashalg & (uint8_t)~STR_CLASS_YES) |
-			 STR_CLASS_KNOWN | (yes ? STR_CLASS_YES : 0));
-  return yes;
+  s->hashalg = (uint8_t)((s->hashalg &
+			 (uint8_t)~(STR_CLASS_YES|STR_CLASS_PLUS)) |
+			 STR_CLASS_KNOWN |
+			 (kind == 1 ? STR_CLASS_YES : 0) |
+			 (kind == 2 ? STR_CLASS_PLUS : 0));
+  return kind;
 }
 
 /* -- String hashing ------------------------------------------------------ */

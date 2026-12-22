@@ -1,15 +1,17 @@
--- Regression: single character-class patterns (`[class]` or `%class` with no
--- captures, quantifiers, anchors or tail) take dedicated scanning/rewriting
--- leaves in string.find() and string.gsub() (src/lib_string.c). Those leaves
--- must agree byte-for-byte with the general pattern matcher over the full
--- 0..255 range, for both the bitmask `%class` and accept-map class paths,
--- because they bypass MatchState and match() recursion.
+-- Regression: single character-class patterns (`[class]` or `%class`, with
+-- no captures, quantifiers, anchors or tail) and quantified `class+' patterns
+-- take dedicated scanning/rewriting leaves in string.find()/string.gsub()
+-- (src/lib_string.c). Those leaves must agree byte-for-byte with the general
+-- pattern matcher over the full 0..255 range, for both the bitmask `%class`
+-- and accept-map class paths, because they bypass MatchState and match()
+-- recursion.
 --
 -- Expected positions and outputs below are derived from explicit byte
 -- predicates, never by another pattern call. The test also covers the
--- fallback shapes (quantifiers, captures, anchors, long classes, malformed
--- patterns and special %b/%f/%1 items), replacement template semantics,
--- limits, callbacks that evict the class cache, and JIT/interpreter parity.
+-- fallback shapes (other quantifiers, captures, anchors, long classes,
+-- malformed patterns and special %b/%f/%1 items), replacement template
+-- semantics, limits, callbacks that evict the class cache, and
+-- JIT/interpreter parity.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 
@@ -144,6 +146,84 @@ for _, case in ipairs(cases) do
   h.eq(id_out, all, pat .. ": gsub %1 identity")
 end
 
+-- Quantified single-class patterns (`class+'): greedy runs bypass the
+-- general matcher through the cached class-kind leaf. Model every start
+-- position from the same byte predicate and compare start/end and misses.
+for _, case in ipairs(cases) do
+  local pat, pred = case[1], case[2]
+  local qpat = pat .. "+"
+  local firstc, runlast, secondc, secondlast
+  for c = 0, 255 do
+    if not firstc and pred(c) then
+      firstc = c
+      runlast = c
+      while runlast + 1 <= 255 and pred(runlast + 1) do
+        runlast = runlast + 1
+      end
+    end
+    if firstc and not secondc and c > runlast and pred(c) then
+      secondc = c
+      secondlast = c
+      while secondlast + 1 <= 255 and pred(secondlast + 1) do
+        secondlast = secondlast + 1
+      end
+    end
+  end
+
+  local qs, qe = find(all, qpat)
+  if firstc then
+    h.eq(qs, firstc + 1, qpat .. ": quantified find start")
+    h.eq(qe, runlast + 1, qpat .. ": quantified find greedy run end")
+  else
+    h.eq(qs, nil, qpat .. ": quantified find has no match")
+  end
+  if secondc then
+    local s2, e2 = find(all, qpat, runlast + 2)
+    h.eq(s2, secondc + 1, qpat .. ": second quantified find start")
+    h.eq(e2, secondlast + 1, qpat .. ": second quantified find run end")
+  else
+    h.eq(find(all, qpat, (runlast and runlast + 2) or 1), nil,
+         qpat .. ": no second quantified match")
+  end
+
+  local qbad = 0
+  for startc = 0, 255 do
+    local sc, sl = nil, nil
+    for c = startc, 255 do
+      if pred(c) then
+        sc = c
+        sl = c
+        while sl + 1 <= 255 and pred(sl + 1) do sl = sl + 1 end
+        break
+      end
+    end
+    local gs, ge = find(all, qpat, startc + 1)
+    if sc then
+      if gs ~= sc + 1 or ge ~= sl + 1 then qbad = qbad + 1 end
+    elseif gs ~= nil then
+      qbad = qbad + 1
+    end
+  end
+  h.eq(qbad, 0, qpat .. ": quantified find at every start position")
+end
+
+-- Quantified class leaf edge cases: empty subject, null bytes, negative and
+-- out-of-range starts, explicit plain mode, and long classes using the
+-- uncached scalar fallback.
+h.eq(find("", "%a+"), nil, "empty subject quantified class misses")
+local zs, ze = find("a\0\0b", "%z+")
+h.eq(zs, 2, "%z+ starts at embedded NUL")
+h.eq(ze, 3, "%z+ consumes the whole NUL run")
+h.eq(find("abc 123_xYz\t99!", "[%w_]+", 5), 5, "[%w_]+ positive start")
+h.eq(select(2, find("abc 123_xYz\t99!", "[%w_]+", 5)), 11,
+     "[%w_]+ greedy end after start")
+h.eq(find("abc 123_xYz\t99!", "%d+", -2), 14, "%d+ negative start")
+h.eq(select(2, find("abc 123_xYz\t99!", "%d+", -2)), 14,
+     "%d+ negative-start run end")
+h.eq(find("abc123", "%d+", #"abc123" + 1), nil,
+     "quantified class start past end")
+h.eq(find("x[%d]+y", "[%d]+", 1, true), 2,
+     "plain flag treats quantified class as literal")
 -- The same class scanned from a subject without a NUL halfway through and
 -- with an explicit negative/zero start index on representative classes.
 local text = "abc 123_xYz\t99!"
@@ -174,7 +254,19 @@ h.eq(pe, 5, "plain find returns literal end")
 local pd = find("x5y", "[%d]", 1, true)
 h.eq(pd, nil, "plain flag does not treat [%d] as a class")
 
--- Extended patterns must fall back to the general matcher unchanged.
+-- Extended patterns outside the single-class/`class+' leaves must fall back
+-- to the general matcher unchanged.
+h.eq(find("abc123", "%d*"), 1, "%d* still matches the empty prefix")
+h.eq(select(2, find("abc123", "%d*")), 0, "%d* keeps zero-width end")
+h.eq(find("abc123", "%d-"), 1, "%d- still matches the empty prefix")
+h.eq(find("123abc", "%d+$"), nil, "%d+$ still anchors to the subject end")
+local as, ae = find("123abc", "^%d+")
+h.eq(as, 1, "^%d+ still anchors at the beginning")
+h.eq(ae, 3, "^%d+ keeps the greedy run end")
+local cps, cpe, cap1 = find("abc123", "(%d+)")
+h.eq(cps, 4, "(%d+) capture find start")
+h.eq(cpe, 6, "(%d+) capture greedy end")
+h.eq(cap1, "123", "(%d+) capture value")
 h.eq(find("abc123", "%d+"), 4, "quantified %d+ still finds the digit run")
 local qs, qe = find("abc123", "%d+")
 h.eq(qe, 6, "quantified %d+ still consumes the whole run")
@@ -317,6 +409,11 @@ local nlout, nln = gsub("abcQxyz09", neglong, "_")
 h.eq(nlout, "abc_xyz09", "long negated class gsub")
 h.eq(nln, 1, "long negated class gsub count")
 
+local lps, lpe = find("zzjjkk", long .. "+")
+h.eq(lps, 3, "long quantified class find start")
+h.eq(lpe, 4, "long quantified class greedy run end")
+h.eq(find("zzkk", long .. "+"), nil, "long quantified class miss")
+
 -- The cached single-class classification in GCstr.hashalg must distinguish
 -- one-class patterns from quantified/tailed bracket classes and survive
 -- dynamic pattern creation and collection unchanged.
@@ -424,5 +521,24 @@ h.eq(work(20), expect_work, "find/gsub class loop independent result")
 h.eq(h.jit_consistent(work, "single-class find/gsub loop", 20), expect_work,
      "single-class find/gsub loop: JIT result matches interpreter")
 h.assert_traced(function() return work(20) end, "single-class find/gsub loop")
+
+local function workplus(rounds)
+  local total = 0
+  for _ = 1, rounds do
+    local pos = 1
+    while true do
+      local s, e = find(subject, "%d+", pos)
+      if not s then break end
+      total = total + e - s + 1
+      pos = e + 1
+    end
+  end
+  return total
+end
+h.eq(workplus(20), 20 * ndigit, "quantified class loop independent result")
+h.eq(h.jit_consistent(workplus, "quantified class find loop", 20),
+     20 * ndigit, "quantified class find loop: JIT result matches interpreter")
+h.assert_traced(function() return workplus(20) end,
+                "quantified class find loop")
 
 h.done()
