@@ -14,6 +14,10 @@
 #include "lj_err.h"
 #include "lj_tab.h"
 
+#if LJ_GC64 && (LJ_TARGET_X64 || LJ_TARGET_X86)
+#include <emmintrin.h>
+#endif
+
 /* -- Object hashing ------------------------------------------------------ */
 
 /* Hash an arbitrary key and return its anchor position in the hash table. */
@@ -634,6 +638,73 @@ static LJ_AINLINE TValue *lj_tab_newkey_node(lua_State *L, GCtab *t,
   return &n->val;
 }
 
+#if LJ_GC64 && (LJ_TARGET_X64 || LJ_TARGET_X86)
+/* Count non-nil TValues in a 2-bit-pair mask (both 32-bit lanes == -1 is
+** the 64-bit all-ones nil encoding). Two TValues per byte, four per mask. */
+static const uint8_t tab_nonnil4[256] = {
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  2, 2, 2, 1, 2, 2, 2, 1, 2, 2, 2, 1, 1, 1, 1, 0
+};
+#endif
+
+/* Count non-nil array slots up to the density threshold. GC64 nil is all
+** ones, so 8-byte word loads and the SSE2 lane test process four TValues per
+** chunk; stop as soon as the threshold is met.
+*/
+static LJ_AINLINE uint32_t tab_count_dense(const TValue *a, uint32_t asize,
+					   uint32_t need)
+{
+  uint32_t i = 0, cnt = 0;
+#if LJ_GC64 && (LJ_TARGET_X64 || LJ_TARGET_X86)
+  const __m128i ones = _mm_set1_epi32(-1);
+  while (i + 4 <= asize) {
+    __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
+    __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 2));
+    uint32_t m0 = (uint32_t)_mm_movemask_ps(
+      _mm_castsi128_ps(_mm_cmpeq_epi32(v0, ones)));
+    uint32_t m1 = (uint32_t)_mm_movemask_ps(
+      _mm_castsi128_ps(_mm_cmpeq_epi32(v1, ones)));
+    cnt += tab_nonnil4[m0 | (m1 << 4)];
+    if (cnt >= need)
+      return cnt;
+    i += 4;
+  }
+  for (; i < asize && cnt < need; i++)
+    cnt += !tvisnil(&a[i]);
+#elif LJ_GC64
+  const uint64_t nil = ~(uint64_t)0;
+  const uint64_t *w = (const uint64_t *)(const void *)a;
+  while (i + 4 <= asize) {
+    cnt += (w[i] != nil) + (w[i+1] != nil) +
+	   (w[i+2] != nil) + (w[i+3] != nil);
+    if (cnt >= need)
+      return cnt;
+    i += 4;
+  }
+  for (; i < asize && cnt < need; i++)
+    cnt += (w[i] != nil);
+#else
+  for (; i < asize && cnt < need; i++)
+    if (!tvisnil(&a[i]))
+      cnt++;
+#endif
+  return cnt;
+}
+
 /* Grow an array-only table for a sequential integer append. This mirrors
 ** the bestasize() result of rehashtab() for the accepted cases: the table
 ** has no hash part and either is empty (keys 0..2 select asize 3) or appends
@@ -647,7 +718,9 @@ static LJ_NOINLINE TValue *tab_setint_grow(lua_State *L, GCtab *t,
   uint32_t asize = t->asize;
   uint32_t nasize;
   TValue *array, *oarray;
+#if !LJ_GC64
   uint32_t i;
+#endif
   if (asize == 0) {
     nasize = 3;
   } else if (key == asize) {
@@ -658,11 +731,7 @@ static LJ_NOINLINE TValue *tab_setint_grow(lua_State *L, GCtab *t,
       uint32_t need = q ? (1u << (q - 1)) : 0;
       if (need) {
 	TValue *a = tvref(t->array);
-	uint32_t cnt = 0;
-	for (i = 0; i < asize && cnt < need; i++)
-	  if (!tvisnil(&a[i]))
-	    cnt++;
-	if (cnt < need)
+	if (tab_count_dense(a, asize, need) < need)
 	  return NULL;
       }
       nasize = (2u << q) + 1;
@@ -676,16 +745,24 @@ static LJ_NOINLINE TValue *tab_setint_grow(lua_State *L, GCtab *t,
   if (LJ_MAX_COLOSIZE != 0 && TAB_COLO_HASARRAY(t->colo)) {
     array = lj_mem_newvec(L, nasize, TValue);
     t->colo = (int8_t)((uint8_t)t->colo | 0x80);  /* Mark as separated. */
+#if LJ_GC64
+    memcpy(array, oarray, (size_t)asize * sizeof(TValue));
+#else
     for (i = 0; i < asize; i++)
       copyTV(L, &array[i], &oarray[i]);
+#endif
   } else {
     array = (TValue *)lj_mem_realloc(L, oarray,
 			asize*sizeof(TValue), nasize*sizeof(TValue));
   }
   setmref(t->array, array);
   t->asize = nasize;
+#if LJ_GC64
+  memset(&array[asize], 0xff, (size_t)(nasize - asize) * sizeof(TValue));
+#else
   for (i = asize; i < nasize; i++)
     setnilV(&array[i]);
+#endif
   return &array[key];
 }
 
