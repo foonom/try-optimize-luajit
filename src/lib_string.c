@@ -1559,47 +1559,6 @@ static LJ_AINLINE const char *pattern_lit_match(MatchState *ms,
   return s + n;
 }
 
-/* Recognise a pattern that is exactly one character-class item (`[class]' or
-** `%class') with no captures, quantifiers, anchor or tail. Such a pattern's
-** first match is found by scanning for the class match alone, without the
-** MatchState/pattern_prefix machinery or a recursive match() call. Malformed
-** or extended patterns return 0 and take the normal path (which reports
-** syntax errors exactly as before).
-*/
-static LJ_AINLINE int pattern_single_class(const char *p, MSize len,
-					   const char **pep)
-{
-  if (len < 2)
-    return 0;
-  if (*p == L_ESC) {
-    int c = uchar(p[1]);
-    if (len != 2 || c == '\0' || c == 'b' || c == 'f' ||
-	lj_char_isdigit(c))
-      return 0;
-    *pep = p + 2;
-    return 1;
-  }
-  if (*p == '[') {
-    const char *q = p + 1;
-    const char *pe = p + len;
-    if (*q == '^') q++;
-    do {
-      if (q >= pe || *q == '\0')
-	return 0;  /* Malformed: let the normal path report it. */
-      if (*q++ == L_ESC && q < pe && *q != '\0')
-	q++;  /* Skip escaped class byte. */
-    } while (q < pe && *q != ']');
-    if (q >= pe || *q != ']')
-      return 0;
-    q++;
-    if (q != pe)
-      return 0;  /* Not the whole pattern. */
-    *pep = q;
-    return 1;
-  }
-  return 0;
-}
-
 /* First position at or after s where the compiled class descriptor matches,
 ** or NULL if the rest of the source has no match. */
 static LJ_AINLINE const char *bclass_slot_find(PClassSlot *pc, const char *s,
@@ -1632,10 +1591,12 @@ static const char *bclass_leaf_find(lua_State *L, const char *p,
 }
 
 static LJ_NOINLINE int str_find_class(lua_State *L, GCstr *s,
-				      MSize st, const char *p, const char *ep)
+				      MSize st, GCstr *p)
 {
   const char *src = strdata(s);
-  const char *q = bclass_leaf_find(L, p, ep, src + st, src + s->len);
+  const char *pstr = strdata(p);
+  const char *q = bclass_leaf_find(L, pstr, pstr + p->len, src + st,
+				   src + s->len);
   if (LJ_LIKELY(q != NULL)) {
     int32_t pos = (int32_t)(q - src);
     setintV(L->top-2, pos + 1);
@@ -1703,11 +1664,6 @@ static int str_find_aux(lua_State *L, int find)
     const char *pstr = strdata(p);
     const char *sstr = strdata(s) + st;
     int anchor = 0;
-    if (find) {
-      const char *cep;
-      if (pattern_single_class(pstr, p->len, &cep))
-	return str_find_class(L, s, st, pstr, cep);
-    }
     if (*pstr == '^') { pstr++; anchor = 1; }
     ms.L = L;
     ms.pc_memo = NULL;
@@ -1784,6 +1740,41 @@ static LJ_NOINLINE int str_find_fixed(lua_State *L, GCstr *s, GCstr *p)
   return 1;
 }
 
+/* Lean entry for a single-class pattern already classified by the cached
+** GCstr bit. Mirrors the argument/start handling of str_find_fixed(), then
+** hands off to the class leaf without reserving str_find_aux()'s pattern
+** frame or a MatchState. Non-integer start values fall back for coercion.
+*/
+static LJ_NOINLINE int str_find_class_entry(lua_State *L, GCstr *s, GCstr *p)
+{
+  TValue *o = L->base+2;
+  int32_t start = 1;
+  MSize st;
+  if (o < L->top && !tvisnil(o)) {
+#if LJ_DUALNUM
+    if (!tvisint(o))
+      return str_find_aux(L, 1);
+    start = intV(o);
+#else
+    if (!tvisnumber(o))
+      return str_find_aux(L, 1);
+    start = lj_num2int(numV(o));
+#endif
+  }
+  if (start < 0) start += (int32_t)s->len; else start--;
+  if (start < 0) start = 0;
+  st = (MSize)start;
+  if (LJ_UNLIKELY(st > s->len)) {
+#if LJ_52
+    setnilV(L->top-1);
+    return 1;
+#else
+    st = s->len;
+#endif
+  }
+  return str_find_class(L, s, st, p);
+}
+
 LJLIB_CF(string_find)		LJLIB_REC(.)
 {
   TValue *o = L->base;
@@ -1791,8 +1782,9 @@ LJLIB_CF(string_find)		LJLIB_REC(.)
   ** fixed leaf nor the pattern path pays a wrapper prologue. The explicit
   ** plain flag is checked first, so pattern searches pay only that test and
   ** fall straight to str_find_aux(). The cached pattern bit lets unadorned
-  ** literal searches take the leaf once the scan has run; unclassified
-  ** patterns fall back once so str_find_aux() caches the result. */
+  ** literal searches take the leaf once the scan has run; the cached
+  ** single-class bit likewise sends one-class patterns to the class leaf
+  ** before str_find_aux() builds its pattern frame. */
   if (LJ_LIKELY(o+3 < L->top && tvistruecond(o+3))) {
     if (LJ_LIKELY(o+1 < L->top && tvisstr(o) && tvisstr(o+1)))
       return str_find_fixed(L, strV(o), strV(o+1));
@@ -1801,6 +1793,8 @@ LJLIB_CF(string_find)		LJLIB_REC(.)
     if ((p->hashalg & (STR_PATTERN_KNOWN|STR_PATTERN_YES)) ==
 	STR_PATTERN_KNOWN && o < L->top && tvisstr(o))
       return str_find_fixed(L, strV(o), p);
+    if (o < L->top && tvisstr(o) && lj_str_is_singleclass(p))
+      return str_find_class_entry(L, strV(o), p);
   }
   return str_find_aux(L, 1);
 }
@@ -2185,7 +2179,7 @@ static LJ_NOINLINE int string_gsub_class(lua_State *L, const char *src,
 ** the class leaf directly without touching the normal core's hot path.
 */
 static LJ_NOINLINE int string_gsub_class_entry(lua_State *L, GCstr *s,
-					       const char *p, const char *cep)
+					       const char *p)
 {
   const char *src = strdata(s);
   size_t srcl = s->len;
@@ -2199,7 +2193,6 @@ static LJ_NOINLINE int string_gsub_class_entry(lua_State *L, GCstr *s,
   repl.l = 0;
   if (tr == LUA_TNUMBER || tr == LUA_TSTRING)
     repl.s = lua_tolstring(L, 3, &repl.l);
-  UNUSED(cep);
   return string_gsub_class(L, src, srcl, p, max_s, repl);
 }
 
@@ -2270,10 +2263,9 @@ LJLIB_CF(string_gsub)
   if (LJ_LIKELY(o+1 < L->top && tvisstr(o) && tvisstr(o+1))) {
     GCstr *pstr = strV(o+1);
     const char *p = strdata(pstr);
-    const char *cep;
-    if (pattern_single_class(p, pstr->len, &cep) &&
-	(size_t)(cep - p) <= LJ_PCLASS_MAXSRC)
-      return string_gsub_class_entry(L, strV(o), p, cep);
+    if (lj_str_is_singleclass(pstr) &&
+	pstr->len <= LJ_PCLASS_MAXSRC)
+      return string_gsub_class_entry(L, strV(o), p);
     if (strV(o)->len >= LJ_LIT_SRC_MIN) {
       if (*p != '^') {
 	ptrdiff_t n = pattern_lit_run(p);

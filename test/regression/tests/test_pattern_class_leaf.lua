@@ -317,6 +317,38 @@ local nlout, nln = gsub("abcQxyz09", neglong, "_")
 h.eq(nlout, "abc_xyz09", "long negated class gsub")
 h.eq(nln, 1, "long negated class gsub count")
 
+-- The cached single-class classification in GCstr.hashalg must distinguish
+-- one-class patterns from quantified/tailed bracket classes and survive
+-- dynamic pattern creation and collection unchanged.
+for i = 1, 20 do
+  h.eq(find("abc123", "[%a]+"), 1, "repeated quantified class find")
+  h.eq(gsub("abc123", "[%a]+", "X"), "X123", "repeated quantified class gsub")
+end
+do
+  local letters = {}
+  for i = 1, 26 do letters[i] = char(96 + i) end
+  for i = 1, 40 do
+    local letter = letters[(i % 26) + 1]
+    local pat = format("[%c]", byte(letter))
+    local subject = "==" .. letter .. "=="
+    h.eq(find(subject, pat), 3, "dynamic class find")
+    h.eq(gsub(subject, pat, "!"), "==!==", "dynamic class gsub")
+  end
+  letters = nil
+  collectgarbage("collect")
+  for i = 1, 40 do
+    local letter = char(97 + (i % 26))
+    local pat = "[^" .. letter .. "]"
+    h.eq(find(rep(letter, 3) .. "Q", pat), 4, "collected dynamic class find")
+  end
+end
+-- The lean find entry must match the general path for non-integer, string
+-- and explicit-pattern start arguments.
+h.eq(find("a1b2", "%d", 2.9), 2, "float start falls back and converts")
+h.eq(find("a1b2", "%d", "2"), 2, "string start falls back and converts")
+h.eq(find("a1b2", "%d", nil, false), 2, "nil start with explicit pattern mode")
+h.eq(find("a1b2", "%d", 2, false), 2, "pattern mode keeps start handling")
+
 -- Replacement callbacks can run arbitrary patterns. Churning more classes
 -- than the cache holds must not let the active descriptor be swapped out
 -- under the loop.
