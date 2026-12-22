@@ -382,29 +382,37 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
   ** Leading zeros (octal/hex/binary/C forms), signs, dots, exponents,
   ** whitespace, suffixes and embedded NULs all fall through to the general
   ** scanner, which preserves their exact format and error semantics.
+  ** Consume two decimal digits per iteration to shorten the serial multiply
+  ** chain for short keys/values while keeping byte loads.
   */
   if (LJ_LIKELY(len != 0 && len <= 9)) {
     uint32_t c = (uint32_t)(*p - '1');
     if (LJ_LIKELY(c < 9)) {
       const uint8_t *q = p + 1;
       uint32_t x = c + 1;
-      while (q < pe) {
+      while (q + 1 < pe) {
+	uint32_t d1 = (uint32_t)(q[0] - '0');
+	uint32_t d2 = (uint32_t)(q[1] - '0');
+	if (LJ_UNLIKELY(d1 > 9 || d2 > 9)) goto scan_fallback;
+	x = x * 100u + d1 * 10u + d2;
+	q += 2;
+      }
+      if (q < pe) {
 	uint32_t d = (uint32_t)(*q - '0');
-	if (LJ_UNLIKELY(d >= 10)) break;
-	x = x * 10 + d;
+	if (LJ_UNLIKELY(d >= 10)) goto scan_fallback;
+	x = x * 10u + d;
 	q++;
       }
-      if (q == pe) {
-	if (opt & STRSCAN_OPT_TONUM) {
-	  o->n = (double)x;
-	  return STRSCAN_NUM;
-	} else {
-	  o->i = (int32_t)x;
-	  return STRSCAN_INT;
-	}
+      if (opt & STRSCAN_OPT_TONUM) {
+	o->n = (double)x;
+	return STRSCAN_NUM;
+      } else {
+	o->i = (int32_t)x;
+	return STRSCAN_INT;
       }
     }
   }
+scan_fallback:
 
   /* Remove leading space, parse sign and non-numbers. */
   if (LJ_UNLIKELY(!lj_char_isdigit(*p))) {
