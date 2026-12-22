@@ -22959,3 +22959,225 @@ The 103-row table (ours, upstream, delta, spreads and pinned checksums):
 | table/reuse | 13.727 | 13.770 | -0.3% | 4.6% | 4.4% | 14403600000 |
 | unpack/spread | 16.208 | 15.999 | +1.3% | 0.4% | 5.0% | 1500057000000 |
 | unpack/window | 13.324 | 13.312 | +0.1% | 0.2% | 5.0% | 2941096200000 |
+
+
+## Phase 104: dedicated class-run `string.gmatch` iterator leaf (2026-12-22)
+
+Task (`TASKS.md`) asks for a dedicated class-run `string.gmatch()` iterator
+leaf for single-class `+` patterns (`%a+`, `%S+`, `[^,]+`, ...). The cached
+`STR_CLASS_KIND` classifier (`lj_str_class_kind(p) == 2`) already proves the
+pattern is one class followed by `+`, with no captures, anchors, empty-match
+capability, special `%b`/`%f`/`%digit` forms or tails. `src/lj_obj.h`,
+`src/lj_gc.c` and `src/lib_string.c` add a 32-slot `GPatSlot` cache in
+`global_State` keyed by the interned pattern `GCstr *` and holding the
+resolved `PClassSlot *` descriptor plus its install tag; it is cleared in
+`gc_ppfx_clear()` at the start of every GC string sweep (before strings can be
+recycled) and in `pclass_gen_wrap()` on class-generation wrap. On each yield
+`string_gmatch_class_aux()` validates the cached pattern pointer and
+descriptor install tag (re-resolving if the class slot was evicted or
+wrapped), finds the next matching byte with `bclass_scan_find()`, scans the
+maximal run with `bclass_scan_run()`, updates the iterator position, performs
+the same stack check and `lj_gc_check()` before `lj_str_new()`, and returns
+the matched string. Long bracket classes have no compiled descriptor
+(`gpat_load()` stores `NULL`) and use the exact scalar `matchbracketclass()`
+search/run fallback; captures, anchors, malformed and empty-match-capable
+patterns stay on `string_gmatch_aux()`. `string_gmatch()` dispatches on
+`lj_str_class_kind(p) == 2`, and `src/lj_record.c` adds the new
+`FF_string_gmatch_class_aux` FFID to `rec_call_specialize()` along the
+existing `gmatch_aux` case.
+
+`test/regression/tests/test_pattern_gmatch_class_leaf.lua` adds 828
+assertions covering every class form and byte 0..255 matrix, long bracket
+classes and NUL bytes, general-path patterns (captures, anchors, empty
+matches, malformed patterns), class-cache eviction revalidation, GC pattern
+recycling, argument coercion and JIT/interpreter parity and tracing; all
+assertions also pass on clean base `a7c2863`. A 2,334-case fuzz comparison
+against the general path matches digest `528653843` on both builds.
+
+### Targeted macro A/B (clean HEAD `a7c2863` vs final)
+
+Each cell is the median of eleven interleaved pinned runs under
+`setarch x86_64 -R taskset -c 2` on
+`/tmp/opencode/p104/{base,cand}/luajit` over
+`/tmp/opencode/p104/macros/gmatch_class.lua` (`class_field` `[^,]+`,
+`class_space` `%S+`, `class_alpha` `%a+`, `class_digit` `%d+`,
+`class_alnum` `%w+`), with all outputs matching checksum per workload:
+
+| workload | base ms | cand ms | delta | base/cand spread |
+| --- | ---: | ---: | ---: | ---: |
+| fields `[^,]+` (`class_field`) | 84.339 | 56.659 | **-32.82%** | 2.6%/2.9% |
+| spaces `%S+` (`class_space`) | 53.333 | 31.074 | **-41.74%** | 2.3%/0.7% |
+| letters `%a+` (`class_alpha`) | 36.027 | 24.109 | **-33.08%** | 1.1%/0.6% |
+| digits `%d+` (`class_digit`) | 14.817 | 11.231 | **-24.20%** | 5.6%/2.6% |
+| alnum `%w+` (`class_alnum`) | 53.213 | 31.077 | **-41.60%** | 1.5%/1.9% |
+
+### Full-suite same-runner A/B (clean HEAD `a7c2863` vs final)
+
+Eight interleaved full-suite reports (`bench/run_bench.sh`, `RUNS=5`, all 24
+files / 103 benchmarks, `setarch x86_64 -R taskset -c 2`, alternating build
+order, `/tmp/opencode/p104/full2/`) compare the base and candidate builds.
+All 103 checksums match in every report; every report records 324 traces / 1
+abort on both builds, with all 24 per-file `-jv` rows identical between base
+and candidate (the single retried `algorithms.lua` `guard would always fail`
+abort from `builtin:sort_lua` is recorded identically by both). Median-of-eight
+round geometric mean is **+0.128%** (rounds -0.220%, -0.048%, +0.019%,
++0.077%, +0.178%, +0.300%, +1.334%, +1.506%), median-of-eight round totals
++0.106% (round totals -0.300%, -0.065%, -0.020%, +0.036%, +0.175%, +0.247%,
++1.514%, +1.675%; 1220.710 -> 1220.994 ms); median-of-per-row-medians
+geometric mean +0.039% and totals +0.023%. Median absolute delta is 0.121%,
+94/103 within ±1%, 100/103 within ±2% (47/103 rows faster). Target rows:
+`pattern/gmatch` 5.926 -> 5.912 ms (-0.23%), `pattern/gsub` 4.975 -> 4.961 ms
+(-0.28%), `pattern/match` 4.255 -> 4.276 ms (+0.49%), `string/find`
+10.114 -> 10.137 ms (+0.23%). The suite's `pattern/gmatch` benchmark uses
+captured patterns, so it stays on the general iterator path; the targeted
+unadorned class-run macros show the leaf gain.
+
+### Deterministic checks and regression tests
+
+`/tmp/opencode/p104/det_gmatch_bound.lua` prints the same `46080` and `9` on
+both builds; both record 15 traces / 0 aborts under `-jv`, with the candidate
+tracing `string.gmatch_class_aux` in place of `string.gmatch_aux`, and both
+produce identical 127-line normalized `-jdump=i` dumps after masking `0x`
+addresses, `@N` addresses and slot indices. The deterministic GC/allocator
+probe `/tmp/opencode/p104/det_gmatch_gc.lua` prints `6240000` on both builds
+with post-GC `collectgarbage("count")` of 125.3 KB (base) vs 126.1 KB
+(candidate; the 0.8 KB delta is the 32-entry `GPatSlot` cache). The new
+`test_pattern_gmatch_class_leaf.lua` passes 828 assertions; `./check.sh`
+exits 0 with 114 regression files and the external corpus at 504/508 allowed
+known failures (gate OK).
+
+## Upstream comparison, phase 104 refresh (2026-12-22)
+
+Phase-104 refresh of the tree after the dedicated class-run `string.gmatch`
+iterator leaf. Pristine upstream `b82d612` was cloned and built with plain
+`make`; both release builds were installed with their own `jit/` directories
+at equal-length 33-byte paths (`/tmp/opencode/p104/up/base/luajit` and
+`/tmp/opencode/p104/up/ours/luajit`). `bench/run_bench.sh <file>` (`RUNS=5`,
+all **24 benchmark files**, 103 benchmarks) ran the two builds interleaved
+file by file for each of five rounds under `setarch x86_64 -R taskset -c 2`,
+alternating build order each round (`/tmp/opencode/p104/up/reports`). Each
+cell is the median of that build's five report medians at 3-decimal
+resolution, and `spread` is the build's own max-min over the five medians as
+a percentage of its median. All 103 checksums matched in all 10 reports.
+Candidate spreads are widest for `coroutine/resume` 7.6%, `ffi/memcpy` 6.3%,
+`table/concat_bounds` 6.0%, `numeric/int_sum` 5.1%, `ffi/xof` 5.0% and
+`ffi/fill_big` 5.0%; upstream's are `refl/getmetatable` 8.7%,
+`string/format` 7.1%, `buffer/reserve` 7.0%, `ffi/memcpy` 6.5%,
+`buffer/codec` 6.2% and `strops/upper` 5.9%.
+
+### Result
+
+- All **103 benchmarks produced the same checksum** on both builds in all 10 reports.
+- Geometric mean of ours/upstream: **0.7068 (-29.32%)**.
+- Median |delta|: **1.580%**; 42/103 within ±1%, 55/103 within ±2%.
+- Total of the 103 medians: 1222.930 ms vs upstream 1552.967 ms (-21.25%).
+- Per-file `-jv` trace counts are identical for 21 of 24 benchmark files across the five paired rounds, with 21 of 24 identical in every round: `algorithms.lua` records 88 traces / 0 aborts in rounds 1-4 and 90 / 0 in round 5 on the candidate vs upstream 71 / 0 in every round, `strfast.lua` records 14 / 0 in rounds 1-3 and 5 and 13 / 0 in round 4 vs upstream 13 / 0 in every round, and `raw.lua` records 13 / 0 in rounds 1-3 and 5 and 12 / 0 in round 4 vs upstream 13 / 0 in every round; `buffer.lua` records 21 traces on both in every round with 0 candidate aborts and one upstream `error thrown or hook called during recording at buffer.lua:108` abort in round 5. Over five rounds upstream records 1515 traces / 1 abort and the candidate 1605 traces / 0 aborts.
+- Paired-report geometric means are -29.456%, -29.114%, -29.242%, -29.457%, -28.945%; paired totals are -21.312%, -21.152%, -21.140%, -21.474%, -20.854%.
+
+The 103-row table (ours, upstream, delta, spreads and pinned checksums):
+
+| name | ours | up | delta | ospread | uspread | checksum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| algorithms/comparator_sort | 1.628 | 12.427 | -86.9% | 3.1% | 3.0% | 963484782 |
+| algorithms/fib | 16.494 | 16.335 | +1.0% | 2.2% | 2.3% | 25000000 |
+| algorithms/matmul | 7.085 | 7.334 | -3.4% | 3.5% | 4.2% | 5212 |
+| algorithms/quicksort | 11.984 | 11.998 | -0.1% | 4.2% | 3.4% | 106426113807872 |
+| algorithms/search | 19.063 | 19.043 | +0.1% | 3.4% | 3.5% | 59994 |
+| algorithms/sieve | 21.334 | 21.150 | +0.9% | 3.3% | 3.7% | 216816 |
+| bit/hex | 9.651 | 19.297 | -50.0% | 4.5% | 4.1% | 54308910816 |
+| bit/mix | 15.838 | 15.795 | +0.3% | 4.3% | 3.9% | 343364547264 |
+| bit/shift | 7.245 | 17.449 | -58.5% | 4.0% | 3.8% | 126242226395 |
+| bit64/mix | 17.812 | 17.786 | +0.1% | 3.0% | 4.1% | 37665272586475 |
+| bit64/shift | 18.113 | 18.012 | +0.6% | 1.1% | 3.5% | 225781289535667 |
+| bit64/tohex | 10.502 | 20.955 | -49.9% | 3.3% | 4.3% | 31621301 |
+| buffer/codec | 9.725 | 17.957 | -45.8% | 2.1% | 6.2% | 2565920000 |
+| buffer/encbuf | 14.810 | 14.237 | +4.0% | 1.4% | 2.6% | 5002000000 |
+| buffer/get | 12.844 | 16.347 | -21.4% | 3.4% | 3.2% | 412000000 |
+| buffer/put | 14.971 | 15.013 | -0.3% | 4.4% | 2.9% | 26178776000 |
+| buffer/putf | 11.016 | 14.650 | -24.8% | 4.5% | 1.6% | 3608759000 |
+| buffer/ref | 21.489 | 21.273 | +1.0% | 1.3% | 3.1% | 337941120 |
+| buffer/reserve | 16.806 | 18.913 | -11.1% | 2.5% | 7.0% | 7200012000000 |
+| buffer/set | 9.819 | 16.452 | -40.3% | 3.3% | 4.2% | 285525000 |
+| buffer/skip | 17.890 | 17.953 | -0.4% | 3.8% | 2.7% | 31992000000 |
+| call/assert | 13.235 | 13.289 | -0.4% | 1.4% | 3.8% | 6480032400000 |
+| call/pcall | 10.299 | 10.255 | +0.4% | 1.0% | 1.8% | 23520016800000 |
+| call/tailcall | 8.570 | 8.709 | -1.6% | 2.9% | 2.2% | 8640007200000 |
+| call/vararg | 11.807 | 11.855 | -0.4% | 1.4% | 3.6% | 46080144000000 |
+| call/xpcall | 14.591 | 14.677 | -0.6% | 1.7% | 4.0% | 84000000 |
+| cdata/arith | 12.815 | 12.834 | -0.1% | 4.0% | 1.0% | 256467208000000 |
+| cdata/divmod | 9.444 | 18.757 | -49.7% | 4.1% | 0.9% | 23497125644211 |
+| cdata/tonumber | 17.085 | 17.069 | +0.1% | 4.1% | 0.7% | 38388128 |
+| closure/iterator | 12.972 | 12.939 | +0.3% | 4.3% | 4.0% | 17280014400000 |
+| closure/upvalue | 10.700 | 10.770 | -0.6% | 4.0% | 4.3% | 24000000 |
+| conv/tonumber | 10.381 | 20.256 | -48.8% | 4.2% | 4.6% | 450001500000 |
+| conv/tostring | 8.750 | 18.662 | -53.1% | 4.0% | 5.7% | 1688895 |
+| conv/tostring_kinds | 6.261 | 10.887 | -42.5% | 4.6% | 4.1% | 2012223 |
+| coroutine/resume | 10.036 | 11.983 | -16.2% | 7.6% | 5.7% | 80000200000 |
+| coroutine/wrap | 12.394 | 12.530 | -1.1% | 1.3% | 3.7% | 320000400000 |
+| ffi/alloc | 12.862 | 12.880 | -0.1% | 4.5% | 4.3% | 2400024000000 |
+| ffi/cast | 12.346 | 12.325 | +0.2% | 4.3% | 3.7% | 2000980000000 |
+| ffi/copy | 9.461 | 9.510 | -0.5% | 4.8% | 4.3% | 386562440 |
+| ffi/copy_big | 7.763 | 7.644 | +1.6% | 4.0% | 3.8% | 49330201 |
+| ffi/copy_str | 4.456 | 13.610 | -67.3% | 4.5% | 4.0% | 461363675 |
+| ffi/fill | 10.404 | 12.070 | -13.8% | 4.7% | 4.8% | 571492261 |
+| ffi/fill_big | 6.237 | 6.332 | -1.5% | 5.0% | 3.9% | 50799146 |
+| ffi/memcpy | 9.985 | 10.081 | -1.0% | 6.3% | 6.5% | 120 |
+| ffi/string | 7.131 | 8.585 | -16.9% | 4.5% | 3.9% | 335750000 |
+| ffi/struct_sum | 9.339 | 9.396 | -0.6% | 4.8% | 3.4% | 1200000000000 |
+| ffi/typeof | 10.739 | 10.822 | -0.8% | 4.6% | 3.0% | 54000000 |
+| ffi/xof | 10.722 | 10.679 | +0.4% | 5.0% | 3.4% | 192000000 |
+| fmt/char | 12.793 | 15.166 | -15.6% | 0.7% | 4.6% | 133997300 |
+| fmt/int | 9.962 | 16.129 | -38.2% | 0.9% | 5.0% | 4215240 |
+| fmt/str | 10.001 | 11.506 | -13.1% | 0.4% | 3.9% | 18125000 |
+| io/flush | 22.169 | 21.809 | +1.7% | 3.8% | 2.2% | 7200000 |
+| io/write | 23.675 | 23.104 | +2.5% | 4.9% | 4.3% | 28800000 |
+| iter/ipairs | 11.329 | 11.506 | -1.5% | 3.8% | 4.4% | 12500012500000 |
+| iter/next | 12.925 | 12.849 | +0.6% | 4.0% | 3.7% | 64000800000 |
+| iter/pairs | 12.410 | 12.430 | -0.2% | 4.8% | 2.2% | 400002000000 |
+| math/clamp | 9.873 | 19.094 | -48.3% | 3.6% | 3.5% | 604800000 |
+| math/ldexp | 5.319 | 16.131 | -67.0% | 4.1% | 3.9% | 920700000 |
+| math/pow | 12.146 | 12.341 | -1.6% | 3.2% | 3.8% | 104857500000 |
+| math/random | 15.458 | 15.547 | -0.6% | 1.5% | 4.3% | 2001687077 |
+| math/round | 19.086 | 18.956 | +0.7% | 3.3% | 3.9% | 96000008000000 |
+| math/sqrt | 21.378 | 21.190 | +0.9% | 4.4% | 2.6% | 5329332000 |
+| numeric/bit_mix | 16.667 | 16.754 | -0.5% | 4.7% | 3.9% | 377065184 |
+| numeric/float_mix | 10.057 | 10.066 | -0.1% | 4.6% | 3.8% | 125000011250000 |
+| numeric/int_sum | 12.551 | 12.567 | -0.1% | 5.1% | 3.8% | 400000020000000 |
+| oop/arith | 14.941 | 14.934 | +0.0% | 3.7% | 3.8% | 16800000 |
+| oop/chain | 7.994 | 7.993 | +0.0% | 4.2% | 4.4% | 60000000 |
+| oop/method | 10.128 | 10.197 | -0.7% | 3.9% | 3.9% | 46080028800000 |
+| pattern/gmatch | 5.851 | 10.840 | -46.0% | 1.0% | 4.4% | 1200000 |
+| pattern/gsub | 5.012 | 10.888 | -54.0% | 1.1% | 1.4% | 1011850 |
+| pattern/match | 4.273 | 12.023 | -64.5% | 0.7% | 1.8% | 432700 |
+| raw/access | 11.282 | 11.358 | -0.7% | 4.1% | 1.1% | 156000000 |
+| raw/equal | 11.779 | 11.274 | +4.5% | 2.3% | 0.7% | 1500000 |
+| refl/debug_getmetatable | 13.959 | 14.117 | -1.1% | 3.1% | 1.8% | 21000000 |
+| refl/getfenv | 22.506 | 22.663 | -0.7% | 2.8% | 2.8% | 10000110000000 |
+| refl/getmetatable | 14.497 | 14.205 | +2.1% | 4.6% | 8.7% | 70000000 |
+| refl/setmetatable | 13.750 | 13.649 | +0.7% | 3.4% | 2.8% | 72000042000000 |
+| refl/type | 21.169 | 21.598 | -2.0% | 1.5% | 2.0% | 12000000 |
+| strfast/byte | 18.292 | 18.869 | -3.1% | 3.6% | 1.8% | 2970000000 |
+| strfast/byte_neg | 14.508 | 14.942 | -2.9% | 4.7% | 1.9% | 2376000000 |
+| strfast/bytes | 14.847 | 15.247 | -2.6% | 4.2% | 1.2% | 2375992872 |
+| strfast/char | 13.311 | 17.418 | -23.6% | 2.8% | 2.7% | 253499944 |
+| strfast/rep | 0.735 | 20.491 | -96.4% | 4.4% | 3.0% | 20400000 |
+| strfast/rep_sep | 0.515 | 11.129 | -95.4% | 4.1% | 3.1% | 12250000 |
+| strfast/sub | 12.553 | 18.081 | -30.6% | 4.1% | 1.6% | 311999980 |
+| string/concat | 8.549 | 14.122 | -39.5% | 1.0% | 4.4% | 4735200 |
+| string/find | 10.184 | 10.245 | -0.6% | 1.2% | 4.2% | 12000000 |
+| string/format | 7.615 | 15.977 | -52.3% | 1.2% | 7.1% | 3866680 |
+| strops/lower | 7.033 | 17.899 | -60.7% | 4.1% | 4.9% | 275400000 |
+| strops/reverse | 6.457 | 16.463 | -60.8% | 4.1% | 4.1% | 232800000 |
+| strops/upper | 7.226 | 17.994 | -59.8% | 3.6% | 5.9% | 198600000 |
+| table/alloc_sum | 24.297 | 24.453 | -0.6% | 1.9% | 0.8% | 2000040000000 |
+| table/array_sum | 13.517 | 13.666 | -1.1% | 3.1% | 3.4% | 200010000000 |
+| table/concat_bounds | 6.061 | 19.266 | -68.5% | 6.0% | 3.8% | 8710800 |
+| table/concat_num | 6.246 | 24.224 | -74.2% | 2.8% | 2.7% | 8933580 |
+| table/concat_sepnum | 6.107 | 19.291 | -68.3% | 1.6% | 4.2% | 8711440 |
+| table/hash_sum | 23.112 | 27.503 | -16.0% | 2.1% | 2.4% | 800400000 |
+| table/insert_remove | 4.256 | 22.883 | -81.4% | 3.9% | 1.2% | 360018000200000 |
+| table/new | 12.051 | 12.221 | -1.4% | 4.7% | 1.7% | 200000010000000 |
+| table/new_var | 0.367 | 14.573 | -97.5% | 4.6% | 0.9% | 180000300000 |
+| table/reuse | 13.746 | 13.938 | -1.4% | 4.1% | 2.9% | 14403600000 |
+| unpack/spread | 16.196 | 16.051 | +0.9% | 0.9% | 2.9% | 1500057000000 |
+| unpack/window | 13.305 | 13.355 | -0.4% | 0.4% | 3.3% | 2941096200000 |

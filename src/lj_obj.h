@@ -746,6 +746,23 @@ typedef struct APatSlot {
   uint8_t q2;		/* Quantifier after item2 (0, '?', '*', '+'). */
 } APatSlot;
 
+/* Cache of compiled class descriptors for single-class `+' gmatch()
+** iterators. Keyed by the interned pattern string object and cleared at the
+** start of the GC string sweep before any string can be recycled. The
+** descriptor tag is revalidated on every yield, so an evicted class slot is
+** re-resolved instead of testing a stale accept map.
+*/
+#define LJ_GPAT_BITS		5
+#define LJ_GPAT_N		(1 << LJ_GPAT_BITS)
+#define LJ_GPAT_MASK		(LJ_GPAT_N - 1)
+#define lj_gpat_hash(pat)	lj_ppfx_hash(pat)
+
+typedef struct GPatSlot {
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  PClassSlot *pc;	/* Compiled class descriptor, NULL for long classes. */
+  uint32_t ptag;	/* PClassSlot install tag at resolution. */
+} GPatSlot;
+
 /* Global state, shared by all threads of a Lua universe. */
 /* Per-size-class short-string free list and bump chunk pointers. Keeping the
 ** three pointers adjacent lets the allocator address one class with a single
@@ -797,6 +814,7 @@ typedef struct global_State {
   uint8_t pclass_rr;		/* Round-robin victim once full. */
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
   APatSlot apat[LJ_APAT_N];  /* Parsed anchored pattern leaves. */
+  GPatSlot gpat[LJ_GPAT_N];  /* gmatch single-class descriptor cache. */
   StrHitSlot strhit[LJ_STRHIT_N];  /* Packed intern hit cache. */
 } global_State;
 

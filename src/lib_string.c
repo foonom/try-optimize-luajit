@@ -429,6 +429,7 @@ static LJ_NOINLINE uint32_t pclass_gen_wrap(global_State *g)
   for (k = 0; k < LJ_PCLASS_N; k++) g->pclass[k].tag = 0;
   for (k = 0; k < LJ_PPFX_N; k++) g->ppfx[k].pat = NULL;
   for (k = 0; k < LJ_APAT_N; k++) g->apat[k].pat = NULL;
+  for (k = 0; k < LJ_GPAT_N; k++) g->gpat[k].pat = NULL;
   g->pclass_gen = 1;
   return 1;
 }
@@ -2323,6 +2324,72 @@ LJLIB_CF(string_match)
   return str_find_aux(L, 0);
 }
 
+/* Resolve the compiled leading class descriptor for a kind-2 pattern
+** (`class+') into the pattern-keyed GPatSlot cache. A long bracket class
+** stores a NULL descriptor and the iterator uses the scalar byte test.
+*/
+static LJ_NOINLINE void gpat_load(lua_State *L, GCstr *pat, GPatSlot *gs)
+{
+  PClassSlot *pc = bclass_lookup_leaf(L, strdata(pat), pat->len - 1);
+  gs->pat = pat;
+  gs->pc = pc;
+  gs->ptag = pc != NULL ? pc->tag : 0;
+}
+
+/* Lean iterator leaf for single-class `+' patterns (`%a+', `[^,]+', ...).
+** The pattern classifier already rejected captures, anchors, empty matches
+** and tails, so each yield is one search for the next matching byte and one
+** maximal run scan through the cached accept map. No MatchState,
+** pattern_prefix(), pattern_find_start() or max_expand() runs per yield.
+*/
+LJLIB_NOREG LJLIB_CF(string_gmatch_class_aux)
+{
+  GCstr *pat = strV(lj_lib_upvalue(L, 2));
+  GCstr *str = strV(lj_lib_upvalue(L, 1));
+  TValue *tvpos = lj_lib_upvalue(L, 3);
+  const char *p = strdata(pat);
+  MSize plen = pat->len;
+  const char *src = strdata(str);
+  const char *end = src + str->len;
+  const char *s = src + tvpos->u32.lo;
+  global_State *g = G(L);
+  GPatSlot *gs = &g->gpat[lj_gpat_hash(pat) & LJ_GPAT_MASK];
+  PClassSlot *pc;
+  const char *q, *e;
+  if (LJ_UNLIKELY(gs->pat != pat))
+    gpat_load(L, pat, gs);
+  pc = gs->pc;
+  if (LJ_UNLIKELY(pc != NULL && pc->tag != gs->ptag)) {
+    pc = bclass_lookup_leaf(L, p, plen - 1);
+    gs->pc = pc;
+    gs->ptag = pc != NULL ? pc->tag : 0;
+  }
+  if (LJ_LIKELY(pc != NULL)) {
+    q = bclass_scan_find(pc, s, end);
+    if (LJ_UNLIKELY(q == NULL))
+      return 0;  /* No further match. */
+    e = q + bclass_scan_run(pc, q, end);
+  } else {
+    const char *ec = p + plen - 2;  /* At the closing ']'. */
+    q = s;
+    while (q < end && !matchbracketclass(uchar(*q), p, ec))
+      q++;
+    if (q >= end)
+      return 0;
+    e = q + 1;
+    while (e < end && matchbracketclass(uchar(*e), p, ec))
+      e++;
+  }
+  tvpos->u32.lo = (uint32_t)(e - src);
+  if (LJ_UNLIKELY((L->top - L->base + 1) > LUAI_MAXCSTACK ||
+      (mref(L->maxstack, TValue) - L->top) <= 1))
+    luaL_checkstack(L, 1, "too many captures");
+  lj_gc_check(L);
+  setstrV(L, L->top, lj_str_new(L, q, (size_t)(e - q)));
+  L->top++;
+  return 1;
+}
+
 LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
 {
   GCstr *pat = strV(lj_lib_upvalue(L, 2));
@@ -2357,11 +2424,16 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
 
 LJLIB_CF(string_gmatch)
 {
+  GCstr *p;
   lj_lib_checkstr(L, 1);
-  lj_lib_checkstr(L, 2);
+  p = lj_lib_checkstr(L, 2);
   L->top = L->base+3;
   (L->top-1)->u64 = 0;
-  lj_lib_pushcc(L, lj_cf_string_gmatch_aux, FF_string_gmatch_aux, 3);
+  if (lj_str_class_kind(p) == 2)
+    lj_lib_pushcc(L, lj_cf_string_gmatch_class_aux,
+		  FF_string_gmatch_class_aux, 3);
+  else
+    lj_lib_pushcc(L, lj_cf_string_gmatch_aux, FF_string_gmatch_aux, 3);
   return 1;
 }
 
