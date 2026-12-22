@@ -10,9 +10,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Phase 96: content-deduplicated compiled pattern-class cache (`9b9d0e8`)
 - [x] Phase 97: specialized all-string default `table.sort` path (`9c67337`)
 - [x] Phase 98: fast-path stock buffer userdata finalization (`357d709`)
+- [x] Phase 99: direct dense-integer array growth in `lj_tab_setinth()`/`lj_tab_newkey()` (`184dd34`)
 
 ## Queue
-- [ ] Direct dense-integer array-growth path in `lj_tab_setinth()`/`lj_tab_set()` (`src/lj_tab.c`): when appending sequential integer keys to a table whose hash part is empty, grow the array part without a full `rehashtab()`/`lj_tab_resize()` count-and-reinsert at each growth step, keeping `bestasize()` shape/sizing and the sparse/hash fallbacks. Target: callbacks macro 2.0M `rehashtab` calls (20/round, 13.3% gprof); tables macro 3.19M `lj_tab_resize` calls (4.35%).
+- (empty)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
