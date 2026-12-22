@@ -10,9 +10,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Phase 101: lean string/base-metatable `__index` lookup (`c817332`)
 - [x] Phase 102: word-wise dense-growth scan and nil fill (`9e1f92c`)
 - [x] Phase 103: lean anchored tokenizer pattern leaf (`4ca36a3`)
+- [x] Phase 104: dedicated class-run `string.gmatch` iterator leaf (`60b3b56`)
 
 ## Queue
-- [ ] **Dedicated class-run `string.gmatch` iterator leaf** (`src/lib_string.c` `string_gmatch`/`gmatch_aux`, `src/lj_str.c`): route single-class `+` patterns (`[%a]+`, `%S+`) to a lean iterator that reuses the compiled class descriptor and scans the next maximal run without per-yield `MatchState` re-init, `pattern_prefix`, `pattern_find_start` or `max_expand`; keep captures, anchors and empty matches on the current path. Evidence: text macro `string_gmatch_aux` 11.16% self (28.8M calls), `match` 11.59% (115.2M), `bclass_expand` 3.43% + `bclass_find_start` 3.00% + `max_expand` 3.00%.
+- (none)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
