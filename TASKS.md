@@ -19,7 +19,11 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph83: lean GC sweep/mark traversal + regression (`35547a2`)
 
 ## Queue
-_No queued tasks; add the next `src/`-only optimization here._
+- [ ] Task 1 (`src/lib_string.c`): add a lean single-compiled-class pattern leaf for `string.find`/`gsub` (`[...]`/`%class` with no captures, quantifiers or anchor) that scans through the cached `PClassSlot`/`bclass_find_start()` without building `MatchState` or recursing through `match()`; measure JSON/text macros, `string/find`, `pattern/*` and full-suite A/B, with deterministic fuzz + regression test.
+- [ ] Task 2 (`src/lib_string.c`): replace byte-at-a-time compiled-class run scans in `bclass_find_start()`, `bclass_expand()`, `bclass_min_expand()` and `bclass_max_expand()` with word-wise/SWAR prefiltered chunks and exact scalar fallback for `%d`/`%a`/`%w`/accept-map classes; measure text/JSON macros + `pattern/*`, checksums and a full byte/class matrix regression.
+- [ ] Task 3 (`src/lib_string.c`): shrink the recursive `match()` hot frame by moving capture/balance/frontier/backref and rare quantifier dispatch out of line or reducing saved registers/spills around the literal-run/class-expansion loop; keep phase-79 tails; measure text/pattern macros and suite A/B with deterministic fuzz + `-jv`/`-jdump`.
+- [ ] Task 4 (`src/lj_str.c`): pack a compact length/signature tag with the direct-mapped `strhit` slot (or a parallel tag array) so stale/colliding slots reject before dereferencing the old `GCstr`, preserving the 8192-slot 13-bit layout, hashes, `sid` and recycle invalidation; avoid the rejected keyed/4-way/size cache variants; measure tables/alloc/JSON macros + suite.
+- [ ] Task 5 (`src/lj_strfmt.c`, `src/lj_buf.c`): reduce C-call and setup overhead in the trace concat/format integer path by sharing an inline digit writer between `lj_strfmt_putint()`/`wint()` and tightening `lj_buf_putchar()`/`putstr()`/`tostr()` checks without changing formatting bytes; measure tables/alloc macros, `fmt/int`, `string/format`, suite A/B and formatting regression.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).

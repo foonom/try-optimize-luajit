@@ -1,37 +1,42 @@
 # Showcase
 
 **TL;DR:** measured against pristine upstream LuaJIT `b82d612` on this host,
-this tree is **0.7184 geometric mean (-28.16%)** over **103 benchmarks** in
-**24 benchmark files**, with all 103 checksums identical and no `-jv` abort
-recorded on either build in any of the 10 reports. The gain is real but
+this tree is **0.7193 geometric mean (-28.07%)** over **103 benchmarks** in
+**24 benchmark files**, with all 103 checksums identical and per-file `-jv`
+trace counts identical: 303 traces per report and 1515 over five rounds on
+both builds. Our build recorded no abort in any of its five reports; base
+round 1 recorded one retried `buffer.lua` finalizer-race abort (the other four
+base reports had zero). The gain is real but
 concentrated: it comes from string creation/formatting/transforms, pattern
 matching, dead-allocation elimination, integer modulo lowering, `table.sort`,
 `table.insert`/`remove` length lookups, dense-array `table.concat`,
 small-table allocation/free/dup, and GC/allocator work, not from a uniformly
-faster interpreter. Median |delta| is **3.329%** with **21/103** rows within
-±1% and **37/103** within ±2% (85/103 rows faster); the full method and
+faster interpreter. Median |delta| is **1.958%** with **38/103** rows within
+±1% and **52/103** within ±2% (72/103 rows faster); the full method and
 103-row table are in `BENCH_LOG.md`.
 The one large regression found by an earlier comparison (`buffer/putf`,
-+45.9%) is fixed: it now runs 15.0% faster than upstream (19.580 vs 23.041 ms,
-6.8%/8.5% spreads). The `iter/next` locality regression of the phase-47
-string pool (+15.9%) was fixed by phase 52; the current refresh reads +3.1%
-(17.953 vs 17.419 ms, 5.7%/6.4% spreads), within refresh drift. The largest
-current positive row is `raw/equal` at +6.0% (18.274 vs 17.243 ms,
-7.3%/3.8% spreads), followed by `iter/next` +3.1%, `table/new` +1.5%
-(17.493 vs 17.235 ms, 9.3%/8.7% spreads), `iter/pairs` +1.4%,
-`iter/ipairs` +1.4%, `unpack/spread` +1.1%, `buffer/encbuf` +1.1%,
-`table/alloc_sum` +0.7%, `ffi/struct_sum` +0.7%, `table/array_sum` +0.6% and
-`io/flush` +0.5%; the remaining positive rows are <=0.2%. The memory-copy
-canary `ffi/memcpy` now reads -1.6% (19.731 vs 20.062 ms, 4.1%/18.8% spreads),
-and `ffi/fill_big` reads -10.3% (15.168 vs 16.916 ms, 3.8%/10.4% spreads).
-Phase 80's word-wise `string.lower`/`upper`/`reverse` transforms cut
-`strops/lower`, `strops/upper` and `strops/reverse` by **53.3%**, **55.0%**
-and **55.1%** versus upstream in the phase-83 refresh (11.006 vs 23.546,
-10.804 vs 24.030 and 10.188 vs 22.711 ms), and its full-suite same-runner A/B
-reads -1.991% geometric mean. Phase 81 specialized the intern hit/miss paths
-and restored the direct GC rescue check (a state precheck measured ~6% slower
-on `string.char`); its full-suite same-runner A/B reads **-0.206% geometric
-mean / -0.201% totals**, with `buffer/set` -12.66%, `string/concat` -10.46%,
++45.9%) is fixed: it now runs 13.5% faster than upstream (14.012 vs 16.201 ms,
+2.8%/1.5% spreads). The `iter/next` locality regression of the phase-47
+string pool (+15.9%) was fixed by phase 52; the current refresh reads +0.6%
+(14.193 vs 14.113 ms, 0.9%/2.1% spreads), within refresh drift. The largest
+current positive row is `raw/equal` at +6.2% (13.199 vs 12.431 ms,
+4.4%/2.5% spreads), followed by `buffer/encbuf` +5.7% (16.578 vs 15.689 ms,
+4.5%/3.4%), `algorithms/matmul` +3.8%, `ffi/copy_big` +3.1%,
+`algorithms/search` +3.0%, `refl/getmetatable` +2.7%, `io/write` +2.0%,
+`bit/mix` +1.3%, `oop/chain` +1.2%, `algorithms/quicksort` +1.2%,
+`unpack/spread` +1.2%, `ffi/memcpy` +1.2%, `unpack/window` +1.1%,
+`oop/method` +1.0%, `bit64/mix` +1.0% and `algorithms/sieve` +1.0%; the
+remaining positive rows are <=0.9%. The memory-copy canary `ffi/memcpy` reads
++1.2% (11.115 vs 10.985 ms, 3.0%/2.2% spreads), and `ffi/fill_big` reads
+-8.4% (6.462 vs 7.052 ms, 2.7%/2.8% spreads). Phase 80's word-wise
+`string.lower`/`upper`/`reverse` transforms cut `strops/lower`,
+`strops/upper` and `strops/reverse` by **60.1%**, **60.4%** and **60.3%**
+versus upstream in the phase-84 refresh (7.753 vs 19.414, 7.720 vs 19.478 and
+7.070 vs 17.826 ms), and its full-suite same-runner A/B reads -1.991%
+geometric mean. Phase 81 specialized the intern hit/miss paths and restored
+the direct GC rescue check (a state precheck measured ~6% slower on
+`string.char`); its full-suite same-runner A/B reads **-0.206% geometric mean
+/ -0.201% totals**, with `buffer/set` -12.66%, `string/concat` -10.46%,
 `buffer/get` -9.48% and `table/hash_sum` -7.35%. Phase 82 colocates
 small-table array and hash nodes in one block with lean free/dup paths; its
 full-suite A/B is neutral (+0.208% geomean / +0.072% totals) while targeted
@@ -42,14 +47,20 @@ pointer-increment strong-table walks and early hot prefetch of the next
 object/string node; its eight GC-focused macro workloads read **-3.869%
 paired-median geometric mean** (all faster, -0.59%..-5.74%), while the
 full-suite same-runner A/B is neutral (-0.074% geomean / -0.017% totals, all
-checksums and per-file `-jv` counts identical).
+checksums and per-file `-jv` counts identical). The phase-84 discovery turn
+profiled four deterministic macros and the full suite (no `src/` edit):
+`match()`/`bclass_find_start()` still dominate tokenizing, `str_find_aux()`
+dominates JSON scans, and `lj_str_new()` plus the integer/buffer concat path
+dominate table/alloc churn. Five concrete `src/`-only optimization tasks are
+queued in `TASKS.md` for the next phase.
 
 Read the headline as a whole-tree number, not as per-phase attribution: two
 refreshes of the *same* upstream source differ by a median of 7% per row, with
 a few layout-sensitive rows moving 2-2.3x, so the step from the phase-54
 refresh's 0.7912 (-20.88%) to phase 55's 0.7772 (-22.28%) is mostly that
 refresh-to-refresh drift and not any single phase's change; the latest
-phase-83 refresh reads 0.7184 (-28.16%), after phase 82's 0.7291 (-27.09%),
+phase-84 discovery refresh reads 0.7193 (-28.07%), after phase-83's
+0.7184 (-28.16%), phase 82's 0.7291 (-27.09%),
 phase 81's 0.7082 (-29.18%), phase 80's 0.7333 (-26.67%),
 the phase-79 refresh's 0.7458
 (-25.42%), the phase-78 refresh's
@@ -74,8 +85,8 @@ Phase 47 (inline short-string payload copies) was a further incremental
 phase-46 build; it is reported below as an incremental row and is not part of
 the
 headline figure, which is a direct upstream run after phase 83 (the
-phase-83 refresh; phases 58-83 have separate incremental A/Bs reported
-below).
+phase-84 discovery refresh; phases 58-83 have separate incremental A/Bs
+reported below).
 
 Phase 48 (adaptive short-string pool budget, peak-aware intern-table shrink)
 is **-13.6% on the macro JSON/inspect workload** (median of 30 interleaved
@@ -730,6 +741,21 @@ sweeps, and `./check.sh` exits 0 with 94 regression files. The phase-83
 upstream refresh reads **0.7184 (-28.16%)** with trace counts identical on
 all 24 files (303 traces per report / 1515 per build, 0 aborts).
 
+Phase 84 is a discovery turn (no `src/` changes): four deterministic macros
+(`json`, `text`, `tables`, `alloc`; identical checksums on both builds) and a
+full-suite pass were profiled with `perf record -e cpu-clock` on unstripped
+debug builds. The profiles put `match()` at 43.2% of text, `bclass_find_start`
+at 10.5% text / 3.9% JSON, `str_find_aux` at 6.7% JSON, `lj_str_new` at 41.2%
+tables / 42.6% alloc / 8.1% JSON, and the integer/buffer concat helpers at
+about 15% of tables. Five concrete `src/`-only tasks were queued in
+`TASKS.md` from those samples (single-class `find`/`gsub` leaf, word-wise
+class run scans, smaller `match()` frame, tagged intern hit-cache slots, and
+leaner integer/buffer write paths). The refreshed direct upstream comparison
+reads **0.7193 (-28.07%)** with all 103 checksums identical and trace counts
+identical on all 24 files (303 traces per report / 1515 per build; our build
+had 0 aborts in its five reports, base round 1 had one retried `buffer.lua`
+finalizer-race abort and the other four base reports had 0).
+
 Earlier revisions of this file said the opposite: that this repository does not contain a faster LuaJIT,
 which was correct at the time. `src/` was
 byte-identical to upstream and the only deltas were measurement artifacts.
@@ -742,25 +768,27 @@ methodology and its lessons, and the numbers are new.
 | --- | ---: |
 | Benchmarks compared | 103 |
 | Checksums identical | 103/103 |
-| Geometric mean (ours / upstream) | 0.7184 (-28.16%) |
-| Median absolute delta | 3.329% |
-| Within ±1% | 21/103 |
-| Within ±2% | 37/103 |
+| Geometric mean (ours / upstream) | 0.7193 (-28.07%) |
+| Median absolute delta | 1.958% |
+| Within ±1% | 38/103 |
+| Within ±2% | 52/103 |
 | `-jv` trace counts identical | all 24 files (303 traces per report; 1515 per build over five rounds) |
-| `-jv` aborts | none for either build in any of the 10 reports |
+| `-jv` aborts | ours: none in its five reports; upstream: one retried `buffer.lua` finalizer-race abort in round 1 (zero in rounds 2-5) |
 
 The full 103-row table, the method and the raw reports are in `BENCH_LOG.md`
-("Upstream comparison, phase 83 refresh (2026-12-22)").
+("Upstream comparison, post-phase-83 discovery refresh (2026-12-22)").
 Pristine `b82d612` was cloned and built with plain `make`; both release builds
-were installed at equal-length 34-byte paths (`/tmp/opencode/p83/upab/base/luajit`
-and `/tmp/opencode/p83/upab/cand/luajit`, 34 bytes each) with their own `jit/`
+were installed at equal-length 34-byte paths (`/tmp/opencode/p84/upab/base/luajit`
+and `/tmp/opencode/p84/upab/cand/luajit`, 34 bytes each) with their own `jit/`
 directories, and `bench/run_bench.sh` (`RUNS=5`, all 24 files) ran five
 interleaved rounds per build under `setarch x86_64 -R taskset -c 2`. Each
 cell is the median of that build's five report medians, and the spread
 columns in the log are its own max-min as a percentage of its median, so a
 row that moves with process layout cannot masquerade as a win. All 103
-checksums matched in all 10 reports and neither build recorded an abort.
-Totals are 1898 vs 2372 ms (compared with 1778 vs 2191 ms in the phase-82
+checksums matched in all 10 reports; our build recorded no abort and the
+upstream round-1 `buffer.lua` finalizer-race abort was retried, leaving every
+per-file trace count identical. Totals are 1357 vs 1711 ms (compared with
+1898 vs 2372 ms in the phase-83 refresh, 1778 vs 2191 ms in the phase-82
 refresh, 1836 vs 2396 ms in the phase-81
 refresh, 1786 vs 2187 ms in the phase-80
 refresh, 1316 vs 1609 ms in the phase-79
@@ -769,30 +797,29 @@ refresh, 1340 vs 1647 ms in the post-phase-77
 discovery refresh, 1611 vs 2020 ms in the phase-77 refresh, 1262 vs 1545 ms in
 the phase-76 refresh, 2270 vs 2741 ms in the phase-75 refresh, 1815 vs 2184 ms
 in the phase-74 refresh, 1261 vs 1543 ms at phase 72 and 1814 vs 2187 ms in
-the post-phase-72 discovery refresh). Host spreads were wider this time: the
-widest our spreads are `refl/getmetatable` 16.8%, `strfast/sub` 14.5%,
-`strfast/rep_sep` 13.2%, `strops/upper` 13.1%, `table/concat_sepnum` 12.8%,
-`strops/reverse` 12.2%, `strfast/rep` 12.1%, `string/find` 11.8%,
-`strops/lower` 11.8% and `string/concat` 11.3%; upstream `ffi/memcpy` 18.8%,
-`buffer/codec` 15.2%, `bit/shift` 13.5%, `bit/mix` 13.4%, `string/find` 13.1%,
-`strops/reverse` 13.1%, `call/tailcall` 12.6%, `ffi/xof` 12.2%, `bit/hex`
-12.2% and `buffer/get` 11.7%, with medians over the five rounds. The
-equal-length path choice controls the known `ffi/memcpy` JIT-layout flip: at
-four-character paths the phase-64 comparison read +39.1% on our build, the
-phase-77 refresh read -1.1%, the phase-78 refresh read +36.6%, the phase-79
-refresh read +21.5%, the phase-80 refresh read +40.3%, the phase-81 and
-phase-82 refreshes each read -0.4% (18.837 vs 18.911 and 18.157 vs 18.234 ms),
-and the phase-83 refresh reads -1.6% (19.731 vs 20.062 ms, 4.1%/18.8%
-spreads). The `ffi/fill_big` canary reads 15.168 vs 16.916 ms (-10.3%,
-3.8%/10.4% spreads). Per-file trace counts match for all 24 benchmark files:
-303 traces per report and 1515 traces over five rounds on both builds, with no
-abort in any report; every checksum agrees.
+the post-phase-72 discovery refresh). Host spreads were narrower this time:
+the widest our spreads are `strfast/sub` 14.5%, `strfast/rep_sep` 13.2%,
+`strops/upper` 13.1%, `table/concat_sepnum` 12.8%, `strops/reverse` 12.2%,
+`strfast/rep` 12.1%, `strops/lower` and `string/find` 11.8% and
+`refl/getmetatable`/`table/concat_bounds` 9.2%; upstream
+`algorithms/matmul` 6.7%, `table/concat_sepnum` 3.7%, `buffer/codec` 3.4%,
+`strops/reverse` 2.9%, `algorithms/search` 2.8%, `ffi/memcpy` 2.2% and
+`bit/mix` 2.1%, with medians over the five rounds. The equal-length path
+choice controls the known `ffi/memcpy` JIT-layout flip: at four-character
+paths the phase-64 comparison read +39.1% on our build, the phase-77 refresh
+read -1.1%, the phase-78 refresh read +36.6%, the phase-79 refresh read
++21.5%, the phase-80 refresh read +40.3%, the phase-81 and phase-82 refreshes
+each read -0.4%, the phase-83 refresh read -1.6% and the phase-84 discovery
+refresh reads +1.2% (11.115 vs 10.985 ms, 3.0%/2.2% spreads). The
+`ffi/fill_big` canary reads 6.462 vs 7.052 ms (-8.4%, 2.7%/2.8% spreads).
+Per-file trace counts match for all 24 benchmark files: 303 traces per report
+and 1515 traces over five rounds on both builds, with every checksum agreeing.
 
 Per-optimization contributions. Percentages in the first block are this
-`HEAD`'s row medians from the latest phase-83 refresh, so they are cumulative
-versus upstream, and the change column names the change that produced most
-of that gap; the phase-47-83 rows are incremental A/B measurements against
-the pre-change build named in the log.
+`HEAD`'s row medians from the latest phase-84 discovery refresh, so they are
+cumulative versus upstream, and the change column names the change that
+produced most of that gap; the phase-47-83 rows are incremental A/B
+measurements against the pre-change build named in the log.
 
 | Change | Benchmark | Delta |
 | --- | --- | ---: |
