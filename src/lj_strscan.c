@@ -378,6 +378,34 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
   int32_t neg = 0;
   const uint8_t *pe = p + len;
 
+  /* Fast path for plain short unsigned decimal integers (1..9 digits).
+  ** Leading zeros (octal/hex/binary/C forms), signs, dots, exponents,
+  ** whitespace, suffixes and embedded NULs all fall through to the general
+  ** scanner, which preserves their exact format and error semantics.
+  */
+  if (LJ_LIKELY(len != 0 && len <= 9)) {
+    uint32_t c = (uint32_t)(*p - '1');
+    if (LJ_LIKELY(c < 9)) {
+      const uint8_t *q = p + 1;
+      uint32_t x = c + 1;
+      while (q < pe) {
+	uint32_t d = (uint32_t)(*q - '0');
+	if (LJ_UNLIKELY(d >= 10)) break;
+	x = x * 10 + d;
+	q++;
+      }
+      if (q == pe) {
+	if (opt & STRSCAN_OPT_TONUM) {
+	  o->n = (double)x;
+	  return STRSCAN_NUM;
+	} else {
+	  o->i = (int32_t)x;
+	  return STRSCAN_INT;
+	}
+      }
+    }
+  }
+
   /* Remove leading space, parse sign and non-numbers. */
   if (LJ_UNLIKELY(!lj_char_isdigit(*p))) {
     while (lj_char_isspace(*p)) p++;
