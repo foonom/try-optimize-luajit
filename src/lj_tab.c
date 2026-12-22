@@ -467,7 +467,7 @@ static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
   return na;
 }
 
-static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
+static LJ_NOINLINE void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
 {
   uint32_t bins[LJ_MAX_ABITS];
   uint32_t total, asize, na, i;
@@ -550,73 +550,84 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
 ** located with hashkey()/hashstr()/hashnum() before the caller probed the
 ** chain for an existing key, so a miss does not hash the key a second time.
 */
-static TValue *lj_tab_newkey_node(lua_State *L, GCtab *t, cTValue *key,
-				  Node *n)
+static LJ_NOINLINE TValue *lj_tab_newkey_slow(lua_State *L, GCtab *t,
+					       cTValue *key, Node *n)
 {
-  if (!tvisnil(&n->val) || t->hmask == 0) {
-    Node *nodebase = noderef(t->node);
-    Node *collide, *freenode = getfreetop(t, nodebase);
-    lj_assertL(freenode >= nodebase && freenode <= nodebase+t->hmask+1,
-	       "bad freenode");
-    do {
-      if (freenode == nodebase) {  /* No free node found? */
-	rehashtab(L, t, key);  /* Rehash table. */
-	return lj_tab_set(L, t, key);  /* Retry key insertion. */
-      }
-    } while (!tvisnil(&(--freenode)->key));
-    setfreetop(t, nodebase, freenode);
-    lj_assertL(freenode != &G(L)->nilnode, "store to fallback hash");
-    collide = hashkey(t, &n->key);
-    if (collide != n) {  /* Colliding node not the main node? */
-      while (noderef(collide->next) != n)  /* Find predecessor. */
-	collide = nextnode(collide);
-      setmref(collide->next, freenode);  /* Relink chain. */
-      /* Copy colliding node into free node and free main node. */
-      freenode->val = n->val;
-      freenode->key = n->key;
-      freenode->next = n->next;
-      setmref(n->next, NULL);
-      setnilV(&n->val);
-      /* Rechain pseudo-resurrected string keys with colliding hashes. */
-      while (nextnode(freenode)) {
-	Node *nn = nextnode(freenode);
-	if (!tvisnil(&nn->val) && hashkey(t, &nn->key) == n) {
-	  freenode->next = nn->next;
-	  nn->next = n->next;
-	  setmref(n->next, nn);
-	  /*
-	  ** Rechaining a resurrected string key creates a new dilemma:
-	  ** Another string key may have originally been resurrected via
-	  ** _any_ of the previous nodes as a chain anchor. Including
-	  ** a node that had to be moved, which makes them unreachable.
-	  ** It's not feasible to check for all previous nodes, so rechain
-	  ** any string key that's currently in a non-main positions.
-	  */
-	  while ((nn = nextnode(freenode))) {
-	    if (!tvisnil(&nn->val)) {
-	      Node *mn = hashkey(t, &nn->key);
-	      if (mn != freenode && mn != nn) {
-		freenode->next = nn->next;
-		nn->next = mn->next;
-		setmref(mn->next, nn);
-	      } else {
-		freenode = nn;
-	      }
+  Node *nodebase = noderef(t->node);
+  Node *collide, *freenode = getfreetop(t, nodebase);
+  lj_assertL(freenode >= nodebase && freenode <= nodebase+t->hmask+1,
+	     "bad freenode");
+  do {
+    if (freenode == nodebase) {  /* No free node found? */
+      rehashtab(L, t, key);  /* Rehash table. */
+      return lj_tab_set(L, t, key);  /* Retry key insertion. */
+    }
+  } while (!tvisnil(&(--freenode)->key));
+  setfreetop(t, nodebase, freenode);
+  lj_assertL(freenode != &G(L)->nilnode, "store to fallback hash");
+  collide = hashkey(t, &n->key);
+  if (collide != n) {  /* Colliding node not the main node? */
+    while (noderef(collide->next) != n)  /* Find predecessor. */
+      collide = nextnode(collide);
+    setmref(collide->next, freenode);  /* Relink chain. */
+    /* Copy colliding node into free node and free main node. */
+    freenode->val = n->val;
+    freenode->key = n->key;
+    freenode->next = n->next;
+    setmref(n->next, NULL);
+    setnilV(&n->val);
+    /* Rechain pseudo-resurrected string keys with colliding hashes. */
+    while (nextnode(freenode)) {
+      Node *nn = nextnode(freenode);
+      if (!tvisnil(&nn->val) && hashkey(t, &nn->key) == n) {
+	freenode->next = nn->next;
+	nn->next = n->next;
+	setmref(n->next, nn);
+	/*
+	** Rechaining a resurrected string key creates a new dilemma:
+	** Another string key may have originally been resurrected via
+	** _any_ of the previous nodes as a chain anchor. Including
+	** a node that had to be moved, which makes them unreachable.
+	** It's not feasible to check for all previous nodes, so rechain
+	** any string key that's currently in a non-main positions.
+	*/
+	while ((nn = nextnode(freenode))) {
+	  if (!tvisnil(&nn->val)) {
+	    Node *mn = hashkey(t, &nn->key);
+	    if (mn != freenode && mn != nn) {
+	      freenode->next = nn->next;
+	      nn->next = mn->next;
+	      setmref(mn->next, nn);
 	    } else {
 	      freenode = nn;
 	    }
+	  } else {
+	    freenode = nn;
 	  }
-	  break;
-	} else {
-	  freenode = nn;
 	}
+	break;
+      } else {
+	freenode = nn;
       }
-    } else {  /* Otherwise use free node. */
-      setmrefr(freenode->next, n->next);  /* Insert into chain. */
-      setmref(n->next, freenode);
-      n = freenode;
     }
+  } else {  /* Otherwise use free node. */
+    setmrefr(freenode->next, n->next);  /* Insert into chain. */
+    setmref(n->next, freenode);
+    n = freenode;
   }
+  n->key.u64 = key->u64;
+  if (LJ_UNLIKELY(tvismzero(&n->key)))
+    n->key.u64 = 0;
+  lj_gc_anybarriert(L, t);
+  lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+  return &n->val;
+}
+
+static LJ_AINLINE TValue *lj_tab_newkey_node(lua_State *L, GCtab *t,
+					     cTValue *key, Node *n)
+{
+  if (LJ_UNLIKELY(!tvisnil(&n->val) || t->hmask == 0))
+    return lj_tab_newkey_slow(L, t, key, n);
   n->key.u64 = key->u64;
   if (LJ_UNLIKELY(tvismzero(&n->key)))
     n->key.u64 = 0;
