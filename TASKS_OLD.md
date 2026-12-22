@@ -234,3 +234,10 @@ notes are in the matching `BENCH_LOG.md` phase/task section.
 - [x] Task 2: capture-close retry fast path in `expand_capture_close()` (`99cf578`)
 - [x] Task 4: inline empty-main-slot string-key insert path (`965223f`)
 - [x] Task 5: Lua-comparator `table.sort` insertion-sort leaves (`b83e0b2`)
+
+## Archived `src/` optimization index (Ph95-Ph99)
+- [x] Ph95 Lean cached single-class `string.match()` leaf (`a85d988`)
+- [x] Ph96 Content-deduplicated compiled pattern-class cache (`9b9d0e8`)
+- [x] Ph97 Specialized all-string default `table.sort` path (`9c67337`)
+- [x] Ph98 Fast-path stock buffer userdata finalization (`357d709`)
+- [x] Ph99 Direct dense-integer array growth in `lj_tab_setinth()`/`lj_tab_newkey()` (`184dd34`)

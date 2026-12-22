@@ -4,16 +4,15 @@ measurements, A/B tables and regression notes for every done item live in
 `BENCH_LOG.md` (section per phase); this file only keeps the index.
 
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
-- [x] Ph36-89: string/buffer/format/pattern/JIT/GC/sort/table/allocator phases (`547fb0c`..`2119e22`)
-- [x] Ph91-94 + Tasks 1-5: short-string compare, capture-close retry, single-class find, string-key insert, Lua-comparator sort leaves (`4d31dcb`..`b83e0b2`)
-- [x] Phase 95: lean cached single-class `string.match()` leaf (`a85d988`)
-- [x] Phase 96: content-deduplicated compiled pattern-class cache (`9b9d0e8`)
-- [x] Phase 97: specialized all-string default `table.sort` path (`9c67337`)
-- [x] Phase 98: fast-path stock buffer userdata finalization (`357d709`)
-- [x] Phase 99: direct dense-integer array growth in `lj_tab_setinth()`/`lj_tab_newkey()` (`184dd34`)
+- [x] Ph36-94 + Tasks 1-5: string/buffer/format/pattern/JIT/GC/sort/table/allocator phases (`547fb0c`..`b83e0b2`)
+- [x] Ph95-99: single-class match, class-content cache, all-string sort, buffer finalizer, dense array growth (`a85d988`..`184dd34`; index `eb502c5`)
 
 ## Queue
-- (empty)
+- [ ] **Inline capture pushes in `push_captures()`/`push_onecapture()`** (`src/lib_string.c`): replace per-capture `lua_pushlstring`/`lua_pushinteger` calls and their per-capture `lj_gc_check` with direct stack-slot stores behind one hoisted stack/GC check per batch, calling `lj_str_new` directly while keeping pushed strings anchored and preserving CAP_POSITION/errors/gsub `add_capture`. Evidence: text macro `push_onecapture` 8.58% self (100.7M calls), `lua_pushlstring` 3.86% (57.6M), parse 2.86% (10.9M).
+- [ ] **Lean string/base-metatable `__index` lookup** (`src/lj_meta.c`, `src/lj_tab.c`/`src/lj_tab.h`): inline the `sid`-hashed `lj_tab_getstr` probe in `lj_meta_tget()`/`lj_meta_lookup()` for non-table base metatables so repeated string-method lookups (`s:sub`, `s:find`) avoid crossed helper calls and repeated `basemt_obj`/`mmname_str` loads; preserve metatable mutation and `nomm` cache semantics. Evidence: JSON macro `lj_meta_tget` 3.57% + `lj_tab_getstr` 2.98% + `lj_meta_lookup` 2.38% self at 29.3M calls each.
+- [ ] **Word-wise density scan and nil fill in dense growth** (`src/lj_tab.c` `tab_setint_grow()`): replace the scalar `tvisnil` count loop with 8-byte word/SWAR all-nil/all-non-nil grouping (early exit at `need`) and fill the new tail with `0xff` word/`memset` stores under the 64-bit nil encoding; streamline the colocated-array separation copy without changing the exact `bestasize()` shape or sparse/hash fallback. Evidence: callbacks macro 21.15% self at `lj_tab.c:667-669` (9.7M calls), tables 3.23% (6.6M), alloc 1.05% (18.0M).
+- [ ] **Lean anchored tokenizer pattern leaf** (`src/lib_string.c` `string.find()`/`string.match()` entries, `src/lj_str.c`): handle unadorned anchored `^` patterns that are one class+ (`^%d+`, `^[%a]+`) or two tokenizer items (`^[%a_][%w_]*`) with compiled class descriptors and no `MatchState`/recursive `match()`; fall back on captures, tails and malformed forms. Evidence: parse macro `str_find_aux` 17.14% self (19.44M calls), `match` 20.00% (30.84M), `bclass_slot_lookup` 2.86% (13.44M).
+- [ ] **Dedicated class-run `string.gmatch` iterator leaf** (`src/lib_string.c` `string_gmatch`/`gmatch_aux`, `src/lj_str.c`): route single-class `+` patterns (`[%a]+`, `%S+`) to a lean iterator that reuses the compiled class descriptor and scans the next maximal run without per-yield `MatchState` re-init, `pattern_prefix`, `pattern_find_start` or `max_expand`; keep captures, anchors and empty matches on the current path. Evidence: text macro `string_gmatch_aux` 11.16% self (28.8M calls), `match` 11.59% (115.2M), `bclass_expand` 3.43% + `bclass_find_start` 3.00% + `max_expand` 3.00%.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
