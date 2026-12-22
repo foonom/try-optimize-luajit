@@ -750,7 +750,8 @@ static LJ_AINLINE void str_hit_store(global_State *g, GCstr *sx, MSize len,
 {
   uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
   sx->hashalg |= STR_CACHED;
-  g->strhit[lj_str_hit_index(sig)] = sx;
+  g->strhit[lj_str_hit_index(sig)] =
+    str_hit_pack(sx, str_hit_tag(sig, len));
 }
 
 /* A string found through the hit cache or an intern chain may be white-dead
@@ -874,11 +875,14 @@ static LJ_NOINLINE GCstr *lj_str_new_long(lua_State *L, const char *str,
   uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
   uint32_t hidx = lj_str_hit_index(sig);
   global_State *g = G(L);
-  GCstr *sx = g->strhit[hidx];
-  if (LJ_LIKELY(sx != NULL && sx->len == len &&
-      str_streq_long(str, strdata(sx), len))) {
-    str_resurrect(g, obj2gco(sx));
-    return sx;  /* Return cached existing string. */
+  StrHitSlot slot = g->strhit[hidx];
+  if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag(sig, len))) {
+    GCstr *sx = str_hit_ptr(slot);
+    if (LJ_LIKELY(sx->len == len &&
+	str_streq_long(str, strdata(sx), len))) {
+      str_resurrect(g, obj2gco(sx));
+      return sx;  /* Return cached existing string. */
+    }
   }
   return lj_str_new_miss_long(L, g, str, len, lo, hi);
 }
@@ -901,17 +905,21 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
     if (LJ_LIKELY(len <= 32)) {
       uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
       /* Check the direct-mapped hit cache before hashing or touching the
-      ** intern table. The length and full payload are compared so a
-      ** collision or a recycled slot address can never alias a different
-      ** string. */
+      ** intern table. The compact tag carries the exact length and part of
+      ** the signature, so collisions and stale slots reject before the
+      ** cached object is dereferenced; the full payload compare still
+      ** verifies the hit. */
       global_State *g = G(L);
       uint32_t hidx = lj_str_hit_index(sig);
-      GCstr *sx = g->strhit[hidx];
-      if (LJ_LIKELY(sx != NULL && sx->len == len &&
-	  (LJ_LIKELY(len <= 8) ? str_streq_words8(strdata(sx), len, lo, hi) :
-				 str_streq_short(str, strdata(sx), len)))) {
-	str_resurrect(g, obj2gco(sx));
-	return sx;  /* Return cached existing string. */
+      StrHitSlot slot = g->strhit[hidx];
+      if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag(sig, len))) {
+	GCstr *sx = str_hit_ptr(slot);
+	if (LJ_LIKELY(len <= 8 ?
+	    str_streq_words8(strdata(sx), len, lo, hi) :
+	    str_streq_short(str, strdata(sx), len))) {
+	  str_resurrect(g, obj2gco(sx));
+	  return sx;  /* Return cached existing string. */
+	}
       }
       if (LJ_LIKELY(len <= 8))
 	return lj_str_new_miss8(L, str, len, lo, hi, g);

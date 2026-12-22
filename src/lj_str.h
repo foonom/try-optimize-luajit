@@ -79,6 +79,38 @@ static LJ_AINLINE uint32_t str_hit_sig(const char *str, MSize len)
 #define lj_str_hit_index(sig) \
   (((sig) * 2654435761u) >> (32 - LJ_STRHIT_BITS))
 
+/* Packed hit-cache slot: the low 48 bits hold the GCstr pointer (x86-64 user
+** addresses and all 32-bit targets fit) and the high 16 bits hold a compact
+** tag with the exact length for keys <= 32 bytes plus ten folded signature
+** bits. A tag mismatch rejects before dereferencing the cached object; long
+** keys keep the full length check because their length does not fit.
+*/
+#define STRHIT_PTR_MASK		((uint64_t)0x0000ffffffffffffull)
+#define STRHIT_TAG_SHIFT	48
+
+static LJ_AINLINE uint16_t str_hit_tag(uint32_t sig, MSize len)
+{
+  uint32_t fold = sig ^ (sig >> 10) ^ (sig >> 20);
+  uint32_t tag = LJ_LIKELY(len <= 32) ?
+    ((uint32_t)len << 10) | (fold & 0x3ffu) : (fold & 0x3ffu);
+  return (uint16_t)(tag ? tag : 1);  /* Zero tag marks an empty slot. */
+}
+
+static LJ_AINLINE StrHitSlot str_hit_pack(GCstr *s, uint16_t tag)
+{
+  return (StrHitSlot)(uintptr_t)s | ((StrHitSlot)tag << STRHIT_TAG_SHIFT);
+}
+
+static LJ_AINLINE GCstr *str_hit_ptr(StrHitSlot slot)
+{
+  return (GCstr *)(uintptr_t)(slot & STRHIT_PTR_MASK);
+}
+
+static LJ_AINLINE uint16_t str_hit_slot_tag(StrHitSlot slot)
+{
+  return (uint16_t)(slot >> STRHIT_TAG_SHIFT);
+}
+
 /* Free a dead string and recycle its block through the size-class pool.
 ** Kept inline since the GC sweeps whole hash chains: an out-of-line call per
 ** dead string refetches the global state and the pool bookkeeping for every
@@ -92,9 +124,9 @@ static LJ_AINLINE void lj_str_recycle(global_State *g, GCstr *s)
   MSize cls = size >> 2;
   if (s->hashalg & STR_CACHED) {  /* Drop cached entry before reusing block. */
     uint32_t sig = str_hit_sig(strdata(s), s->len);
-    GCstr **hs = &g->strhit[lj_str_hit_index(sig)];
-    if (*hs == s)
-      *hs = NULL;
+    StrHitSlot *hs = &g->strhit[lj_str_hit_index(sig)];
+    if (str_hit_ptr(*hs) == s)
+      *hs = 0;
   }
   g->str.num--;
   if (LJ_LIKELY(cls < LJ_STRPOOL_N)) {
