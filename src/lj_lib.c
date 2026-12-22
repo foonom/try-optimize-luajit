@@ -49,7 +49,8 @@ static GCtab *lib_create_table(lua_State *L, const char *libname, int hsize)
   return tabV(L->top-1);
 }
 
-static const uint8_t *lib_read_lfunc(lua_State *L, const uint8_t *p, GCtab *tab)
+static const uint8_t *lib_read_lfunc(lua_State *L, const uint8_t *p, GCtab *tab,
+				     GCfunc **pfn)
 {
   int len = *p++;
   GCstr *name = lj_str_new(L, (const char *)p, len);
@@ -69,6 +70,7 @@ static const uint8_t *lib_read_lfunc(lua_State *L, const uint8_t *p, GCtab *tab)
   fn = lj_func_newL_empty(L, pt, tabref(L->env));
   /* NOBARRIER: See below for common barrier. */
   setfuncV(L, lj_tab_setstr(L, tab, name), fn);
+  *pfn = fn;
   return (const uint8_t *)ls.p;
 }
 
@@ -117,7 +119,8 @@ void lj_lib_register(lua_State *L, const char *libname,
     } else {
       switch (tag | len) {
       case LIBINIT_LUA:
-	p = lib_read_lfunc(L, p, tab);
+	ofn = NULL;
+	p = lib_read_lfunc(L, p, tab, &ofn);
 	break;
       case LIBINIT_SET:
 	L->top -= 2;

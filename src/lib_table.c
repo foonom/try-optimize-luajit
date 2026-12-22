@@ -250,7 +250,7 @@ static LJ_AINLINE int sort_comp_lua(lua_State *L, cTValue *a, cTValue *b)
   copyTV(L, cb+1, b);
   L->top = cb + 2;
   lj_vm_call(L, cb, 1+1);
-  res = tvistruecond(L->base + SORT_TOP);
+  res = tvistruecond(L->base + 5);
   return res;
 }
 
@@ -263,7 +263,7 @@ static int sort_comp_meta(lua_State *L, cTValue *a, cTValue *b)
   lj_vm_call(L, mbase, 1+1);
   L->top -= 2 + LJ_FR2;
   res = tvistruecond(L->top + 1 + LJ_FR2);
-  L->top = L->base + SORT_TOP;
+  L->top = L->base + 5;
   return res;
 }
 
@@ -348,6 +348,93 @@ AUXSORT_FUNC(auxsort_def, sort_comp_def)
 #undef SORT_S1
 #undef SORT_S2
 
+/* Lua-side quicksort for explicit Lua comparators. Keeping the partition
+** loop in Lua lets the comparator calls be recorded and executed by the JIT
+** instead of paying a C->Lua callback entry for every comparison. The
+** algorithm, comparison order and cached-value behaviour match auxsort_lua().
+** CHECK_tab(t) makes the generated table accesses raw (TGETR/TSETR), so
+** metatables are ignored exactly like sort_get()/sort_set(). The helper
+** returns false instead of calling error(), and table_sort() raises the
+** canonical C error below, preserving the C error and stack trace.
+*/
+LJLIB_LUA(table_sort_lua) /*
+  function(t, cmp, n)
+    CHECK_tab(t)
+    CHECK_func(cmp)
+    CHECK_int(n)
+    local stack = {}
+    local sp = 0
+    local l, u = 1, n
+    local state = 0
+    local p, q, i, j, vi, vj, mid
+    while true do
+      if state == 0 then
+        if l >= u then
+          if sp == 0 then return true end
+          l = stack[sp-1]
+          u = stack[sp]
+          sp = sp - 2
+        else
+          mid = (l + u) >> 1
+          q = t[u]
+          p = t[mid]
+          t[u] = p
+          t[mid] = q
+          i = l - 1
+          j = u
+          state = 1
+        end
+      elseif state == 1 then
+        i = i + 1
+        vi = t[i]
+        if cmp(vi, p) then
+          if i >= u then return false end
+        else
+          state = 2
+        end
+      else
+        j = j - 1
+        if j < l then
+          q = t[i]
+          t[i] = p
+          t[u] = q
+          stack[sp+1] = l
+          stack[sp+2] = i - 1
+          stack[sp+3] = i + 1
+          stack[sp+4] = u
+          sp = sp + 4
+          l = stack[sp-1]
+          u = stack[sp]
+          sp = sp - 2
+          state = 0
+        else
+          vj = t[j]
+          if cmp(p, vj) then
+            -- keep scanning right
+          elseif i >= j then
+            q = t[i]
+            t[i] = p
+            t[u] = q
+            stack[sp+1] = l
+            stack[sp+2] = i - 1
+            stack[sp+3] = i + 1
+            stack[sp+4] = u
+            sp = sp + 4
+            l = stack[sp-1]
+            u = stack[sp]
+            sp = sp - 2
+            state = 0
+          else
+            t[i] = vj
+            t[j] = vi
+            state = 1
+          end
+        end
+      end
+    end
+  end
+*/
+LJLIB_PUSH(lastcl)
 LJLIB_CF(table_sort)
 {
   GCtab *t = lj_lib_checktab(L, 1);
@@ -360,10 +447,22 @@ LJLIB_CF(table_sort)
   setnilV(L->base+4);
   setnilV(L->base+5);
   L->top = L->base+5;
-  if (tvisnil(L->base+1))
+  if (tvisnil(L->base+1)) {
     auxsort_def(L, t, 1, n);
-  else
+  } else if (LJ_LIKELY(isluafunc(funcV(L->base+1)) && n > 1)) {
+    TValue *cb = L->base + 7;
+    TValue *fs = cb - 1 - LJ_FR2;
+    copyTV(L, fs, lj_lib_upvalue(L, 1));
+    copyTV(L, cb, L->base);
+    copyTV(L, cb+1, L->base+1);
+    setintV(cb+2, n);
+    L->top = cb + 3;
+    lj_vm_call(L, cb, 1+1);
+    if (!tvistruecond(L->base + 5))
+      lj_err_caller(L, LJ_ERR_TABSORT);
+  } else {
     auxsort_lua(L, t, 1, n);
+  }
   L->top = L->base+2;
   return 0;
 }
@@ -417,6 +516,8 @@ static int luaopen_table_clear(lua_State *L)
 LUALIB_API int luaopen_table(lua_State *L)
 {
   LJ_LIB_REG(L, LUA_TABLIBNAME, table);
+  lua_pushnil(L);
+  lua_setfield(L, -2, "sort_lua");  /* Internal upvalue of table.sort. */
 #if LJ_52
   lua_getglobal(L, "unpack");
   lua_setfield(L, -2, "unpack");
