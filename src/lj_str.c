@@ -749,9 +749,11 @@ static LJ_AINLINE void str_hit_store(global_State *g, GCstr *sx, MSize len,
 				     uint32_t lo, uint32_t hi)
 {
   uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
+  uint32_t h = lj_str_hit_hash(sig);
+  uint16_t tag = LJ_LIKELY(len <= 32) ?
+    str_hit_tag_short(h, len) : str_hit_tag_long(h);
   sx->hashalg |= STR_CACHED;
-  g->strhit[lj_str_hit_index(sig)] =
-    str_hit_pack(sx, str_hit_tag(sig, len));
+  g->strhit[lj_str_hit_index(h)] = str_hit_pack(sx, tag);
 }
 
 /* A string found through the hit cache or an intern chain may be white-dead
@@ -873,10 +875,11 @@ static LJ_NOINLINE GCstr *lj_str_new_long(lua_State *L, const char *str,
 					  MSize len, uint32_t lo, uint32_t hi)
 {
   uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
-  uint32_t hidx = lj_str_hit_index(sig);
+  uint32_t h = lj_str_hit_hash(sig);
+  uint32_t hidx = lj_str_hit_index(h);
   global_State *g = G(L);
   StrHitSlot slot = g->strhit[hidx];
-  if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag(sig, len))) {
+  if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag_long(h))) {
     GCstr *sx = str_hit_ptr(slot);
     if (LJ_LIKELY(sx->len == len &&
 	str_streq_long(str, strdata(sx), len))) {
@@ -910,9 +913,10 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
       ** cached object is dereferenced; the full payload compare still
       ** verifies the hit. */
       global_State *g = G(L);
-      uint32_t hidx = lj_str_hit_index(sig);
+      uint32_t h = lj_str_hit_hash(sig);
+      uint32_t hidx = lj_str_hit_index(h);
       StrHitSlot slot = g->strhit[hidx];
-      if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag(sig, len))) {
+      if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag_short(h, len))) {
 	GCstr *sx = str_hit_ptr(slot);
 	if (LJ_LIKELY(len <= 8 ?
 	    str_streq_words8(strdata(sx), len, lo, hi) :

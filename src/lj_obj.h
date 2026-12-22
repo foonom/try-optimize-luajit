@@ -620,13 +620,14 @@ typedef struct GCState {
 } GCState;
 
 /* Direct-mapped cache of recent successful intern lookups. Each slot packs a
-** GCstr pointer with a compact length/signature tag, indexed by a cheap
-** content signature of the candidate string. The tag rejects colliding or
-** stale slots before the cached GCstr is dereferenced; a surviving match is
-** still verified by the full payload compare. Because the signature is
-** independent of the seeded chain hash, a hit can skip hashing entirely;
-** resizes/rehashes still clear the table for a fresh hot set. The GC clears a
-** slot when its string is recycled (STR_CACHED marks cached strings).
+** compact length/signature tag in its low 16 bits with a GCstr pointer in the
+** high 48 bits, indexed by a cheap content signature of the candidate string.
+** The tag rejects colliding or stale slots before the cached GCstr is
+** dereferenced; a surviving match is still verified by the full payload
+** compare. Because the signature is independent of the seeded chain hash, a
+** hit can skip hashing entirely; resizes/rehashes still clear the table for a
+** fresh hot set. The GC clears a slot when its string is recycled
+** (STR_CACHED marks cached strings).
 */
 #define LJ_STRHIT_BITS		13
 #define LJ_STRHIT_N		(1u << LJ_STRHIT_BITS)

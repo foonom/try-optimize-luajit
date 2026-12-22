@@ -76,39 +76,48 @@ static LJ_AINLINE uint32_t str_hit_sig(const char *str, MSize len)
   return (uint32_t)len ^ lo ^ lj_rol(hi, 13);
 }
 
-#define lj_str_hit_index(sig) \
-  (((sig) * 2654435761u) >> (32 - LJ_STRHIT_BITS))
+/* One product of the signature serves both the slot and the tag: the top 13
+** bits select the slot and the low ten bits join the exact length in the
+** compact tag, so no separate signature fold is needed on every lookup. */
+#define lj_str_hit_hash(sig)	((uint32_t)(sig) * 2654435761u)
+#define lj_str_hit_index(h)	((h) >> (32 - LJ_STRHIT_BITS))
 
-/* Packed hit-cache slot: the low 48 bits hold the GCstr pointer (x86-64 user
-** addresses and all 32-bit targets fit) and the high 16 bits hold a compact
-** tag with the exact length for keys <= 32 bytes plus ten folded signature
-** bits. A tag mismatch rejects before dereferencing the cached object; long
-** keys keep the full length check because their length does not fit.
+/* Packed hit-cache slot: the low 16 bits hold the compact tag and the high
+** 48 bits hold the GCstr pointer (x86-64 user addresses and all 32-bit
+** targets fit). A tag mismatch rejects before dereferencing the cached
+** object; long keys keep the full length check because their length does
+** not fit in the tag. */
+#define STRHIT_TAG_MASK		0x3ffu
+#define STRHIT_PTR_SHIFT	16
+
+/* Short keys encode the exact length in the upper tag bits, which also
+** keeps the tag nonzero for every length >= 1. Long keys have no room for
+** the length, so map a zero hash fragment to 1 (zero marks an empty slot).
 */
-#define STRHIT_PTR_MASK		((uint64_t)0x0000ffffffffffffull)
-#define STRHIT_TAG_SHIFT	48
-
-static LJ_AINLINE uint16_t str_hit_tag(uint32_t sig, MSize len)
+static LJ_AINLINE uint16_t str_hit_tag_short(uint32_t h, MSize len)
 {
-  uint32_t fold = sig ^ (sig >> 10) ^ (sig >> 20);
-  uint32_t tag = LJ_LIKELY(len <= 32) ?
-    ((uint32_t)len << 10) | (fold & 0x3ffu) : (fold & 0x3ffu);
-  return (uint16_t)(tag ? tag : 1);  /* Zero tag marks an empty slot. */
+  return (uint16_t)((h & STRHIT_TAG_MASK) | ((uint32_t)len << 10));
+}
+
+static LJ_AINLINE uint16_t str_hit_tag_long(uint32_t h)
+{
+  uint32_t tag = h & STRHIT_TAG_MASK;
+  return (uint16_t)(tag ? tag : 1);
 }
 
 static LJ_AINLINE StrHitSlot str_hit_pack(GCstr *s, uint16_t tag)
 {
-  return (StrHitSlot)(uintptr_t)s | ((StrHitSlot)tag << STRHIT_TAG_SHIFT);
+  return ((StrHitSlot)(uintptr_t)s << STRHIT_PTR_SHIFT) | tag;
 }
 
 static LJ_AINLINE GCstr *str_hit_ptr(StrHitSlot slot)
 {
-  return (GCstr *)(uintptr_t)(slot & STRHIT_PTR_MASK);
+  return (GCstr *)(uintptr_t)(slot >> STRHIT_PTR_SHIFT);
 }
 
 static LJ_AINLINE uint16_t str_hit_slot_tag(StrHitSlot slot)
 {
-  return (uint16_t)(slot >> STRHIT_TAG_SHIFT);
+  return (uint16_t)slot;
 }
 
 /* Free a dead string and recycle its block through the size-class pool.
@@ -124,7 +133,7 @@ static LJ_AINLINE void lj_str_recycle(global_State *g, GCstr *s)
   MSize cls = size >> 2;
   if (s->hashalg & STR_CACHED) {  /* Drop cached entry before reusing block. */
     uint32_t sig = str_hit_sig(strdata(s), s->len);
-    StrHitSlot *hs = &g->strhit[lj_str_hit_index(sig)];
+    StrHitSlot *hs = &g->strhit[lj_str_hit_index(lj_str_hit_hash(sig))];
     if (str_hit_ptr(*hs) == s)
       *hs = 0;
   }
