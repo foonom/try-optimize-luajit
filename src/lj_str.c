@@ -97,6 +97,42 @@ int lj_str_haspattern_slow(GCstr *s)
   return 0;  /* No pattern matching chars found. */
 }
 
+/* Cold path: parse the whole pattern once and cache whether it is exactly
+** one class item (`%class' or `[class]') with no quantifier, capture, anchor
+** or tail. Malformed forms are rejected here without raising; the normal
+** matcher reports their syntax errors unchanged.
+*/
+int lj_str_singleclass_slow(GCstr *s)
+{
+  const char *p = strdata(s), *pe = p + s->len;
+  int yes = 0;
+  if (s->len >= 2) {
+    if (*p == '%') {
+      int c = (unsigned char)p[1];
+      if (s->len == 2 && c != '\0' && c != 'b' && c != 'f' &&
+	  (c < '0' || c > '9'))
+	yes = 1;
+    } else if (*p == '[') {
+      const char *q = p + 1;
+      if (*q == '^') q++;
+      for (;;) {
+	if (q >= pe || *q == '\0')
+	  goto done;
+	if (*q++ == '%' && q < pe && *q != '\0')
+	  q++;  /* Skip escaped class byte. */
+	if (q >= pe || *q == ']')
+	  break;
+      }
+      if (q < pe && *q == ']' && q + 1 == pe)
+	yes = 1;
+    }
+  }
+done:
+  s->hashalg = (uint8_t)((s->hashalg & (uint8_t)~STR_CLASS_YES) |
+			 STR_CLASS_KNOWN | (yes ? STR_CLASS_YES : 0));
+  return yes;
+}
+
 /* -- String hashing ------------------------------------------------------ */
 
 /* Length-specialized seeded hash for short keys of 1..8 bytes. Two
@@ -563,7 +599,7 @@ static LJ_NOINLINE GCstr *lj_str_alloc_slow(lua_State *L, const char *str,
   GCstr *s = lj_str_poolget(L, lj_str_size(len));
   global_State *g = G(L);
   uintptr_t u;
-  /* Clears STR_CACHED and the cached pattern bits; preserve STR_ARENA. */
+  /* Clears STR_CACHED and cached pattern/class bits; preserve STR_ARENA. */
   str_setheader(s, curwhite(g),
 		(uint8_t)(hashalg | (s->hashalg & STR_ARENA)));
   s->len = len;
@@ -630,7 +666,7 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
       g->gc.total += size;
     }
   }
-  /* Clears STR_CACHED and the cached pattern bits; preserve STR_ARENA. */
+  /* Clears STR_CACHED and cached pattern/class bits; preserve STR_ARENA. */
   str_setheader(s, curwhite(g), (uint8_t)(hashalg | alg));
   s->sid = g->str.id++;
   g->str.idreseed--;
