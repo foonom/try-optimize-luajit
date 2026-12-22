@@ -241,3 +241,10 @@ notes are in the matching `BENCH_LOG.md` phase/task section.
 - [x] Ph97 Specialized all-string default `table.sort` path (`9c67337`)
 - [x] Ph98 Fast-path stock buffer userdata finalization (`357d709`)
 - [x] Ph99 Direct dense-integer array growth in `lj_tab_setinth()`/`lj_tab_newkey()` (`184dd34`)
+
+## Archived `src/` optimization index (Ph100-Ph104)
+- [x] Ph100 Inline capture result pushes in `push_onecapture()`/`push_captures()` (`951c218`)
+- [x] Ph101 Lean string/base-metatable `__index` lookup (`c817332`)
+- [x] Ph102 Word-wise dense-growth occupancy scan and nil fill (`9e1f92c`)
+- [x] Ph103 Lean anchored tokenizer pattern leaf (`4ca36a3`)
+- [x] Ph104 Dedicated class-run `string.gmatch` iterator leaf (`60b3b56`)
