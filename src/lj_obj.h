@@ -661,9 +661,12 @@ typedef struct StrInternState {
 
 /* Cache of bracket classes compiled to 256-bit accept maps. The pattern
 ** matcher tests one class against many input bytes, so re-scanning the class
-** source for every byte is pure overhead. A slot is validated against the
-** class source bytes themselves, so a reused pattern-string address can never
-** produce a false hit: the map is a pure function of those bytes.
+** source for every byte is pure overhead. Slots are keyed and validated by
+** the class source bytes themselves (hashed by content), so any occurrence of
+** the same `%class' or `[...]' item in any pattern reuses one slot, and a
+** reused pattern-string address can never produce a false hit: the map is a
+** pure function of those bytes. The class end is the item length, so a hit
+** needs no pointer into the pattern that installed the slot.
 */
 #define LJ_PCLASS_BITS		4
 #define LJ_PCLASS_N		(1 << LJ_PCLASS_BITS)
@@ -671,16 +674,25 @@ typedef struct StrInternState {
 #define LJ_PCLASS_RANGES	4	/* Max half-split ranges for word scans. */
 
 typedef struct PClassSlot {
-  const char *p;	/* Start of the item in the pattern (NULL: empty). */
-  const char *ep;	/* One past the item (classend result). */
+  uint32_t hash;	/* Content hash of src (probe prefilter). */
   uint32_t tag;		/* Install generation: changes on every reinstall. */
-  uint8_t len;		/* Item source length. */
+  uint8_t len;		/* Item source length (0: slot is unused). */
   uint8_t nranges;	/* Number of rlo/rhi pairs, 0: use scalar scan. */
   uint8_t rlo[LJ_PCLASS_RANGES];  /* Inclusive range starts (split at 128). */
   uint8_t rhi[LJ_PCLASS_RANGES];  /* Inclusive range ends (split at 128). */
   uint8_t src[LJ_PCLASS_MAXSRC];  /* Source bytes, for the identity check. */
   uint8_t map[256];	/* Accept table: map[c] is 1 if byte c matches. */
 } PClassSlot;
+
+/* Direct-mapped memo from a pattern item occurrence pointer to the
+** content-keyed class slot holding its descriptor. The slot source bytes
+** are re-validated on every hit, so reused pattern-string addresses or an
+** evicted slot can never return a stale map.
+*/
+typedef struct PClassAlias {
+  const char *p;	/* Pattern item occurrence pointer (NULL: unused). */
+  PClassSlot *pc;	/* Resolved content-keyed class slot. */
+} PClassAlias;
 
 /* Cache of parsed pattern prefixes (leading captures and first item). gmatch
 ** calls pattern_prefix() for every yielded match with the same pattern, so a
@@ -755,6 +767,7 @@ typedef struct global_State {
   MSize strchunkbytes;		/* Bytes held in arena chunks. */
   MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
   PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
+  PClassAlias pclass_alias[LJ_PCLASS_N];  /* Occurrence-pointer memo. */
   uint32_t pclass_gen;		/* Class-slot install generation. */
   uint8_t pclass_rr;		/* Round-robin victim once full. */
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */

@@ -180,6 +180,7 @@ typedef struct MatchState {
   lua_State *L;
   int level;  /* total number of captures (finished or unfinished) */
   PClassSlot *pc_memo;  /* Class descriptor last resolved in this call. */
+  const char *p_memo;   /* Pattern item pointer that pc_memo was resolved for. */
   struct {
     const char *init;
     ptrdiff_t len;
@@ -198,18 +199,18 @@ static int check_capture(MatchState *ms, int l)
   return l;
 }
 
-static const char *classend(MatchState *ms, const char *p)
+static const char *classend(lua_State *L, const char *p)
 {
   switch (*p++) {
   case L_ESC:
     if (*p == '\0')
-      lj_err_caller(ms->L, LJ_ERR_STRPATE);
+      lj_err_caller(L, LJ_ERR_STRPATE);
     return p+1;
   case '[':
     if (*p == '^') p++;
     do {  /* look for a `]' */
       if (*p == '\0')
-	lj_err_caller(ms->L, LJ_ERR_STRPATM);
+	lj_err_caller(L, LJ_ERR_STRPATM);
       if (*(p++) == L_ESC && *p != '\0')
 	p++;  /* skip escapes (e.g. `%]') */
     } while (*p != ']');
@@ -326,17 +327,99 @@ fallback:
 /* Return the compiled accept set for a class item, or NULL if the item is too
 ** long to identify cheaply. Both bracket classes (`[...]') and single
 ** `%class' items are compiled. The map is a pure function of the item source
-** bytes, so a slot is validated against those bytes: a pattern string that
-** was freed and another one allocated at the same address can then never
-** return a stale map. Slots are placed by a hash of the pattern pointer with
-** linear probing (so a hit costs one lookup, not a scan of every slot);
-** eviction is round-robin once the table is full, so two classes that sit
-** next to each other in a pattern cannot keep evicting one another.
+** bytes, so slots are keyed by a hash of those bytes and validated against
+** them: repeated items in one pattern (or in different patterns) share a
+** slot instead of evicting and recompiling each other, and a pattern string
+** that was freed and another one allocated at the same address can never
+** return a stale map. Linear probing places a hit in one lookup; eviction is
+** round-robin once the table is full.
 */
-static LJ_AINLINE int pclass_hash(const char *p)
+static LJ_AINLINE int pclass_hash_bytes(const char *p, MSize len)
+{
+  uint32_t h;
+  if (LJ_LIKELY(len == 2)) {  /* `%class': only the class byte varies. */
+    h = (uint32_t)(uint8_t)p[1] * 2654435761u;
+  } else if (LJ_LIKELY(len >= 4)) {
+    uint32_t lo = lj_getu32(p);
+    uint32_t hi = lj_getu32(p + len - 4);
+    h = (lo ^ (hi * 0x85ebca6bu)) * 2654435761u;
+  } else {  /* len == 3 */
+    uint32_t lo = (uint32_t)(uint8_t)p[0] |
+		  ((uint32_t)(uint8_t)p[1] << 8) |
+		  ((uint32_t)(uint8_t)p[2] << 16);
+    h = lo * 2654435761u;
+  }
+  return (int)(h >> (32 - LJ_PCLASS_BITS));
+}
+
+/* Find the end of the class item at p (p is either `%class' or `[...]') and
+** its source length. Returns 1 when the item is cacheable, 0 when it is a
+** bracket class too long for a slot (the caller then rescans it per byte).
+** Same syntax errors as classend() for malformed items.
+*/
+static LJ_AINLINE int pclass_item(lua_State *L, const char *p,
+				  const char **epp, MSize *lenp)
+{
+  if (*p == L_ESC) {  /* Single `%class' item: two source bytes. */
+    if (LJ_UNLIKELY(p[1] == '\0'))
+      lj_err_caller(L, LJ_ERR_STRPATE);  /* Same as classend(). */
+    *epp = p + 2;
+    *lenp = 2;
+    return 1;
+  } else if (LJ_LIKELY(*p == '[')) {
+    const char *ep = classend(L, p);
+    MSize len = (MSize)(ep - p);
+    *epp = ep;
+    *lenp = len;
+    return len <= LJ_PCLASS_MAXSRC;
+  }
+  return 0;
+}
+
+/* Compare a slot's cached source bytes with the class item at p. */
+static LJ_AINLINE int pclass_src_eq(const PClassSlot *pc, const char *p,
+				    MSize len)
+{
+  if (pc->len != len)
+    return 0;
+  if (len == 2)
+    return pc->src[0] == (uint8_t)p[0] && pc->src[1] == (uint8_t)p[1];
+  {
+    MSize j;
+    for (j = 0; j < len; j++)
+      if (pc->src[j] != (uint8_t)p[j])
+	return 0;
+    return 1;
+  }
+}
+
+/* Direct-mapped occurrence-pointer memo: find a cached class descriptor for
+** repeated lookups of the same pattern item without re-hashing its source or
+** rescanning the bracket item. The source bytes are always re-validated.
+*/
+static LJ_AINLINE int pclass_hash_ptr(const char *p)
 {
   return (int)(((uint32_t)(uintptr_t)p * 2654435761u) >>
 	       (32 - LJ_PCLASS_BITS));
+}
+
+static LJ_AINLINE PClassSlot *bclass_alias_get(global_State *g,
+					       const char *p)
+{
+  PClassAlias *pa = &g->pclass_alias[pclass_hash_ptr(p)];
+  PClassSlot *pc;
+  if (LJ_UNLIKELY(pa->p != p))
+    return NULL;
+  pc = pa->pc;
+  return (pc->len != 0 && pclass_src_eq(pc, p, pc->len)) ? pc : NULL;
+}
+
+static LJ_AINLINE void bclass_alias_set(global_State *g, const char *p,
+					PClassSlot *pc)
+{
+  PClassAlias *pa = &g->pclass_alias[pclass_hash_ptr(p)];
+  pa->p = p;
+  pa->pc = pc;
 }
 
 /* Rare generation wrap: invalidate every cached class tag and pattern prefix. */
@@ -349,28 +432,16 @@ static LJ_NOINLINE uint32_t pclass_gen_wrap(global_State *g)
   return 1;
 }
 
-/* Install the class item at p into slot `slot' (the first empty slot in its
-** probe chain) or, when slot < 0 (the table is full), into the round-robin
-** victim slot.
+/* Install the class item at p (source length len, ep one past it) into slot
+** `slot' (the first empty slot in its probe chain) or, when slot < 0 (the
+** table is full), into the round-robin victim slot.
 */
-static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p,
-					      int slot)
+static LJ_NOINLINE PClassSlot *bclass_install(lua_State *L, const char *p,
+					      const char *ep, MSize len,
+					      int h, int slot)
 {
-  global_State *g = G(ms->L);
-  const char *ec;
-  MSize len;
+  global_State *g = G(L);
   PClassSlot *pc;
-  if (*p == L_ESC) {  /* Single `%class' item: two source bytes. */
-    if (LJ_UNLIKELY(p[1] == '\0'))
-      lj_err_caller(ms->L, LJ_ERR_STRPATE);  /* Same as classend(). */
-    ec = p + 1;
-    len = 2;
-  } else {
-    ec = classend(ms, p) - 1;  /* At the closing ']'. */
-    len = (MSize)(ec - p) + 1;
-    if (LJ_UNLIKELY(len > LJ_PCLASS_MAXSRC))
-      return NULL;  /* Rare: keep the per-byte scan for very long classes. */
-  }
   if (slot < 0) {
     slot = g->pclass_rr;
     g->pclass_rr = (uint8_t)((slot + 1) & (LJ_PCLASS_N - 1));
@@ -378,94 +449,103 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p,
   pc = &g->pclass[slot];
   memcpy(pc->src, p, len);
   pc->len = (uint8_t)len;
-  pc->p = p;
-  pc->ep = ec + 1;
+  pc->hash = (uint32_t)h;
   if (*p == L_ESC)
     escclass_compile(pc->map, uchar(p[1]));
   else
-    bclass_compile(pc->map, p, ec);
+    bclass_compile(pc->map, p, ep - 1);  /* ep-1 is at the closing ']'. */
   bclass_ranges_init(pc);
   pc->tag = ++g->pclass_gen;
   if (LJ_UNLIKELY(pc->tag == 0))
     pc->tag = pclass_gen_wrap(g);
+  bclass_alias_set(g, p, pc);
   return pc;
 }
 
-/* Return the cached descriptor (class end plus accept set) for the class item
-** at p, or NULL if the item is too long to cache. The class end is part of the
-** descriptor, so a hit replaces both the classend() scan and the per-byte
-** test with one table lookup.
-**
-** A hit needs only the slot's source bytes, which are compared byte by byte:
-** the class end and the accept set are a pure function of those bytes, so
-** matching them is sufficient and no classend() rescan is needed. The compare
-** stops at the first mismatch, which the NUL terminator of the pattern string
-** guarantees before the C string ends, so it never reads past the object.
+/* Return the cached descriptor (source length plus accept set) for the class
+** item at p, or NULL if the item is too long to cache. A hit replaces both
+** the classend() scan and the per-byte test with one content-hash lookup.
+** The class end in the caller's pattern is always p + pc->len, so a shared
+** slot never hands out a pointer into another pattern string.
 */
 static LJ_NOINLINE PClassSlot *bclass_slot_lookup(MatchState *ms,
 						  const char *p)
 {
   global_State *g = G(ms->L);
-  int h = pclass_hash(p);
-  int i = h;
+  const char *ep;
+  MSize len;
+  int h, i;
+  PClassSlot *pc = bclass_alias_get(g, p);
+  if (LJ_LIKELY(pc != NULL)) {
+    ms->pc_memo = pc;
+    ms->p_memo = p;
+    return pc;
+  }
+  if (LJ_UNLIKELY(!pclass_item(ms->L, p, &ep, &len))) {
+    ms->pc_memo = NULL;
+    ms->p_memo = NULL;
+    return NULL;
+  }
+  h = pclass_hash_bytes(p, len);
+  i = h;
   do {
-    PClassSlot *pc = &g->pclass[i];
-    if (pc->p == NULL) {
-      pc = bclass_install(ms, p, i);  /* First empty slot in the chain. */
+    PClassSlot *pcs = &g->pclass[i];
+    if (pcs->len == 0) {
+      pc = bclass_install(ms->L, p, ep, len, h, i);  /* First empty slot. */
       ms->pc_memo = pc;
+      ms->p_memo = p;
       return pc;
     }
-    if (pc->p == p) {
-      uint8_t j = 0, len = pc->len;
-      while (j < len && pc->src[j] == (uint8_t)p[j]) j++;
-      if (j == len) {
-	ms->pc_memo = pc;
-	return pc;
-      }
+    if (pcs->hash == (uint32_t)h && pclass_src_eq(pcs, p, len)) {
+      bclass_alias_set(g, p, pcs);
+      ms->pc_memo = pcs;
+      ms->p_memo = p;
+      return pcs;
     }
     i = (i + 1) & (LJ_PCLASS_N - 1);
   } while (i != h);
-  ms->pc_memo = bclass_install(ms, p, -1);  /* Full: evict round-robin. */
+  ms->pc_memo = bclass_install(ms->L, p, ep, len, h, -1);  /* Evict RR. */
+  ms->p_memo = p;
   return ms->pc_memo;
 }
 
 static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
 {
   PClassSlot *memo = ms->pc_memo;
-  if (LJ_LIKELY(memo != NULL && memo->p == p))
+  if (LJ_LIKELY(memo != NULL && ms->p_memo == p))
     return memo;
   return bclass_slot_lookup(ms, p);
 }
 
 /* Cache lookup for the single-class leaves, which have no MatchState to keep
-** the last descriptor in. Cold installs still go through bclass_install().
+** the last descriptor in. The caller knows the item spans the classified
+** pattern (or all of it before a trailing `+'), so no classend() rescan is
+** needed on a cache hit.
 */
-static LJ_NOINLINE PClassSlot *bclass_install_leaf(lua_State *L,
-						   const char *p, int slot)
-{
-  MatchState ms;
-  ms.L = L;
-  return bclass_install(&ms, p, slot);
-}
-
-static LJ_AINLINE PClassSlot *bclass_lookup_leaf(lua_State *L, const char *p)
+static LJ_AINLINE PClassSlot *bclass_lookup_leaf(lua_State *L, const char *p,
+						 MSize len)
 {
   global_State *g = G(L);
-  int h = pclass_hash(p);
-  int i = h;
+  int h, i;
+  PClassSlot *pc;
+  if (LJ_UNLIKELY(len > LJ_PCLASS_MAXSRC))
+    return NULL;
+  pc = bclass_alias_get(g, p);
+  if (LJ_LIKELY(pc != NULL && pc->len == len))
+    return pc;
+  h = pclass_hash_bytes(p, len);
+  i = h;
   do {
-    PClassSlot *pc = &g->pclass[i];
-    if (pc->p == NULL)
-      return bclass_install_leaf(L, p, i);
-    if (pc->p == p) {
-      uint8_t j = 0, len = pc->len;
-      while (j < len && pc->src[j] == (uint8_t)p[j]) j++;
-      if (j == len)
-	return pc;
+    PClassSlot *pcs = &g->pclass[i];
+    if (pcs->len == 0)
+      return bclass_install(L, p, p + len, len, h, i);
+    if (pcs->hash == (uint32_t)h && pclass_src_eq(pcs, p, len)) {
+      bclass_alias_set(g, p, pcs);
+      return pcs;
     }
     i = (i + 1) & (LJ_PCLASS_N - 1);
   } while (i != h);
-  return bclass_install_leaf(L, p, -1);
+  return bclass_install(L, p, p + len, len, h, -1);
 }
 
 /* Word-wise scans for compiled classes. The compiled class is summarised by
@@ -886,7 +966,7 @@ static void pattern_prefix_parse(MatchState *ms, const char *p,
     ** can only start where the frontier holds; the class end is parsed once
     ** and recorded for the start-position scan. */
     pp->p = p;
-    pp->ep = classend(ms, p+2);
+    pp->ep = classend(ms->L, p+2);
     pp->kind = PAT_FRONTIER;
     return;
   }
@@ -894,7 +974,7 @@ static void pattern_prefix_parse(MatchState *ms, const char *p,
 		      lj_char_isdigit(uchar(*(p+1)))))
     return;  /* Balanced match, frontier and backreferences are special. */
   pp->p = p;
-  pp->ep = classend(ms, p);
+  pp->ep = classend(ms->L, p);
   switch (*(pp->ep)) {
   case '?': case '*': case '-':
     return;  /* Item may match empty: any start position is possible. */
@@ -952,8 +1032,10 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
     return (const char *)memchr(s, pp->c, (size_t)(e-s));
   } else if (pp->kind == PAT_SINGLE) {
     if (pp->p[0] == '[' || pp->p[0] == L_ESC) {
-      if (pp->pc != NULL && pp->pc->tag == pp->ptag)
+      if (pp->pc != NULL && pp->pc->tag == pp->ptag) {
 	ms->pc_memo = pp->pc;  /* Validated by install tag; skips probing. */
+	ms->p_memo = pp->p;
+      }
       return bclass_find_start(ms, pp->p, pp->ep, s);
     } else {
       while (s < e && !singlematch(ms, s, uchar(*s), pp->p, pp->ep))
@@ -961,8 +1043,10 @@ static LJ_AINLINE const char *pattern_find_start(MatchState *ms,
     }
     return s < e ? s : NULL;
   } else if (pp->kind == PAT_FRONTIER) {
-    if (pp->pc != NULL && pp->pc->tag == pp->ptag)
+    if (pp->pc != NULL && pp->pc->tag == pp->ptag) {
       ms->pc_memo = pp->pc;
+      ms->p_memo = pp->p + 2;
+    }
     return bclass_frontier_find(ms, pp->p + 2, s);
   }
   return s;
@@ -1102,14 +1186,16 @@ static const char *bclass_min_expand(MatchState *ms, const char *s,
 				     PClassSlot *pc, int depth)
 {
   const char *e = ms->src_end;
+  uint32_t ptag = pc->tag;
   for (;;) {
     const char *res = match(ms, s, ep+1, depth);
     if (res != NULL)
       return res;
-    if (LJ_UNLIKELY(pc->p != p)) {
+    if (LJ_UNLIKELY(pc->tag != ptag)) {
       pc = bclass_slot(ms, p);
       if (LJ_UNLIKELY(pc == NULL))
 	return NULL;
+      ptag = pc->tag;
     }
     if (s < e && bclass_ismatch(pc, uchar(*s)))
       s++;  /* try with one more repetition */
@@ -1303,10 +1389,10 @@ static LJ_NOINLINE const char *match_frontier(MatchState *ms, const char *s,
       if (bclass_ismatch(pc, uchar(previous)) ||
 	  !bclass_ismatch(pc, uchar(*s)))
 	return NULL;
-      return pc->ep;
+      return p + pc->len;
     }
   }
-  ep = classend(ms, p);  /* points to what is next */
+  ep = classend(ms->L, p);  /* points to what is next */
   previous = (s == ms->src_init) ? '\0' : *(s-1);
   if (matchbracketclass(uchar(previous), p, ep-1) ||
       !matchbracketclass(uchar(*s), p, ep-1))
@@ -1400,7 +1486,7 @@ dispatch:
       if (ms->src_end - s >= LJ_PCLASS_MINSCAN) {
 	PClassSlot *pc = bclass_slot(ms, p);
 	if (pc != NULL) {
-	  const char *ep = pc->ep;
+	  const char *ep = p + pc->len;
 	  switch (*ep) {
 	  case '?': {  /* optional */
 	    int m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
@@ -1453,7 +1539,7 @@ dispatch:
     if (ms->src_end - s >= LJ_PCLASS_MINSCAN)
       pc = bclass_slot(ms, p);
     if (pc != NULL) {
-      ep = pc->ep;
+      ep = p + pc->len;
       switch (*ep) {
       case '?': {  /* optional */
 	int m = s < ms->src_end && bclass_ismatch(pc, uchar(*s));
@@ -1491,7 +1577,7 @@ dispatch:
     const char *ep;
     int m;
     if (*p == L_ESC || *p == '[' || *p == '.') {
-      ep = classend(ms, p);  /* points to what is next */
+      ep = classend(ms->L, p);  /* points to what is next */
       m = s<ms->src_end && singlematch(ms, s, uchar(*s), p, ep);
     } else {
       ep = p+1;  /* Single literal byte, no class to parse. */
@@ -1624,7 +1710,7 @@ static LJ_AINLINE const char *bclass_slot_find(PClassSlot *pc, const char *s,
 static const char *bclass_leaf_find(lua_State *L, const char *p,
 				    const char *ep, const char *s, const char *e)
 {
-  PClassSlot *pc = bclass_lookup_leaf(L, p);
+  PClassSlot *pc = bclass_lookup_leaf(L, p, (MSize)(ep - p));
   if (LJ_LIKELY(pc != NULL))
     return bclass_slot_find(pc, s, e);
   if (*p == '[') {
@@ -1669,7 +1755,7 @@ static LJ_NOINLINE int str_find_classplus(lua_State *L, GCstr *s,
   const char *pstr = strdata(p);
   const char *q = src + st;
   const char *run;
-  PClassSlot *pc = bclass_lookup_leaf(L, pstr);
+  PClassSlot *pc = bclass_lookup_leaf(L, pstr, (MSize)(p->len - 1));
   if (LJ_LIKELY(pc != NULL)) {
     q = bclass_slot_find(pc, q, end);
     if (LJ_UNLIKELY(q == NULL)) {
@@ -1761,6 +1847,7 @@ static int str_find_aux(lua_State *L, int find)
     if (*pstr == '^') { pstr++; anchor = 1; }
     ms.L = L;
     ms.pc_memo = NULL;
+    ms.p_memo = NULL;
     ms.pending = -1;
     ms.src_init = strdata(s);
     ms.src_end = strdata(s) + s->len;
@@ -1977,6 +2064,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
   PatternPrefix pp;
   ms.L = L;
   ms.pc_memo = NULL;
+  ms.p_memo = NULL;
   ms.pending = -1;
   ms.src_init = s;
   ms.src_end = s + str->len;
@@ -2236,6 +2324,7 @@ string_gsub_lit_entry(lua_State *L)
   luaL_buffinit(L, &b);
   ms.L = L;
   ms.pc_memo = NULL;
+  ms.p_memo = NULL;
   ms.pending = -1;
   ms.src_init = src;
   ms.src_end = src+srcl;
@@ -2302,12 +2391,12 @@ static LJ_AINLINE void add_class_value(lua_State *L, luaL_Buffer *b,
 ** descriptor for the whole scan.
 */
 static LJ_NOINLINE int string_gsub_class(lua_State *L, const char *src,
-					 size_t srcl, const char *p, int max_s,
-					 GSubRepl repl)
+					 size_t srcl, const char *p,
+					 MSize plen, int max_s, GSubRepl repl)
 {
   const char *e = src + srcl;
   const char *s = src;
-  PClassSlot *pc = bclass_lookup_leaf(L, p);
+  PClassSlot *pc = bclass_lookup_leaf(L, p, plen);
   uint32_t ptag = pc->tag;
   luaL_Buffer b;
   int n = 0;
@@ -2325,7 +2414,7 @@ static LJ_NOINLINE int string_gsub_class(lua_State *L, const char *src,
     if (LJ_UNLIKELY(repl.s == NULL && pc->tag != ptag)) {
       /* A function/table replacement may have run patterns and evicted the
       ** cached descriptor; re-resolve it for the remaining matches. */
-      pc = bclass_lookup_leaf(L, p);
+      pc = bclass_lookup_leaf(L, p, plen);
       ptag = pc->tag;
     }
   }
@@ -2340,7 +2429,7 @@ static LJ_NOINLINE int string_gsub_class(lua_State *L, const char *src,
 ** the class leaf directly without touching the normal core's hot path.
 */
 static LJ_NOINLINE int string_gsub_class_entry(lua_State *L, GCstr *s,
-					       const char *p)
+					       const char *p, MSize plen)
 {
   const char *src = strdata(s);
   size_t srcl = s->len;
@@ -2354,7 +2443,7 @@ static LJ_NOINLINE int string_gsub_class_entry(lua_State *L, GCstr *s,
   repl.l = 0;
   if (tr == LUA_TNUMBER || tr == LUA_TSTRING)
     repl.s = lua_tolstring(L, 3, &repl.l);
-  return string_gsub_class(L, src, srcl, p, max_s, repl);
+  return string_gsub_class(L, src, srcl, p, plen, max_s, repl);
 }
 
 static LJ_NOINLINE int string_gsub_core(lua_State *L)
@@ -2383,6 +2472,7 @@ static LJ_NOINLINE int string_gsub_core(lua_State *L)
   luaL_buffinit(L, &b);
   ms.L = L;
   ms.pc_memo = NULL;
+  ms.p_memo = NULL;
   ms.pending = -1;
   ms.src_init = src;
   ms.src_end = src+srcl;
@@ -2426,7 +2516,7 @@ LJLIB_CF(string_gsub)
     const char *p = strdata(pstr);
     if (lj_str_is_singleclass(pstr) &&
 	pstr->len <= LJ_PCLASS_MAXSRC)
-      return string_gsub_class_entry(L, strV(o), p);
+      return string_gsub_class_entry(L, strV(o), p, pstr->len);
     if (strV(o)->len >= LJ_LIT_SRC_MIN) {
       if (*p != '^') {
 	ptrdiff_t n = pattern_lit_run(p);
