@@ -8,10 +8,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph91-94 + Tasks 1-5: short-string compare, capture-close retry, single-class find, string-key insert, Lua-comparator sort leaves (`4d31dcb`..`b83e0b2`)
 - [x] Phase 95: lean cached single-class `string.match()` leaf (`a85d988`)
 - [x] Phase 96: content-deduplicated compiled pattern-class cache (`9b9d0e8`)
+- [x] Phase 97: specialized all-string default `table.sort` path (`9c67337`)
 
 ## Queue
 - [ ] Direct dense-integer array-growth path in `lj_tab_setinth()`/`lj_tab_set()` (`src/lj_tab.c`): when appending sequential integer keys to a table whose hash part is empty, grow the array part without a full `rehashtab()`/`lj_tab_resize()` count-and-reinsert at each growth step, keeping `bestasize()` shape/sizing and the sparse/hash fallbacks. Target: callbacks macro 2.0M `rehashtab` calls (20/round, 13.3% gprof); tables macro 3.19M `lj_tab_resize` calls (4.35%).
-- [ ] Specialized all-string default `table.sort` path (`src/lib_table.c`): detect an all-string array once and instantiate `AUXSORT_FUNC` with a direct `lj_str_cmp()` comparator, eliminating per-comparison type dispatch and metamethod fallback; mixed/metatable arrays keep `sort_comp_def()`. Target: parse macro `auxsort_def` 11.54% gprof; tables macro `auxsort_def` 4.35% and `lj_str_cmp` 6.54M calls (6.52%).
 - [ ] Fast-path stock buffer userdata finalization in `gc_finalize()` (`src/lj_gc.c`): when a `UDTYPE_BUFFER` userdata's resolved `__gc` is the built-in `buffer_method___gc`, release its buffer storage directly instead of paying the generic `gc_call_finalizer()` pcall/hook save-restore; keep the generic path for overridden metatables/finalizers, hooks and cdata. Target: alloc macro 2.4M `gc_call_finalizer` + 2.4M `lj_cf_buffer_method___gc` calls (2.47% each gprof) beside 20.99% `gc_onestep`.
 
 ## Avoid (already done or measured/rejected)
