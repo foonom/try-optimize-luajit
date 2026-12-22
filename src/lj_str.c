@@ -22,20 +22,23 @@
 /* Ordered compare of strings. Assumes string data is 4-byte aligned. */
 int32_t LJ_FASTCALL lj_str_cmp(GCstr *a, GCstr *b)
 {
+  const char *sa = strdata(a), *sb = strdata(b);
   MSize i, n = a->len > b->len ? b->len : a->len;
   for (i = 0; i < n; i += 4) {
     /* Note: innocuous access up to end of string + 3. */
-    uint32_t va = *(const uint32_t *)(strdata(a)+i);
-    uint32_t vb = *(const uint32_t *)(strdata(b)+i);
+    uint32_t va = *(const uint32_t *)(sa+i);
+    uint32_t vb = *(const uint32_t *)(sb+i);
     if (va != vb) {
 #if LJ_LE
       va = lj_bswap(va); vb = lj_bswap(vb);
 #endif
-      i -= n;
-      if ((int32_t)i >= -3) {
-	va >>= 32+(i<<3); vb >>= 32+(i<<3);
-	if (va == vb) break;
+      {
+	/* Mask bytes past the shorter string without a data-dependent branch. */
+	uint32_t x = 4u - (n - i);
+	uint32_t sh = (x << 3) & (0u - (uint32_t)(x <= 3));
+	va >>= sh; vb >>= sh;
       }
+      if (va == vb) break;
       return va < vb ? -1 : 1;
     }
   }
