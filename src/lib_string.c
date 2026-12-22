@@ -411,6 +411,37 @@ static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
   return ms->pc_memo;
 }
 
+/* Cache lookup for the single-class leaves, which have no MatchState to keep
+** the last descriptor in. Cold installs still go through bclass_install().
+*/
+static LJ_NOINLINE PClassSlot *bclass_install_leaf(lua_State *L,
+						   const char *p, int slot)
+{
+  MatchState ms;
+  ms.L = L;
+  return bclass_install(&ms, p, slot);
+}
+
+static LJ_AINLINE PClassSlot *bclass_lookup_leaf(lua_State *L, const char *p)
+{
+  global_State *g = G(L);
+  int h = pclass_hash(p);
+  int i = h;
+  do {
+    PClassSlot *pc = &g->pclass[i];
+    if (pc->p == NULL)
+      return bclass_install_leaf(L, p, i);
+    if (pc->p == p) {
+      uint8_t j = 0, len = pc->len;
+      while (j < len && pc->src[j] == (uint8_t)p[j]) j++;
+      if (j == len)
+	return pc;
+    }
+    i = (i + 1) & (LJ_PCLASS_N - 1);
+  } while (i != h);
+  return bclass_install_leaf(L, p, -1);
+}
+
 /* Test one byte against a compiled class descriptor. Frequent single-char
 ** classes test the lj_char_bits table (with the optional negation folded in);
 ** everything else tests its accept map.
@@ -1269,6 +1300,108 @@ static LJ_AINLINE const char *pattern_lit_match(MatchState *ms,
   return s + n;
 }
 
+/* Recognise a pattern that is exactly one character-class item (`[class]' or
+** `%class') with no captures, quantifiers, anchor or tail. Such a pattern's
+** first match is found by scanning for the class match alone, without the
+** MatchState/pattern_prefix machinery or a recursive match() call. Malformed
+** or extended patterns return 0 and take the normal path (which reports
+** syntax errors exactly as before).
+*/
+static LJ_AINLINE int pattern_single_class(const char *p, MSize len,
+					   const char **pep)
+{
+  if (len < 2)
+    return 0;
+  if (*p == L_ESC) {
+    int c = uchar(p[1]);
+    if (len != 2 || c == '\0' || c == 'b' || c == 'f' ||
+	lj_char_isdigit(c))
+      return 0;
+    *pep = p + 2;
+    return 1;
+  }
+  if (*p == '[') {
+    const char *q = p + 1;
+    const char *pe = p + len;
+    if (*q == '^') q++;
+    do {
+      if (q >= pe || *q == '\0')
+	return 0;  /* Malformed: let the normal path report it. */
+      if (*q++ == L_ESC && q < pe && *q != '\0')
+	q++;  /* Skip escaped class byte. */
+    } while (q < pe && *q != ']');
+    if (q >= pe || *q != ']')
+      return 0;
+    q++;
+    if (q != pe)
+      return 0;  /* Not the whole pattern. */
+    *pep = q;
+    return 1;
+  }
+  return 0;
+}
+
+/* First position at or after s where the compiled class descriptor matches,
+** or NULL if the rest of the source has no match. */
+static LJ_AINLINE const char *bclass_slot_find(PClassSlot *pc, const char *s,
+					       const char *e)
+{
+  uint32_t cb = pc->cbits;
+  if (cb) {
+    uint32_t t = cb & 0x7f;
+    if (cb & 0x80)
+      while (s < e && lj_char_isa(uchar(*s), t)) s++;
+    else
+      while (s < e && !lj_char_isa(uchar(*s), t)) s++;
+  } else {
+    const uint32_t *map = pc->map;
+    while (s < e) {
+      int c = uchar(*s);
+      if ((map[c >> 5] >> (c & 31)) & 1u) break;
+      s++;
+    }
+  }
+  return s < e ? s : NULL;
+}
+
+/* First position at or after s where the single compiled class at p matches,
+** or NULL if the rest of the source has no match. Uses the cached accept
+** descriptor even on short subjects, and falls back to source parsing only
+** for classes too long to cache.
+*/
+static const char *bclass_leaf_find(lua_State *L, const char *p,
+				    const char *ep, const char *s, const char *e)
+{
+  PClassSlot *pc = bclass_lookup_leaf(L, p);
+  if (LJ_LIKELY(pc != NULL))
+    return bclass_slot_find(pc, s, e);
+  if (*p == '[') {
+    const char *ec = ep - 1;
+    while (s < e && !matchbracketclass(uchar(*s), p, ec))
+      s++;
+  } else {
+    int cl = uchar(p[1]);
+    while (s < e && !match_class(uchar(*s), cl))
+      s++;
+  }
+  return s < e ? s : NULL;
+}
+
+static LJ_NOINLINE int str_find_class(lua_State *L, GCstr *s,
+				      MSize st, const char *p, const char *ep)
+{
+  const char *src = strdata(s);
+  const char *q = bclass_leaf_find(L, p, ep, src + st, src + s->len);
+  if (LJ_LIKELY(q != NULL)) {
+    int32_t pos = (int32_t)(q - src);
+    setintV(L->top-2, pos + 1);
+    setintV(L->top-1, pos + 1);
+    return 2;
+  }
+  setnilV(L->top-1);
+  return 1;
+}
+
 static int str_find_aux(lua_State *L, int find)
 {
   TValue *o = L->base;
@@ -1326,6 +1459,11 @@ static int str_find_aux(lua_State *L, int find)
     const char *pstr = strdata(p);
     const char *sstr = strdata(s) + st;
     int anchor = 0;
+    if (find) {
+      const char *cep;
+      if (pattern_single_class(pstr, p->len, &cep))
+	return str_find_class(L, s, st, pstr, cep);
+    }
     if (*pstr == '^') { pstr++; anchor = 1; }
     ms.L = L;
     ms.pc_memo = NULL;
@@ -1710,6 +1848,117 @@ string_gsub_lit_entry(lua_State *L)
   return 2;
 }
 
+/* Append one replacement for a single-byte class match. This mirrors
+** add_s()/add_value() with no captures (level == 0), without making
+** string_gsub_core()'s add_value() have a second caller (which would defeat
+** its inlining into the general gsub loop).
+*/
+static LJ_AINLINE void add_class_value(lua_State *L, luaL_Buffer *b,
+				       const char *s, GSubRepl r)
+{
+  if (r.s != NULL) {
+    size_t i, l = r.l;
+    const char *news = r.s;
+    for (i = 0; i < l; i++) {
+      if (news[i] != L_ESC) {
+	luaL_addchar(b, news[i]);
+      } else {
+	i++;  /* skip ESC */
+	if (!lj_char_isdigit(uchar(news[i]))) {
+	  luaL_addchar(b, news[i]);
+	} else if (news[i] == '0' || news[i] == '1') {
+	  luaL_addchar(b, *s);  /* %0 or first (only) capture = whole match. */
+	} else {
+	  lj_err_caller(L, LJ_ERR_STRCAPI);
+	}
+      }
+    }
+    return;
+  }
+  switch (lua_type(L, 3)) {
+  case LUA_TFUNCTION: {
+    lua_pushvalue(L, 3);
+    lua_pushlstring(L, s, 1);
+    lua_call(L, 1, 1);
+    break;
+    }
+  case LUA_TTABLE:
+    lua_pushlstring(L, s, 1);
+    lua_gettable(L, 3);
+    break;
+  default:
+    break;
+  }
+  if (!lua_toboolean(L, -1)) {  /* nil or false? */
+    lua_pop(L, 1);
+    lua_pushlstring(L, s, 1);  /* keep original text */
+  } else if (!lua_isstring(L, -1)) {
+    lj_err_callerv(L, LJ_ERR_STRGSRV, luaL_typename(L, -1));
+  }
+  luaL_addvalue(b);  /* add result to accumulator */
+}
+
+/* gsub() for a single character-class pattern: each match is one byte, so
+** the replacement loop skips match() recursion and reuses one compiled class
+** descriptor for the whole scan.
+*/
+static LJ_NOINLINE int string_gsub_class(lua_State *L, const char *src,
+					 size_t srcl, const char *p, int max_s,
+					 GSubRepl repl)
+{
+  const char *e = src + srcl;
+  const char *s = src;
+  PClassSlot *pc = bclass_lookup_leaf(L, p);
+  uint32_t ptag = pc->tag;
+  luaL_Buffer b;
+  int n = 0;
+  luaL_buffinit(L, &b);
+  while (n < max_s) {
+    const char *q = bclass_slot_find(pc, s, e);
+    if (q == NULL) break;
+    if (q > s) {
+      luaL_addlstring(&b, s, (size_t)(q - s));
+      s = q;
+    }
+    n++;
+    add_class_value(L, &b, s, repl);
+    s++;
+    if (LJ_UNLIKELY(repl.s == NULL && pc->tag != ptag)) {
+      /* A function/table replacement may have run patterns and evicted the
+      ** cached descriptor; re-resolve it for the remaining matches. */
+      pc = bclass_lookup_leaf(L, p);
+      ptag = pc->tag;
+    }
+  }
+  luaL_addlstring(&b, s, (size_t)(e - s));
+  luaL_pushresult(&b);
+  lua_pushinteger(L, n);
+  return 2;
+}
+
+/* Fast entry for gsub() with a single character-class pattern and string
+** arguments. Mirrors the argument handling of string_gsub_core(), then runs
+** the class leaf directly without touching the normal core's hot path.
+*/
+static LJ_NOINLINE int string_gsub_class_entry(lua_State *L, GCstr *s,
+					       const char *p, const char *cep)
+{
+  const char *src = strdata(s);
+  size_t srcl = s->len;
+  int tr = lua_type(L, 3);
+  int max_s = luaL_optint(L, 4, (int)(srcl + 1));
+  GSubRepl repl;
+  if (!(tr == LUA_TNUMBER || tr == LUA_TSTRING ||
+	tr == LUA_TFUNCTION || tr == LUA_TTABLE))
+    lj_err_arg(L, 3, LJ_ERR_NOSFT);
+  repl.s = NULL;
+  repl.l = 0;
+  if (tr == LUA_TNUMBER || tr == LUA_TSTRING)
+    repl.s = lua_tolstring(L, 3, &repl.l);
+  UNUSED(cep);
+  return string_gsub_class(L, src, srcl, p, max_s, repl);
+}
+
 static LJ_NOINLINE int string_gsub_core(lua_State *L)
 {
   size_t srcl, plen;
@@ -1775,12 +2024,16 @@ LJLIB_CF(string_gsub)
 {
   TValue *o = L->base;
   if (LJ_LIKELY(o+1 < L->top && tvisstr(o) && tvisstr(o+1))) {
-    MSize sl = strV(o)->len;
-    if (sl >= LJ_LIT_SRC_MIN) {
-      const char *p = strdata(strV(o+1));
+    GCstr *pstr = strV(o+1);
+    const char *p = strdata(pstr);
+    const char *cep;
+    if (pattern_single_class(p, pstr->len, &cep) &&
+	(size_t)(cep - p) <= LJ_PCLASS_MAXSRC)
+      return string_gsub_class_entry(L, strV(o), p, cep);
+    if (strV(o)->len >= LJ_LIT_SRC_MIN) {
       if (*p != '^') {
 	ptrdiff_t n = pattern_lit_run(p);
-	if (n > LJ_LIT_RUN_MIN && (size_t)sl > (size_t)n * 8)
+	if (n > LJ_LIT_RUN_MIN && (size_t)strV(o)->len > (size_t)n * 8)
 	  return string_gsub_lit_entry(L);
       }
     }
