@@ -350,12 +350,13 @@ AUXSORT_FUNC(auxsort_def, sort_comp_def)
 
 /* Lua-side quicksort for explicit Lua comparators. Keeping the partition
 ** loop in Lua lets the comparator calls be recorded and executed by the JIT
-** instead of paying a C->Lua callback entry for every comparison. The
-** algorithm, comparison order and cached-value behaviour match auxsort_lua().
-** CHECK_tab(t) makes the generated table accesses raw (TGETR/TSETR), so
-** metatables are ignored exactly like sort_get()/sort_set(). The helper
-** returns false instead of calling error(), and table_sort() raises the
-** canonical C error below, preserving the C error and stack trace.
+** instead of paying a C->Lua callback entry for every comparison. A single
+** state-machine loop avoids nested-loop trace churn and small partitions
+** finish with insertion sort to cut comparator call count. CHECK_tab(t) makes
+** the generated table accesses raw (TGETR/TSETR), so metatables are ignored
+** exactly like sort_get()/sort_set(). The helper returns false instead of
+** calling error(), and table_sort() raises the canonical C error below,
+** preserving the C error and stack trace.
 */
 LJLIB_LUA(table_sort_lua) /*
   function(t, cmp, n)
@@ -374,6 +375,11 @@ LJLIB_LUA(table_sort_lua) /*
           l = stack[sp-1]
           u = stack[sp]
           sp = sp - 2
+        elseif u - l < 8 then
+          i = l + 1
+          vi = t[i]
+          j = i - 1
+          state = 3
         else
           mid = (l + u) >> 1
           q = t[u]
@@ -392,7 +398,7 @@ LJLIB_LUA(table_sort_lua) /*
         else
           state = 2
         end
-      else
+      elseif state == 2 then
         j = j - 1
         if j < l then
           q = t[i]
@@ -428,6 +434,24 @@ LJLIB_LUA(table_sort_lua) /*
             t[i] = vj
             t[j] = vi
             state = 1
+          end
+        end
+      else
+        if j >= l and cmp(vi, t[j]) then
+          t[j+1] = t[j]
+          j = j - 1
+        else
+          t[j+1] = vi
+          i = i + 1
+          if i <= u then
+            vi = t[i]
+            j = i - 1
+          else
+            if sp == 0 then return true end
+            l = stack[sp-1]
+            u = stack[sp]
+            sp = sp - 2
+            state = 0
           end
         end
       end

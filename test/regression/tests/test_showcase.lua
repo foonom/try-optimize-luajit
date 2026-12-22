@@ -221,10 +221,22 @@ h.eq(tonumber(claimed_w2), w2, "the stated ±2% count matches the table")
 h.eq(tonumber(claimed_wn2), n, "the ±2% denominator is the whole table")
 
 -- The file-count claim lives in the result bullets because it is about the
--- `-jv` trace check, and it is exactly what went stale before.
-local claimed_files = section:match("trace counts are identical for all (%d+) benchmark files")
+-- `-jv` trace check, and it is exactly what went stale before. A refresh may
+-- state either full identity or an explicit matched subset (the Lua-comparator
+-- sort helper adds a few traces in algorithms.lua); require the stated total
+-- to be the real file count and the matched subset to be in range.
+local claimed_same, claimed_files =
+  section:match("trace counts are identical for all (%d+) benchmark files")
+if claimed_same then
+  claimed_files = claimed_same
+else
+  claimed_same, claimed_files =
+    section:match("trace counts are identical for (%d+) of (%d+) benchmark files")
+end
 h.eq(tonumber(claimed_files), #files,
   "the comparison states the real number of benchmark files")
+h.ok(tonumber(claimed_same) ~= nil and tonumber(claimed_same) <= #files,
+  "the comparison states how many benchmark files have identical trace counts")
 
 -- SHOWCASE.md must quote the same headline numbers as the log it summarizes.
 local tokens = {

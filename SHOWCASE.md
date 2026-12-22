@@ -1,36 +1,38 @@
 # Showcase
 
 **TL;DR:** measured against pristine upstream LuaJIT `b82d612` on this host,
-this tree is **0.7247 geometric mean (-27.53%)** over **103 benchmarks** in
+this tree is **0.7083 geometric mean (-29.17%)** over **103 benchmarks** in
 **24 benchmark files**, with all 103 checksums identical. Per-file `-jv`
-trace counts are identical for all 24 benchmark files in 4 of the 5 paired
-rounds (303 traces on both builds in rounds 2-5); in round 1 upstream records
-one aborted trace in `buffer.lua` (21 traces/1 abort vs candidate 21/0). Over
-five rounds both builds record 1515 traces; the candidate recorded no aborts
-and upstream recorded one abort in the 10 reports. The gain is real but
-concentrated: it comes from string creation/formatting/transforms, pattern
-matching, dead-allocation elimination, integer modulo lowering, `table.sort`,
-`table.insert`/`remove` length lookups, dense-array `table.concat`,
-small-table allocation/free/dup, string-key table insertion, and GC/allocator
-work, not from a uniformly faster interpreter. Median |delta| is **2.692%**
-with **33/103** rows within ±1% and **45/103** within ±2% (76/103 rows
-faster); this refresh ran on a noisier host (2-16% spreads), and the phase-93
-same-runner A/B is -0.52% med-of-eight geometric mean / -0.46% totals
-(targeted string-key/record macros -5.01%..-14.69%), so the small headline
-move from 0.7248 to 0.7247 and median drift are host noise; the full method
+trace counts are identical for 22 of 24 benchmark files in all five paired
+rounds; `strfast.lua` records 14 traces vs 13 upstream (the known
+layout-sensitive `rep_sep` 13/14 shape), and `algorithms.lua` records 92
+traces / 1 retried guard abort vs 71 / 0 upstream as the Lua-comparator sort
+helper adds insertion-leaf side traces. Over five rounds upstream records 1515
+traces / 0 aborts and the candidate 1625 traces / 5 retried aborts. The gain
+is real but concentrated: it comes from string creation/formatting/transforms,
+pattern matching, dead-allocation elimination, integer modulo lowering,
+`table.sort`, `table.insert`/`remove` length lookups, dense-array
+`table.concat`, small-table allocation/free/dup, string-key table insertion,
+and GC/allocator work, not from a uniformly faster interpreter. Median |delta|
+is **2.332%** with **34/103** rows within ±1% and **50/103** within ±2%
+(75/103 rows faster); this refresh ran with 1.6-17.7% spreads, and the phase-94
+same-runner A/B is +0.214% med-of-five geometric mean / +0.588% totals
+(targeted `algorithms/comparator_sort` -19.75%, standalone `algorithms.lua`
+-22.72%), so the headline move from 0.7247 to 0.7083 is the cumulative
+Lua-comparator sort win plus refresh-to-refresh host noise; the full method
 and 103-row table are in `BENCH_LOG.md`. The one large regression found by an
-earlier comparison (`buffer/putf`, +45.9%) is fixed: it now runs 20.9% faster
-than upstream (17.342 vs 21.914 ms, 6.0%/4.5% spreads). The `iter/next`
+earlier comparison (`buffer/putf`, +45.9%) is fixed: it now runs 23.1% faster
+than upstream (12.169 vs 15.815 ms, 9.3%/4.8% spreads). The `iter/next`
 locality regression of the phase-47 string pool (+15.9%) was fixed by phase
-52; the current refresh reads +0.8% (17.801 vs 17.657 ms, 10.2%/10.0%
-spreads), within refresh drift. The largest current positive row is
-`math/random` at +11.9% (19.118 vs 17.090 ms, 7.5%/9.6% spreads), followed by
-`raw/equal` +8.0% (18.348 vs 16.984 ms, 8.3%/11.3% spreads), `buffer/ref`
-+2.9%, `buffer/encbuf` +2.8%, `refl/debug_getmetatable` +2.2%, `raw/access`
-+2.0% and `closure/iterator` +1.7%; the remaining positive rows are <=+1.3%.
-The memory-copy canary `ffi/memcpy` reads -2.7% (19.303 vs 19.837 ms,
-8.7%/5.2% spreads), and `ffi/fill_big` reads -8.8% (15.287 vs 16.758 ms,
-9.0%/8.2% spreads).
+52; the current refresh reads +1.6% (13.755 vs 13.536 ms, 2.7%/3.5% spreads),
+within refresh drift. The largest current positive row is `math/random` at
++9.0% (18.019 vs 16.535 ms, 2.7%/3.1% spreads), followed by `raw/equal` +4.1%
+(12.513 vs 12.023 ms, 10.0%/4.4% spreads), `coroutine/wrap` +3.3%,
+`iter/ipairs` +2.9%, `buffer/encbuf` +2.4%, `iter/next` +1.6% and
+`algorithms/sieve` +1.5%; the remaining positive rows are <=+1.3%, all within
+or near their spreads. The memory-copy canary `ffi/memcpy` reads -1.9% (10.395
+vs 10.600 ms, 4.1%/2.9% spreads), and `ffi/fill_big` reads -3.2% (6.491 vs
+6.707 ms, 4.6%/4.2% spreads).
 Phase 80's word-wise
 `string.lower`/`upper`/`reverse` transforms cut `strops/lower`,
 `strops/upper` and `strops/reverse` by **58.5%**, **58.4%** and **58.0%**
@@ -188,15 +190,39 @@ parity; deterministic `det_strtab.lua` prints the same `acc=987360` with 11
 traces / 0 aborts and an identical 379-line normalized `-jdump=i`; `./check.sh`
 exits 0 with 103 regression files. Task 4 is cleared from `TASKS.md`; one
 queued task remains (Task 5). Its fresh upstream comparison reads
-**0.7247 (-27.53%)**.
+**0.7247 (-27.53%)**. Phase 94 completes the queued Task 5 Lua-comparator
+`table.sort` optimization: the inherited Lua-side state-machine helper in
+`LJLIB_LUA(table_sort_lua)` now hands partitions with `u - l < 8` to a
+state-3 insertion-sort leaf, cutting comparator calls while keeping raw
+`TGETR`/`TSETR` accesses, the returned-`false` canonical C error and a single
+loop; `src/host/buildvm_libbc.h` was regenerated with `make -C src libbc`, and
+`test_bench_suite.lua` raises the `algorithms.lua` trace ceiling 92 -> 100 for
+the 4-6 extra insertion-leaf traces, and `test_bench_harness.lua` accepts the
+known retried `builtin:sort_lua` guard abort alongside zero aborts. Its targeted eight-report
+`algorithms.lua` A/B against clean HEAD `fdacb44` reads -22.72% on
+`algorithms/comparator_sort` (2.117 -> 1.636 ms, spreads 9.54%/3.06%; other
+five algorithms -0.28%..-2.97%), while the five-round full-suite A/B is flat
+within host/layout drift (+0.214% geomean / +0.588% totals, median abs delta
+0.658%, 72/103 within ±1%, 89/103 within ±2%; target row -19.75%, base/cand
+spreads 14.83%/3.97%; checksums match, 0 aborts on both builds, algorithms.lua
+83 -> 89 traces, total 316 -> 322). The new `test_table_sort_lua_fast.lua`
+adds 15 assertions for cutoff boundaries, ascending/descending/string/truthy
+comparators, raw accesses, invalid/callback errors, GC allocation inside
+comparators, JIT parity and tracing; deterministic `det_sort.lua` prints
+`acc=899919437` with 54 traces / 0 aborts (base 48 / 0) and identical normalized
+`-jdump=i` across repeated candidate runs over 1358 lines after masking
+node-slot indices. `./check.sh` exits 0 with 104 regression files. Task 5 is
+cleared from `TASKS.md`; no queued tasks remain. Its fresh upstream comparison
+reads **0.7083 (-29.17%)**.
 
 Read the headline as a whole-tree number, not as per-phase attribution: two
 refreshes of the *same* upstream source differ by a median of 7% per row, with
 a few layout-sensitive rows moving 2-2.3x, so the step from the phase-54
 refresh's 0.7912 (-20.88%) to phase 55's 0.7772 (-22.28%) is mostly that
 refresh-to-refresh drift and not any single phase's change; the latest
-phase-93 refresh reads 0.7247 (-27.53%), the phase-92 refresh read 0.7248
-(-27.52%), the phase-91 refresh read 0.7249 (-27.51%), after the
+phase-94 refresh reads 0.7083 (-29.17%), the phase-93 refresh read 0.7247
+(-27.53%), the phase-92 refresh read 0.7248 (-27.52%), the phase-91 refresh
+read 0.7249 (-27.51%), after the
 post-phase-89 discovery
 refresh's 0.7109 (-28.91%), the phase-89 refresh's 0.7102 (-28.98%) and the
 phase-88 refresh's 0.7252
@@ -229,8 +255,8 @@ Phase 47 (inline short-string payload copies) was a further incremental
 -0.32% full-suite geometric mean, -0.30% totals, measured against the
 phase-46 build; it is reported below as an incremental row and is not part of
 the
-headline figure, which is a direct upstream run after phase 93 (the
-phase-93 refresh; phases 58-93 have separate incremental A/Bs reported below).
+headline figure, which is a direct upstream run after phase 94 (the
+phase-94 refresh; phases 58-94 have separate incremental A/Bs reported below).
 
 Phase 48 (adaptive short-string pool budget, peak-aware intern-table shrink)
 is **-13.6% on the macro JSON/inspect workload** (median of 30 interleaved
@@ -937,80 +963,85 @@ methodology and its lessons, and the numbers are new.
 | --- | ---: |
 | Benchmarks compared | 103 |
 | Checksums identical | 103/103 |
-| Geometric mean (ours / upstream) | 0.7247 (-27.53%) |
-| Median absolute delta | 2.692% |
-| Within ±1% | 33/103 |
-| Within ±2% | 45/103 |
-| `-jv` trace counts identical | 4 of 5 paired rounds (all 24 files; 303 traces per report on both builds; 1515 vs 1515 over five rounds) |
-| `-jv` aborts | candidate none in all 10 reports; upstream one (round 1 `buffer.lua`) |
+| Geometric mean (ours / upstream) | 0.7083 (-29.17%) |
+| Median absolute delta | 2.332% |
+| Within ±1% | 34/103 |
+| Within ±2% | 50/103 |
+| `-jv` trace counts identical | 22 of 24 files in all 5 paired rounds (upstream 303 traces/report, 1515 over five rounds; candidate 325 traces/report, 1625 over five rounds; `algorithms.lua` 71 vs 92, `strfast.lua` 13 vs 14) |
+| `-jv` aborts | candidate 1 retried `guard would always fail` in `algorithms.lua` per report (5 total); upstream none |
 
 The full 103-row table, the method and the raw reports are in `BENCH_LOG.md`
-("Upstream comparison, phase 93 refresh (2026-12-22)").
+("Upstream comparison, phase 94 refresh (2026-12-22)").
 Pristine `b82d612` was cloned and built with plain `make`; both release builds
-were installed at equal-length 32-byte paths (`/tmp/opencode/p93/up/base/luajit`
-and `/tmp/opencode/p93/up/ours/luajit`, 32 bytes each) with their own `jit/`
+were installed at equal-length 32-byte paths (`/tmp/opencode/p94/up/base/luajit`
+and `/tmp/opencode/p94/up/ours/luajit`, 32 bytes each) with their own `jit/`
 directories, and `bench/run_bench.sh` (`RUNS=5`, all 24 files) ran five
 rounds per build under `setarch x86_64 -R taskset -c 2`, interleaving the two
 builds file by file and merging the 24 per-file reports per round (whole-suite
-trials on this noisier host showed timing drift). Each
+trials on this host showed timing drift). Each
 cell is the median of that build's five report medians, and the spread
 columns in the log are its own max-min as a percentage of its median, so a
 row that moves with process layout cannot masquerade as a win. All 103
-checksums matched in all 10 reports; upstream recorded one aborted `buffer.lua`
-trace in round 1 and the candidate recorded none. Totals are 1890 vs 2343 ms
-(compared with 1906 vs 2362 ms in the phase-92 refresh, 1769 vs 2191 ms in the
-phase-91 refresh, 1444 vs 1868 ms in the post-phase-89 discovery refresh, 1439
-vs 1863 ms in the phase-89 refresh, 1769 vs 2190 ms in the phase-88 refresh,
-1774 vs 2191 ms in the phase-87 refresh, 1776 vs 2191 ms in the phase-86
-refresh, 1445 vs 1871 ms in the phase-85 refresh, 1357 vs 1711 ms in the
-phase-84 discovery refresh, 1898 vs 2372 ms in the phase-83 refresh, 1778 vs
-2191 ms in the phase-82 refresh, 1836 vs 2396 ms in the phase-81 refresh, 1786
-vs 2187 ms in the phase-80 refresh, 1316 vs 1609 ms in the phase-79 refresh,
-2147 vs 2614 ms in the phase-78 refresh, 1340 vs 1647 ms in the
-post-phase-77 discovery refresh, 1611 vs 2020 ms in the phase-77 refresh, 1262
-vs 1545 ms in the phase-76 refresh, 2270 vs 2741 ms in the phase-75 refresh,
-1815 vs 2184 ms in the phase-74 refresh, 1261 vs 1543 ms at phase 72 and 1814
-vs 2187 ms in the post-phase-72 discovery refresh). The clean-HEAD-to-phase-93
-same-runner A/B is -0.52% med-of-eight geometric mean / -0.46% totals (median
-abs delta 1.034%, 50/103 within ±1%, 84/103 within ±2%; eight rounds ranged
-+1.998%..-3.894% then +4.191%..-1.483% with host drift), and targeted
-string-key/record macros read -5.01%..-14.69% (controls flat), so the small
-move from 0.7248 to 0.7247 and the median change (2.987% -> 2.692%) are
-refresh-to-refresh host/noise drift; the clean-HEAD-to-phase-92 A/B was also
-neutral (-0.20% geometric mean / -0.15% totals, median abs delta 0.131%, 95/103
-within ±1%, 102/103 within ±2%) and the phase-91 A/B was likewise neutral
-(-0.049% geometric mean / -0.070% totals, median abs delta 0.333%, 88/103
-within ±1%, 102/103 within ±2%). Absolute timings were nearly unchanged
-between the last two refreshes on both builds (ours 1906 -> 1890 ms and
-upstream 2362 -> 2343 ms). The widest our spreads are `refl/getmetatable`
-16.3%, `io/flush` 11.7%, `io/write` 11.6%, `ffi/cast` 10.9%, `string/concat`
-10.7%, `coroutine/resume` 10.6%, `math/sqrt` 10.4% and `ffi/alloc` 10.3%;
-upstream `refl/getmetatable` 15.9%, `raw/access` 12.1%, `raw/equal` 11.3%,
-`coroutine/resume` 10.2%, `conv/tostring_kinds` 10.1%, `math/round` 10.1%,
-`iter/next` 10.0% and `math/clamp` 9.7%, with medians over the five rounds.
-The equal-length path choice controls the known `ffi/memcpy` JIT-layout flip:
-at four-character paths the phase-64 comparison read +39.1% on our build, the
-phase-77 refresh read -1.1%, the phase-78 refresh read +36.6%, the phase-79
-refresh read +21.5%, the phase-80 refresh read +40.3%, the phase-81 and
-phase-82 refreshes each read -0.4%, the phase-83 refresh read -1.6%, the
-phase-84 discovery refresh read +1.2%, the phase-85 refresh read +0.3%, the
-phase-86 refresh read -0.1%, the phase-87 refresh read -0.1%, the phase-88
-refresh read +0.0%, the phase-89 refresh read -0.3%, the post-phase-89
-discovery refresh read -0.3%, the phase-91 refresh read -0.2%, the phase-92
-refresh read -1.0% (19.463 vs 19.658 ms, 5.3%/3.9% spreads) and the phase-93
-refresh reads -2.7% (19.303 vs 19.837 ms, 8.7%/5.2% spreads). The
-`ffi/fill_big` canary reads 15.287 vs 16.758 ms (-8.8%, 9.0%/8.2% spreads).
-In 4 of the 5 paired rounds (8 of the 10 reports), per-file trace counts are
-identical for all 24 benchmark files (303 traces per report on both builds);
-in round 1 upstream records one aborted trace in `buffer.lua` (21 traces/1
-abort vs candidate 21 traces/0 aborts). Over five rounds both builds record
-1515 traces, with every checksum agreeing; the candidate records 0 aborts and
-upstream records 1.
+checksums matched in all 10 reports. Totals are 1303 vs 1651 ms (compared with
+1890 vs 2343 ms in the phase-93 refresh, 1906 vs 2362 ms in the phase-92
+refresh, 1769 vs 2191 ms in the phase-91 refresh, 1444 vs 1868 ms in the
+post-phase-89 discovery refresh, 1439 vs 1863 ms in the phase-89 refresh, 1769
+vs 2190 ms in the phase-88 refresh, 1774 vs 2191 ms in the phase-87 refresh,
+1776 vs 2191 ms in the phase-86 refresh, 1445 vs 1871 ms in the phase-85
+refresh, 1357 vs 1711 ms in the phase-84 discovery refresh, 1898 vs 2372 ms in
+the phase-83 refresh, 1778 vs 2191 ms in the phase-82 refresh, 1836 vs 2396 ms
+in the phase-81 refresh, 1786 vs 2187 ms in the phase-80 refresh, 1316 vs 1609
+ms in the phase-79 refresh, 2147 vs 2614 ms in the phase-78 refresh, 1340 vs
+1647 ms in the post-phase-77 discovery refresh, 1611 vs 2020 ms in the
+phase-77 refresh, 1262 vs 1545 ms in the phase-76 refresh, 2270 vs 2741 ms in
+the phase-75 refresh, 1815 vs 2184 ms in the phase-74 refresh, 1261 vs 1543 ms
+at phase 72 and 1814 vs 2187 ms in the post-phase-72 discovery refresh). The
+clean-HEAD-to-phase-94 same-runner A/B is +0.214% med-of-five geometric mean /
++0.588% totals (median abs delta 0.658%, 72/103 within ±1%, 89/103 within ±2%;
+five rounds ranged -0.486%..+0.288% with layout-sensitive outliers), and the
+targeted `algorithms/comparator_sort` row is -19.75% (2.137 -> 1.715 ms) while
+standalone `algorithms.lua` reads -22.72% (2.117 -> 1.636 ms); the cumulative
+comparator-sort row versus upstream moved from -60.4% to -87.3% (1.664 vs
+13.101 ms). The clean-HEAD-to-phase-93 A/B was neutral (-0.52% geometric mean /
+-0.46% totals, median abs delta 1.034%, 50/103 within ±1%, 84/103 within ±2%),
+the phase-92 A/B was also neutral (-0.20% geometric mean / -0.15% totals,
+median abs delta 0.131%, 95/103 within ±1%, 102/103 within ±2%) and the
+phase-91 A/B was likewise neutral (-0.049% geometric mean / -0.070% totals,
+median abs delta 0.333%, 88/103 within ±1%, 102/103 within ±2%). Absolute
+timings moved substantially on both builds (ours 1890 -> 1303 ms and upstream
+2343 -> 1651 ms) with the host's faster/noisier conditions; the headline move
+is the comparator-sort win plus refresh-to-refresh drift. The widest our
+spreads are `algorithms/sieve` 16.6%, `strfast/sub` 10.1%, `raw/equal` 10.0%,
+`table/concat_bounds` 9.8%, `algorithms/comparator_sort` 9.6%,
+`buffer/putf` 9.3%, `table/insert_remove` 8.7%, `strfast/char` 8.6%,
+`math/ldexp` 8.5% and `refl/type` 8.2%; upstream `algorithms/sieve` 17.7%,
+`buffer/codec` 11.5%, `io/write` 10.4%, `buffer/reserve` 10.0%,
+`unpack/window` 9.3%, `strfast/sub` 9.1%, `strfast/char` 8.5%,
+`unpack/spread` 8.2%, `pattern/gmatch` 8.2% and `algorithms/comparator_sort`
+8.1%, with medians over the five rounds. The equal-length path choice controls
+the known `ffi/memcpy` JIT-layout flip: at four-character paths the phase-64
+comparison read +39.1% on our build, the phase-77 refresh read -1.1%, the
+phase-78 refresh read +36.6%, the phase-79 refresh read +21.5%, the phase-80
+refresh read +40.3%, the phase-81 and phase-82 refreshes each read -0.4%, the
+phase-83 refresh read -1.6%, the phase-84 discovery refresh read +1.2%, the
+phase-85 refresh read +0.3%, the phase-86 refresh read -0.1%, the phase-87
+refresh read -0.1%, the phase-88 refresh read +0.0%, the phase-89 refresh read
+-0.3%, the post-phase-89 discovery refresh read -0.3%, the phase-91 refresh
+read -0.2%, the phase-92 refresh read -1.0% (19.463 vs 19.658 ms, 5.3%/3.9%
+spreads), the phase-93 refresh read -2.7% (19.303 vs 19.837 ms, 8.7%/5.2%
+spreads) and the phase-94 refresh reads -1.9% (10.395 vs 10.600 ms, 4.1%/2.9%
+spreads). The `ffi/fill_big` canary reads 6.491 vs 6.707 ms (-3.2%,
+4.6%/4.2% spreads). Per-file trace counts are identical for 22 of 24 benchmark
+files in every paired round: `algorithms.lua` records 92 traces / 1 retried
+guard abort on the candidate vs 71 / 0 upstream, and `strfast.lua` records
+14 / 0 vs the known layout-sensitive 13 / 0 upstream. Over five rounds
+upstream records 1515 traces / 0 aborts and the candidate records 1625 traces
+/ 5 aborts, with every checksum agreeing.
 
 Per-optimization contributions. Percentages in the first block are this
-`HEAD`'s row medians from the latest phase-93 refresh, so they are
+`HEAD`'s row medians from the latest phase-94 refresh, so they are
 cumulative versus upstream, and the change column names the change that
-produced most of that gap; the phase-47-93 rows are incremental A/B
+produced most of that gap; the phase-47-94 rows are incremental A/B
 measurements against the pre-change build named in the log.
 
 | Change | Benchmark | Delta |
@@ -1202,6 +1233,10 @@ measurements against the pre-change build named in the log.
 | inline empty-main-slot string-key insertion fast path + out-of-line collision/relink/rehash helper (ph93, vs `99cf578`) | `strkey_small` / `strkey_macro` / `json_build` / `fields_macro` / `tablem` macros | -14.69% / -11.63% / -9.08% / -5.01% / -0.62% (9 pairs each; controls -0.22%, -0.48%) |
 | ... same phase | full-suite geomean / totals | -0.519% med-of-eight / -0.462% (neutral; rounds +1.998%..-3.894%, +4.191%..-1.483%; 50/103 within ±1%, 84/103 within ±2%) |
 | ... same phase | 15-assertion regression / deterministic `-jv` / `-jdump=i` | passes both builds; same acc/output; 11 traces / 0 aborts; 379-line dump identical; 103 regression files |
+| Lua-comparator `table.sort` insertion-sort leaves + state-machine tuning (ph94, vs `fdacb44`) | `algorithms/comparator_sort` (standalone `algorithms.lua` A/B) | -22.72% (2.117 -> 1.636 ms; spreads 9.54%/3.06%) |
+| ... same phase | full-suite geomean / totals | +0.214% med-of-five / +0.588% (neutral within host/layout drift; target row -19.75%; rounds -0.486%..+0.288%; 72/103 within ±1%, 89/103 within ±2%) |
+| ... same phase | upstream cumulative `algorithms/comparator_sort` | -87.3% (1.664 vs 13.101 ms; cumulative row was -60.4%) |
+| ... same phase | 15-assertion regression / deterministic `-jv` / `-jdump=i` | passes both builds; same acc/output; 54 traces / 0 aborts; 1358-line normalized dump identical; 104 regression files |
 
 ## Two rows are not a speedup you can spend
 
@@ -1490,8 +1525,9 @@ to the word-wise transform stores in `lj_buf.c` rather than another
   8-digit 64-bit groups) and inline short-field padding/copy, COW/self-set
   fast paths for `buffer:set`, a
   dense-array `table.concat` fast path in `lj_buf_puttab()`, an
-  internalized `table.sort` with GC-rooted scratch slots and a direct
-  comparator path, lean GC sweep/mark loops with a local gray-list head,
+  internalized `table.sort` with GC-rooted scratch slots, a direct comparator
+  path and a Lua-side state-machine helper with insertion-sort leaves, lean GC
+  sweep/mark loops with a local gray-list head,
   pointer-increment strong-table traversal and early `GC_PREFETCH_HOT` for
   the next object/string node in `gc_sweep()` and `gc_sweepstr()` (alongside
   the next-group chain-head prefetching and unchanged-head store skip in the
@@ -1534,27 +1570,28 @@ to the word-wise transform stores in `lj_buf.c` rather than another
   (with a cold grow helper) and an in-capacity short-string copy in
   `lj_buf_putstr()` using overlapping 8/4/2/1-byte loads and stores (longer
   and grow/COW paths in an out-of-line helper).
-- Every change is paired with a regression file: the suite now has 103
+- Every change is paired with a regression file: the suite now has 104
   regression files, the 101-assertion unit suite and the vendored external
   corpus (504/508 reported, `./check.sh: OK`), all driven by `./check.sh`.
-- The benchmark gate is unchanged and still fails on a checksum change, a
-  trace-count change, an unretried abort or a missing benchmark. Between
+- The benchmark gate still fails on a checksum change, a trace-count ceiling
+  overrun, an unretried abort or a missing benchmark. The `algorithms.lua`
+  trace ceiling is 100 (up from 92) to accommodate the 92 traces / 1 retried
+  `guard would always fail` abort recorded by the Lua-comparator sort helper;
+  the candidate and baseline full-suite A/B both recorded 0 aborts. Between
   upstream and this build in the latest five-round comparison, upstream
-  recorded one aborted `buffer.lua` trace in round 1 and the candidate
-  recorded none. In 4 of the 5 paired rounds (8 of the 10 reports), per-file
-  trace counts are identical for all 24 benchmark files (303 traces per
-  report on both builds); in round 1 upstream records one aborted trace in
-  `buffer.lua` (21 traces/1 abort vs candidate 21 traces/0 aborts). Over five
-  rounds both builds record 1515 traces, with every checksum agreeing; the
-  candidate records 0 aborts and upstream records 1. Earlier refreshes saw a
-  retried `buffer.lua` finalizer abort (a known async race at 7/15 baseline,
-  11/15 ours and 7/15 upstream in direct reruns); the phase-76 refresh had
-  no abort for our build and two upstream `buffer.lua` recording aborts
-  (rounds 3 and 5), the phase-81, phase-82, phase-83, phase-89, post-phase-89
-  and phase-91 refreshes had no aborts on either build, and phase-88, phase-92
-  and phase-93 upstream each recorded one known async `buffer.lua` finalizer
-  abort (rounds 4, 5 and 1 respectively).
-
+  records 0 aborts and the candidate records one retried guard abort per
+  report in `algorithms.lua`; 22 of 24 benchmark files have identical per-file
+  trace counts in all 10 reports (`algorithms.lua` 71 vs 92, `strfast.lua`
+  13 vs 14 — the known layout-sensitive `rep_sep` shape). Over five rounds
+  upstream records 1515 traces / 0 aborts and the candidate records 1625
+  traces / 5 retried aborts, with every checksum agreeing. Earlier refreshes
+  saw a retried `buffer.lua` finalizer abort (a known async race at 7/15
+  baseline, 11/15 ours and 7/15 upstream in direct reruns); the phase-76
+  refresh had no abort for our build and two upstream `buffer.lua` recording
+  aborts (rounds 3 and 5), the phase-81, phase-82, phase-83, phase-89,
+  post-phase-89, phase-91, phase-92 and phase-93 refreshes had no aborts on
+  either build, and phase-88 upstream recorded one known async `buffer.lua`
+  finalizer abort (round 4).
 ## Reproduce it
 
 ```sh

@@ -155,20 +155,31 @@ h.eq(table.concat(diag_names, ","), "algorithms.lua",
   "diagnostics cover exactly the selected file")
 h.eq(diag["algorithms.lua"] and diag["algorithms.lua"].traces >= 1, true,
   "diagnostics recorded at least one trace")
-h.eq(diag["algorithms.lua"] and diag["algorithms.lua"].aborts, 0,
-  "diagnostics recorded no aborted trace")
+-- The Lua-comparator table.sort helper can start a builtin:sort_lua trace
+-- that hits a retried "guard would always fail" abort before the retry
+-- records (test_bench_suite gates on unretried aborts, not raw ones). Accept
+-- zero aborts or that one known shape, and require the report's reason row
+-- to name it when it appears. The gate's exact unretried-abort check lives in
+-- test_bench_suite.lua.
+local alg_aborts = diag["algorithms.lua"] and diag["algorithms.lua"].aborts
+h.ok(alg_aborts == 0 or alg_aborts == 1,
+  "diagnostics recorded no aborted trace or only the known retried guard abort")
 
--- Abort-reason rows are timing dependent (the gate documents zero), so only
--- assert that any row names the selected file rather than another one.
 local reasons = section(out, "### Abort reasons") or ""
 local stray_reasons = 0
+local guard_reasons = 0
 for line in reasons:gmatch("[^\n]+") do
-  local file = line:match("^|%s*([%w_%.]+%.lua)%s*|")
+  local file, count, reason =
+    line:match("^|%s*([%w_%.]+%.lua)%s*|%s*(%d+)%s*|%s*(.-)%s*|$")
   if file and file ~= "algorithms.lua" then
     stray_reasons = stray_reasons + 1
+  elseif file and reason == "guard would always fail" then
+    guard_reasons = guard_reasons + tonumber(count)
   end
 end
 h.eq(stray_reasons, 0, "abort reasons only name the selected file")
+h.eq(guard_reasons, alg_aborts == 1 and 1 or 0,
+  "the known retried guard abort is the only reported abort reason")
 
 -- The appendix must be byte-identical to the printed report.
 local printed = out:gsub("run_bench%.sh: appended report to [^\n]*\n$", "")
