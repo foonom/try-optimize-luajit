@@ -33,6 +33,38 @@ static Node *hashkey(const GCtab *t, cTValue *key)
 
 /* -- Table creation and destruction -------------------------------------- */
 
+/* Table colocation encoding in GCtab.colo:
+**   bits 0..4: colocated array capacity in elements (0..LJ_MAX_COLOSIZE)
+**   bits 5..6: inline hash-node hbits (0 = none, 1..3 = 2/4/8 nodes)
+**   bit 7:     array was separated from the table block (colo < 0)
+** The table block holds [GCtab][array part][inline hash nodes], so small
+** array-only, hash-only and mixed tables need a single allocator call.
+*/
+#define TAB_COLO_ACAP(c)	((uint32_t)(uint8_t)(c) & 0x1f)
+#define TAB_COLO_NBITS(c)	(((uint32_t)(uint8_t)(c) >> 5) & 3)
+#define TAB_COLO_SEP(c)		(((uint32_t)(uint8_t)(c) & 0x80) != 0)
+#define TAB_COLO_HASARRAY(c)	(TAB_COLO_ACAP(c) != 0 && !TAB_COLO_SEP(c))
+
+static LJ_AINLINE GCSize tab_nodebytes(uint32_t nbits)
+{
+  return nbits ? ((GCSize)1 << nbits) * (GCSize)sizeof(Node) : 0;
+}
+
+static LJ_AINLINE GCSize tab_colosize(int8_t colo)
+{
+  return (GCSize)sizetabcolo(TAB_COLO_ACAP(colo)) +
+	 tab_nodebytes(TAB_COLO_NBITS(colo));
+}
+
+static LJ_AINLINE Node *tab_inlinenode(GCtab *t)
+{
+  uint32_t nbits = TAB_COLO_NBITS(t->colo);
+  if (nbits == 0)
+    return NULL;
+  return (Node *)((char *)t + sizeof(GCtab) +
+		  TAB_COLO_ACAP(t->colo) * sizeof(TValue));
+}
+
 /* Create new hash part for table. */
 static LJ_AINLINE void newhpart(lua_State *L, GCtab *t, uint32_t hbits)
 {
@@ -77,8 +109,55 @@ static LJ_AINLINE void clearapart(GCtab *t)
     setnilV(&array[i]);
 }
 
-/* Create a new table. Note: the slots are not initialized (yet). */
-static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
+/* Create a table with a colocated array and/or inline hash part. */
+static LJ_NOINLINE GCtab *newtab_small(lua_State *L, uint32_t asize,
+				       uint32_t hbits)
+{
+  global_State *g = G(L);
+  GCtab *t;
+  Node *nilnode;
+  uint32_t hsize = 1u << hbits;
+  GCSize tsz = (GCSize)sizetabcolo(asize) + tab_nodebytes(hbits);
+  lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
+  t = (GCtab *)g->allocf(g->allocd, NULL, 0, tsz);
+  if (LJ_UNLIKELY(t == NULL))
+    lj_err_mem(L);
+  lj_assertG(checkptrGC(t),
+	     "allocated memory address %p outside required range", t);
+  t->gct = ~LJ_TTAB;
+  t->nomm = (uint8_t)~0;
+  t->colo = (int8_t)(asize | (hbits << 5));
+  if (asize)
+    setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
+  else
+    setmref(t->array, NULL);
+  setgcrefnull(t->metatable);
+  t->asize = asize;
+  t->lenhint = 0;
+  if (hbits) {
+    Node *node = (Node *)((char *)t + sizeof(GCtab) +
+			  asize * sizeof(TValue));
+    t->hmask = hsize-1;
+    setmref(t->node, node);
+    setfreetop(t, node, &node[hsize]);
+  } else {
+    nilnode = &g->nilnode;
+    t->hmask = 0;
+    setmref(t->node, nilnode);
+#if LJ_GC64
+    setmref(t->freetop, nilnode);
+#endif
+  }
+  g->gc.total += tsz;
+  setgcrefr(t->nextgc, g->gc.root);
+  setgcref(g->gc.root, obj2gco(t));
+  newwhite(g, t);
+  return t;
+}
+
+/* Create a table with a separate hash and/or array part. */
+static LJ_NOINLINE GCtab *newtab_regular(lua_State *L, uint32_t asize,
+					 uint32_t hbits)
 {
   GCtab *t;
   /* First try to colocate the array part. */
@@ -140,7 +219,11 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 */
 GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits)
 {
-  GCtab *t = newtab(L, asize, hbits);
+  GCtab *t;
+  if (LJ_LIKELY(asize <= LJ_MAX_COLOSIZE && hbits <= 3))
+    t = newtab_small(L, asize, hbits);
+  else
+    t = newtab_regular(L, asize, hbits);
   clearapart(t);
   if (t->hmask > 0) clearhpart(t);
   return t;
@@ -155,7 +238,12 @@ GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h)
 #if LJ_HASJIT
 GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize)
 {
-  GCtab *t = newtab(L, ahsize & 0xffffff, ahsize >> 24);
+  uint32_t asize = ahsize & 0xffffff, hbits = ahsize >> 24;
+  GCtab *t;
+  if (LJ_LIKELY(asize <= LJ_MAX_COLOSIZE && hbits <= 3))
+    t = newtab_small(L, asize, hbits);
+  else
+    t = newtab_regular(L, asize, hbits);
   clearapart(t);
   if (t->hmask > 0) clearhpart(t);
   return t;
@@ -167,7 +255,11 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
 {
   GCtab *t;
   uint32_t asize, hmask;
-  t = newtab(L, kt->asize, kt->hmask > 0 ? lj_fls(kt->hmask)+1 : 0);
+  uint32_t hbits = kt->hmask > 0 ? lj_fls(kt->hmask)+1 : 0;
+  if (LJ_LIKELY(kt->asize <= LJ_MAX_COLOSIZE && kt->hmask <= 7))
+    t = newtab_small(L, kt->asize, hbits);
+  else
+    t = newtab_regular(L, kt->asize, hbits);
   lj_assertL(kt->asize == t->asize && kt->hmask == t->hmask,
 	     "mismatched size of table and template");
   t->nomm = 0;  /* Keys with metamethod names may be present. */
@@ -185,20 +277,20 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
   }
   hmask = kt->hmask;
   if (hmask > 0) {
-    uint32_t i;
     Node *node = noderef(t->node);
     Node *knode = noderef(kt->node);
     ptrdiff_t d = (char *)node - (char *)knode;
+    Node *n = node, *kn = knode, *kend = knode + hmask;
     setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
-    for (i = 0; i <= hmask; i++) {
-      Node *kn = &knode[i];
-      Node *n = &node[i];
+    /* Bulk-copy the hash nodes with pointer increments. */
+    do {
       Node *next = nextnode(kn);
       /* Don't use copyTV here, since it asserts on a copy of a dead key. */
       n->val = kn->val; n->key = kn->key;
       if (tvistab(&n->val)) setnilV(&n->val); /* Replace nil value marker. */
       setmref(n->next, next == NULL? next : (Node *)((char *)next + d));
-    }
+      n++; kn++;
+    } while (kn <= kend);
   }
   return t;
 }
@@ -214,17 +306,35 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
   }
 }
 
-/* Free a table. */
+/* Free a table with inline hash nodes (part of the table block). */
+static LJ_NOINLINE void tab_free_inline(global_State *g, GCtab *t)
+{
+  uint32_t colo = (uint8_t)t->colo;
+  uint32_t hmask = t->hmask;
+  if (hmask > 0) {
+    Node *node = noderef(t->node);
+    if (node != tab_inlinenode(t))
+      lj_mem_freevec(g, node, hmask+1, Node);
+  }
+  if (t->asize > 0 && !TAB_COLO_HASARRAY(colo))
+    lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
+  lj_mem_free(g, t, tab_colosize((int8_t)colo));
+}
+
+/* Free a table. Inline arrays/hash nodes are freed together with the table
+** block; separated arrays and external parts are freed individually. */
 void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 {
+  uint32_t colo = (uint8_t)t->colo;
+  if (LJ_UNLIKELY((colo & 0x60) != 0)) {
+    tab_free_inline(g, t);
+    return;
+  }
   if (t->hmask > 0)
     lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
-  if (t->asize > 0 && LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
+  if (t->asize > 0 && ((colo & 0x80) != 0 || (colo & 0x1f) == 0))
     lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
-  if (LJ_MAX_COLOSIZE != 0 && t->colo)
-    lj_mem_free(g, t, sizetabcolo((uint32_t)t->colo & 0x7f));
-  else
-    lj_mem_freet(g, t);
+  lj_mem_free(g, t, (GCSize)sizetabcolo(colo & 0x1f));
 }
 
 /* -- Table resizing ------------------------------------------------------ */
@@ -240,11 +350,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     uint32_t i;
     if (asize > LJ_MAX_ASIZE)
       lj_err_msg(L, LJ_ERR_TABOV);
-    if (LJ_MAX_COLOSIZE != 0 && t->colo > 0) {
+    if (LJ_MAX_COLOSIZE != 0 && TAB_COLO_HASARRAY(t->colo)) {
       /* A colocated array must be separated and copied. */
       TValue *oarray = tvref(t->array);
       array = lj_mem_newvec(L, asize, TValue);
-      t->colo = (int8_t)(t->colo | 0x80);  /* Mark as separated (colo < 0). */
+      t->colo = (int8_t)((uint8_t)t->colo | 0x80);  /* Mark as separated. */
       for (i = 0; i < oldasize; i++)
 	copyTV(L, &array[i], &oarray[i]);
     } else {
@@ -275,8 +385,8 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     for (i = asize; i < oldasize; i++)  /* Reinsert old array values. */
       if (!tvisnil(&array[i]))
 	copyTV(L, lj_tab_setinth(L, t, (int32_t)i), &array[i]);
-    /* Physically shrink only separated arrays. */
-    if (LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
+    /* Physically shrink only non-colocated arrays. */
+    if (LJ_MAX_COLOSIZE != 0 && !TAB_COLO_HASARRAY(t->colo))
       setmref(t->array, lj_mem_realloc(L, array,
 	      oldasize*sizeof(TValue), asize*sizeof(TValue)));
   }
@@ -289,7 +399,8 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
 	copyTV(L, lj_tab_set(L, t, &n->key), &n->val);
     }
     g = G(L);
-    lj_mem_freevec(g, oldnode, oldhmask+1, Node);
+    if (oldnode != tab_inlinenode(t))
+      lj_mem_freevec(g, oldnode, oldhmask+1, Node);
   }
 }
 

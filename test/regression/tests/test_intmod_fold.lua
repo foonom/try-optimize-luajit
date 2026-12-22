@@ -98,11 +98,17 @@ end
 -- the trace records `int MOD` for x % k (before the fold). Two accumulators
 -- (an exact sum and a mixed bit history) make a single wrong remainder very
 -- unlikely to cancel out.
+-- Keep every generated closure/prototype alive until the codegen contract
+-- scan below. Otherwise GC timing could collect one between jit.flush() and
+-- foreach_ir(), discarding traces before they are inspected.
+local keep_make = {}
 local function make(k)
   local src = "return function(p, n) local s, h = 0, 0 " ..
     "for i = 0, n-1 do local r = p[i] % " .. k ..
     " s = s + r h = bit.bxor(h, r * (i + 1)) end return s, h end"
-  return assert(loadstring(src))()
+  local f = assert(loadstring(src))()
+  keep_make[#keep_make + 1] = f
+  return f
 end
 
 local function model(p, nn, k)
