@@ -67,6 +67,30 @@
 /* Mark a string object. */
 #define gc_mark_str(s)		((s)->marked &= (uint8_t)~LJ_GC_WHITES)
 
+/* Mark a TValue while keeping the gray-list head in a local GCRef. The head
+** is flushed into g before any slow object mark and reloaded afterwards, so
+** recursive marking sees the complete list; tables and strings stay entirely
+** in registers. */
+#define gc_marktv_gray(g, tv, gray) \
+  { cTValue *tv_ = (tv); \
+    if (tviswhite(tv_)) { \
+      GCobj *o_ = gcV(tv_); \
+      int gct_ = o_->gch.gct; \
+      lj_assertG(iswhite(o_) && !isdead(g, o_), "bad mark"); \
+      if (LJ_LIKELY(gct_ == ~LJ_TTAB)) { \
+	white2gray(o_); \
+	setgcrefr(o_->gch.gclist, gray); \
+	setgcref(gray, o_); \
+      } else if (gct_ == ~LJ_TSTR) { \
+	white2gray(o_); \
+      } else { \
+	setgcrefr(g->gc.gray, gray); \
+	gc_mark(g, o_); \
+	setgcrefr(gray, g->gc.gray); \
+      } \
+    } \
+  }
+
 static void gc_mark(global_State *g, GCobj *o);
 
 /* Mark tables and strings inline; other GC object types take the slow path. */
@@ -232,21 +256,21 @@ static int gc_traverse_tab(global_State *g, GCtab *t)
     }
   }
   if (weak == 0) {  /* Common strong table: hoist all weak tests out. */
-    MSize i, asize = t->asize;
-    for (i = 0; i < asize; i++)
-      gc_marktv(g, arrayslot(t, i));
+    GCRef gray = g->gc.gray;
+    TValue *o = tvref(t->array), *oend = o + t->asize;
+    for (; o < oend; o++)
+      gc_marktv_gray(g, o, gray);
     if (t->hmask > 0) {  /* Mark hash part. */
-      Node *node = noderef(t->node);
-      MSize hmask = t->hmask;
-      for (i = 0; i <= hmask; i++) {
-	Node *n = &node[i];
+      Node *n = noderef(t->node), *nend = n + t->hmask + 1;
+      for (; n < nend; n++) {
 	if (!tvisnil(&n->val)) {
 	  lj_assertG(!tvisnil(&n->key), "mark of nil key in non-empty slot");
-	  gc_marktv(g, &n->key);
-	  gc_marktv(g, &n->val);
+	  gc_marktv_gray(g, &n->val, gray);
+	  gc_marktv_gray(g, &n->key, gray);
 	}
       }
     }
+    setgcrefr(g->gc.gray, gray);
     return 0;
   }
   if (weak == LJ_GC_WEAK)  /* Nothing to mark if both keys/values are weak. */
@@ -469,6 +493,7 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
   while (o != NULL && lim-- > 0) {
     GCRef nextr = o->gch.nextgc;  /* Load next link before sweeping. */
     GCobj *next = gcref(nextr);
+    GC_PREFETCH_HOT(next);  /* Pipeline the next list node. */
     if (o->gch.gct == ~LJ_TTHREAD)  /* Need to sweep open upvalues, too. */
       gc_fullsweep(g, &gco2th(o)->openupval);
     if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* Black or current white? */
@@ -484,7 +509,6 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 	setgcrefr(g->gc.root, nextr);  /* Adjust list anchor. */
       gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
     }
-    if (next) GC_PREFETCH(next);  /* Pipeline the next list node. */
     o = next;
   }
   return p;
@@ -510,6 +534,7 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
   while (o != NULL) {
     GCRef nextr = o->gch.nextgc;  /* Load next link before sweeping. */
     GCobj *next = gcref(nextr);
+    GC_PREFETCH_HOT(next);  /* Pipeline the next chain node. */
     if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* Black or current white? */
       lj_assertG(!isdead(g, o) || (o->gch.marked & LJ_GC_FIXED),
 		 "sweep of undead string");
@@ -521,7 +546,6 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
       setgcrefr(*p, nextr);
       lj_str_recycle(g, gco2str(o));  /* Inline: keep chain sweep call-free. */
     }
-    if (next) GC_PREFETCH(next);  /* Pipeline the next chain node. */
     o = next;
   }
   /* Skip writing a chain head back when no node in the chain died. */
