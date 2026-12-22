@@ -7,11 +7,11 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph36-94 + Tasks 1-5: string/buffer/format/pattern/JIT/GC/sort/table/allocator phases (`547fb0c`..`b83e0b2`)
 - [x] Ph95-104: match/getindex/table-growth/pattern leaves and tail refinements (`a85d988`..`60b3b56`; index `eb502c5`, `TASKS_OLD.md`)
 - [x] Phase 106: inline integer/nil helper fast paths (`6ef4bfa`)
+- [x] Phase 107: compiled class descriptors for short pattern remainders (`ebcc098`)
 
 ## Queue
 - [ ] Fix `BC_UCLO` recorder stack/snapshot corruption in `src/lj_record.c` (regression must pin `env2.lua C` 646 x30 and `bugfull.lua 100` 13726; phase-53 close sync, no wrong SSA slot).
 - [ ] Add a plain short-decimal fast path to `lj_strscan_scan()` in `src/lj_strscan.c` (<=9 digits, no sign/dot/exponent; preserve hex/octal/binary/C suffix/negative-zero/overflow/whitespace/inf/nan and error semantics).
-- [ ] Extend compiled bracket-class handling to short remainders below `LJ_PCLASS_MINSCAN` in `match()`/`max_expand()`/`min_expand()` (`src/lib_string.c`), covering `[^,]*`/`%a+` captures without repeated `classend()`/`matchbracketclass()` fallback.
 - [ ] Add a direct string-receiver, string-key fast path for `BC_TGETS`/`TGETS` (`src/vm_x64.dasc` plus C fallback in `src/lj_meta.c`) that resolves the base string metatable's interned method before entering `lj_meta_tget()`; preserve metamethod chains, `nomm` and errors.
 
 ## Avoid (already done or measured/rejected)
