@@ -402,16 +402,12 @@ static LJ_NOINLINE PClassSlot *bclass_install(MatchState *ms, const char *p,
 ** stops at the first mismatch, which the NUL terminator of the pattern string
 ** guarantees before the C string ends, so it never reads past the object.
 */
-static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
+static LJ_NOINLINE PClassSlot *bclass_slot_lookup(MatchState *ms,
+						  const char *p)
 {
-  PClassSlot *memo = ms->pc_memo;
-  global_State *g;
-  int h, i;
-  if (memo != NULL && memo->p == p)
-    return memo;
-  g = G(ms->L);
-  h = pclass_hash(p);
-  i = h;
+  global_State *g = G(ms->L);
+  int h = pclass_hash(p);
+  int i = h;
   do {
     PClassSlot *pc = &g->pclass[i];
     if (pc->p == NULL) {
@@ -431,6 +427,14 @@ static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
   } while (i != h);
   ms->pc_memo = bclass_install(ms, p, -1);  /* Full: evict round-robin. */
   return ms->pc_memo;
+}
+
+static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
+{
+  PClassSlot *memo = ms->pc_memo;
+  if (LJ_LIKELY(memo != NULL && memo->p == p))
+    return memo;
+  return bclass_slot_lookup(ms, p);
 }
 
 /* Cache lookup for the single-class leaves, which have no MatchState to keep
@@ -1016,6 +1020,10 @@ static LJ_NOINLINE const char *matchbalance(MatchState *ms, const char *s,
   return NULL;  /* string ends out of balance */
 }
 
+static LJ_NOINLINE const char *expand_capture_close(MatchState *ms,
+						    const char *s, const char *e,
+						    const char *p, int depth);
+
 static const char *max_expand(MatchState *ms, const char *s,
 			      const char *p, const char *ep, int depth)
 {
@@ -1053,6 +1061,10 @@ static const char *max_expand(MatchState *ms, const char *s,
     while ((s+i)<ms->src_end && matchbracketclass(uchar(*(s+i)), p, ec))
       i++;
   }
+  /* A following `)' closes a capture. Handle retries directly in the
+  ** capture-closing helper instead of recursing through match() per byte. */
+  if (ep[1] == ')')
+    return expand_capture_close(ms, s, s+i, ep+2, depth);
   /* keeps trying to match with the maximum repetitions */
   while (i>=0) {
     const char *res = match(ms, (s+i), ep+1, depth);
@@ -1070,8 +1082,11 @@ static LJ_NOINLINE const char *bclass_expand(MatchState *ms, const char *s,
 					     int depth)
 {
   ptrdiff_t i = bclass_max_expand(ms, pc, s);
+  const char *p = ep+1;
+  if (*p == ')')
+    return expand_capture_close(ms, s, s+i, p+1, depth);
   while (i>=0) {
-    const char *res = match(ms, (s+i), ep+1, depth);
+    const char *res = match(ms, (s+i), p, depth);
     if (res) return res;
     i--;
   }
@@ -1181,6 +1196,27 @@ static LJ_AINLINE const char *end_capture(MatchState *ms, const char *s,
     ms->pending = l;
   }
   return res;
+}
+
+/* Retry a greedy repeat whose next pattern item closes a capture. Calling
+** end_capture() directly skips the recursive match() frame for the `)' item
+** on every retry, while preserving capture rollback and depth limit checks.
+*/
+static LJ_NOINLINE const char *expand_capture_close(MatchState *ms,
+						    const char *s, const char *e,
+						    const char *p, int depth)
+{
+  if (LJ_UNLIKELY(depth >= LJ_MAX_XLEVEL))
+    lj_err_caller(ms->L, LJ_ERR_STRPATX);
+  depth++;
+  for (;;) {
+    const char *res = end_capture(ms, e, p, depth);
+    if (res != NULL)
+      return res;
+    if (e == s)
+      return NULL;
+    e--;
+  }
 }
 
 static LJ_NOINLINE const char *match_capture(MatchState *ms, const char *s,
