@@ -191,10 +191,11 @@ LJLIB_CF(table_concat)		LJLIB_REC(.)
 #define SORT_S1		(L->base+3)
 #define SORT_S2		(L->base+4)
 
-static LJ_AINLINE void sort_get(lua_State *L, GCtab *t, int32_t i, TValue *dst)
+static LJ_AINLINE void sort_get(lua_State *L, GCtab *t, TValue *array,
+				int32_t i, TValue *dst)
 {
   if (LJ_LIKELY(inarray(t, i))) {
-    copyTV(L, dst, arrayslot(t, i));
+    copyTV(L, dst, &array[i]);
   } else {
     cTValue *v = lj_tab_getinth(t, i);
     if (v) {
@@ -212,11 +213,11 @@ static LJ_AINLINE void sort_barrier(lua_State *L, GCtab *t, cTValue *v)
     lj_gc_barrierback(G(L), t);
 }
 
-static LJ_AINLINE void sort_set(lua_State *L, GCtab *t, int32_t i,
-				cTValue *src)
+static LJ_AINLINE void sort_set(lua_State *L, GCtab *t, TValue *array,
+				int32_t i, cTValue *src)
 {
   if (LJ_LIKELY(inarray(t, i))) {
-    TValue *dst = arrayslot(t, i);
+    TValue *dst = &array[i];
     copyTV(L, dst, src);
     sort_barrier(L, t, dst);
   } else {
@@ -226,11 +227,11 @@ static LJ_AINLINE void sort_set(lua_State *L, GCtab *t, int32_t i,
   }
 }
 
-static LJ_AINLINE void sort_swap(lua_State *L, GCtab *t, int32_t i, int32_t j,
+static LJ_AINLINE void sort_swap(lua_State *L, GCtab *t, TValue *array,
+				 int32_t i, int32_t j,
 				 cTValue *vi, cTValue *vj)
 {
   if (LJ_LIKELY(inarray(t, i) && inarray(t, j))) {
-    TValue *array = tvref(t->array);
     TValue *di = &array[i];
     TValue *dj = &array[j];
     *di = *vj;
@@ -239,9 +240,42 @@ static LJ_AINLINE void sort_swap(lua_State *L, GCtab *t, int32_t i, int32_t j,
 		    (tviswhite(di) || tviswhite(dj))))
       lj_gc_barrierback(G(L), t);
   } else {
-    sort_set(L, t, i, vj);
-    sort_set(L, t, j, vi);
+    sort_set(L, t, array, i, vj);
+    sort_set(L, t, array, j, vi);
   }
+}
+
+/* Dense-array variants used once sort_classify() has proven 1..n all live
+** in the array part. No comparator hook can grow or hash the table, so the
+** array base pointer can be hoisted and the inarray()/hash fallbacks of the
+** generic helpers are dead on these paths.
+*/
+static LJ_AINLINE void sort_get_dense(lua_State *L, GCtab *t, TValue *array,
+				      int32_t i, TValue *dst)
+{
+  UNUSED(t);
+  copyTV(L, dst, &array[i]);
+}
+
+static LJ_AINLINE void sort_set_dense(lua_State *L, GCtab *t, TValue *array,
+				      int32_t i, cTValue *src)
+{
+  TValue *dst = &array[i];
+  copyTV(L, dst, src);
+  sort_barrier(L, t, dst);
+}
+
+static LJ_AINLINE void sort_swap_dense(lua_State *L, GCtab *t, TValue *array,
+				       int32_t i, int32_t j,
+				       cTValue *vi, cTValue *vj)
+{
+  TValue *di = &array[i];
+  TValue *dj = &array[j];
+  *di = *vj;
+  *dj = *vi;
+  if (LJ_UNLIKELY(isblack(obj2gco(t)) &&
+		  (tviswhite(di) || tviswhite(dj))))
+    lj_gc_barrierback(G(L), t);
 }
 
 /* Explicit Lua comparator call. Keep the call frame at base[5..8] and avoid
@@ -308,52 +342,53 @@ static LJ_AINLINE int sort_comp_num(lua_State *L, cTValue *a, cTValue *b)
   return numberVnum(a) < numberVnum(b);
 }
 
-#define AUXSORT_FUNC(NAME, COMP) \
+#define AUXSORT_FUNC_H(NAME, COMP, GET, SET, SWAP, DECL, ARR) \
 static void NAME(lua_State *L, GCtab *t, int32_t l, int32_t u) \
 { \
+  DECL \
   while (l < u) {  /* for tail recursion */ \
     int32_t i, j; \
     /* sort elements a[l], a[(l+u)/2] and a[u] */ \
-    sort_get(L, t, l, SORT_S0); \
-    sort_get(L, t, u, SORT_S1); \
+    GET(L, t, ARR, l, SORT_S0); \
+    GET(L, t, ARR, u, SORT_S1); \
     if (COMP(L, SORT_S1, SORT_S0))  /* a[u] < a[l]? */ \
-      sort_swap(L, t, l, u, SORT_S0, SORT_S1);  /* swap a[l] - a[u] */ \
+      SWAP(L, t, ARR, l, u, SORT_S0, SORT_S1);  /* swap a[l] - a[u] */ \
     if (u-l == 1) break;  /* only 2 elements */ \
     i = (l+u)/2; \
-    sort_get(L, t, i, SORT_S0); \
-    sort_get(L, t, l, SORT_S1); \
+    GET(L, t, ARR, i, SORT_S0); \
+    GET(L, t, ARR, l, SORT_S1); \
     if (COMP(L, SORT_S0, SORT_S1)) {  /* a[i]<a[l]? */ \
-      sort_swap(L, t, i, l, SORT_S0, SORT_S1); \
+      SWAP(L, t, ARR, i, l, SORT_S0, SORT_S1); \
     } else { \
-      sort_get(L, t, u, SORT_S1); \
+      GET(L, t, ARR, u, SORT_S1); \
       if (COMP(L, SORT_S1, SORT_S0))  /* a[u]<a[i]? */ \
-	sort_swap(L, t, i, u, SORT_S0, SORT_S1); \
+	SWAP(L, t, ARR, i, u, SORT_S0, SORT_S1); \
     } \
     if (u-l == 2) break;  /* only 3 elements */ \
-    sort_get(L, t, i, SORT_S0);  /* Pivot */ \
-    sort_get(L, t, u-1, SORT_S1); \
+    GET(L, t, ARR, i, SORT_S0);  /* Pivot */ \
+    GET(L, t, ARR, u-1, SORT_S1); \
     /* set2(L, i, u-1): a[i] <- a[u-1], a[u-1] <- Pivot */ \
-    sort_set(L, t, i, SORT_S1); \
-    sort_set(L, t, u-1, SORT_S0); \
+    SET(L, t, ARR, i, SORT_S1); \
+    SET(L, t, ARR, u-1, SORT_S0); \
     /* a[l] <= P == a[u-1] <= a[u], only need to sort from l+1 to u-2 */ \
     i = l; j = u-1; \
     for (;;) {  /* invariant: a[l..i] <= P <= a[j..u] */ \
       /* repeat ++i until a[i] >= P */ \
-      while (sort_get(L, t, ++i, SORT_S1), COMP(L, SORT_S1, SORT_S0)) { \
+      while (GET(L, t, ARR, ++i, SORT_S1), COMP(L, SORT_S1, SORT_S0)) { \
 	if (i>=u) lj_err_caller(L, LJ_ERR_TABSORT); \
       } \
       /* repeat --j until a[j] <= P */ \
-      while (sort_get(L, t, --j, SORT_S2), COMP(L, SORT_S0, SORT_S2)) { \
+      while (GET(L, t, ARR, --j, SORT_S2), COMP(L, SORT_S0, SORT_S2)) { \
 	if (j<=l) lj_err_caller(L, LJ_ERR_TABSORT); \
       } \
       if (j<i) { \
 	break; \
       } \
-      sort_swap(L, t, i, j, SORT_S1, SORT_S2); \
+      SWAP(L, t, ARR, i, j, SORT_S1, SORT_S2); \
     } \
-    sort_get(L, t, u-1, SORT_S0); \
-    sort_get(L, t, i, SORT_S1); \
-    sort_swap(L, t, u-1, i, SORT_S0, SORT_S1);  /* swap pivot with a[i] */ \
+    GET(L, t, ARR, u-1, SORT_S0); \
+    GET(L, t, ARR, i, SORT_S1); \
+    SWAP(L, t, ARR, u-1, i, SORT_S0, SORT_S1);  /* swap pivot with a[i] */ \
     /* a[l..i-1] <= a[i] == P <= a[i+1..u] */ \
     /* adjust so that smaller half is in [j..i] and larger one in [l..u] */ \
     if (i-l < u-i) { \
@@ -365,12 +400,23 @@ static void NAME(lua_State *L, GCtab *t, int32_t l, int32_t u) \
   }  /* repeat the routine for the larger one */ \
 }
 
+#define AUXSORT_FUNC(NAME, COMP) \
+  AUXSORT_FUNC_H(NAME, COMP, sort_get, sort_set, sort_swap, \
+		 , tvref(t->array))
+#define AUXSORT_DENSE_FUNC(NAME, COMP) \
+  AUXSORT_FUNC_H(NAME, COMP, sort_get_dense, sort_set_dense, sort_swap_dense, \
+		 TValue *array = tvref(t->array);, array)
+
 AUXSORT_FUNC(auxsort_lua, sort_comp_lua)
 AUXSORT_FUNC(auxsort_def, sort_comp_def)
 AUXSORT_FUNC(auxsort_str, sort_comp_str)
 AUXSORT_FUNC(auxsort_num, sort_comp_num)
+AUXSORT_DENSE_FUNC(auxsort_str_dense, sort_comp_str)
+AUXSORT_DENSE_FUNC(auxsort_num_dense, sort_comp_num)
 
+#undef AUXSORT_DENSE_FUNC
 #undef AUXSORT_FUNC
+#undef AUXSORT_FUNC_H
 
 #undef SORT_TOP
 #undef SORT_S0
@@ -487,18 +533,21 @@ LJLIB_LUA(table_sort_lua) /*
     end
   end
 */
-/* Classify raw t[1..n] slots (array/hash): 1 = all strings, 2 = all numbers,
-** 0 = mixed, nil/hole or other values that must use the generic comparator.
+/* Classify raw t[1..n] slots (array/hash): low bits 1 = all strings, 2 = all
+** numbers, 0 = mixed, nil/hole or other values; SORT_DENSE is set while every
+** slot 1..n lives in the array part.
 */
+#define SORT_DENSE	4
 static int sort_classify(GCtab *t, int32_t n)
 {
   int32_t i;
-  int kind = 0;
+  int kind = 0, dense = SORT_DENSE;
   for (i = 1; i <= n; i++) {
     cTValue *v;
     if (LJ_LIKELY(inarray(t, i))) {
       v = arrayslot(t, i);
     } else {
+      dense = 0;
       v = lj_tab_getinth(t, i);
       if (!v) return 0;
     }
@@ -512,7 +561,7 @@ static int sort_classify(GCtab *t, int32_t n)
       return 0;
     }
   }
-  return kind;
+  return kind | dense;
 }
 
 LJLIB_PUSH(lastcl)
@@ -530,12 +579,17 @@ LJLIB_CF(table_sort)
   L->top = L->base+5;
   if (tvisnil(L->base+1)) {
     int kind = gcref(t->metatable) == NULL ? sort_classify(t, n) : 0;
-    if (kind == 1)
-      auxsort_str(L, t, 1, n);
-    else if (kind == 2)
-      auxsort_num(L, t, 1, n);
-    else
+    int dense = kind & SORT_DENSE;
+    kind &= ~SORT_DENSE;
+    if (kind == 1) {
+      if (dense) auxsort_str_dense(L, t, 1, n);
+      else auxsort_str(L, t, 1, n);
+    } else if (kind == 2) {
+      if (dense) auxsort_num_dense(L, t, 1, n);
+      else auxsort_num(L, t, 1, n);
+    } else {
       auxsort_def(L, t, 1, n);
+    }
   } else if (LJ_LIKELY(isluafunc(funcV(L->base+1)) && n > 1)) {
     TValue *cb = L->base + 7;
     TValue *fs = cb - 1 - LJ_FR2;
