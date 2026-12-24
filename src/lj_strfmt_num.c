@@ -680,6 +680,13 @@ SBuf *lj_strfmt_putfnum(SBuf *sb, SFormat sf, lua_Number n)
 
 /* -- Conversions to strings ---------------------------------------------- */
 
+/* Write the shortest round-trip (STRFMT_G14) number format to p. */
+char * LJ_FASTCALL lj_strfmt_wfnum_g14(char *p, lua_Number n)
+{
+  char *q = strfmt_g14(NULL, n, p);
+  return q ? q : lj_strfmt_wfnum(NULL, STRFMT_G14, n, p);
+}
+
 /* Convert number to string. */
 GCstr * LJ_FASTCALL lj_strfmt_num(lua_State *L, cTValue *o)
 {

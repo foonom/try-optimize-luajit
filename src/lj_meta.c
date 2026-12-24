@@ -334,6 +334,39 @@ err:
 #endif
 }
 
+/* Copy a string payload to a concatenation buffer without a libc call for
+** the short strings that dominate CAT. Overlapping loads and stores never
+** read outside the source string or write outside the pre-sized destination.
+*/
+static LJ_AINLINE char *meta_copystr(char *w, const char *q, MSize len)
+{
+#if defined(LUAJIT_NO_UNALIGNED)
+  memcpy(w, q, len);
+#else
+  if (LJ_LIKELY(len >= 8)) {
+    *(uint64_t *)w = lj_getu64(q);
+    if (LJ_LIKELY(len <= 16)) {
+      *(uint64_t *)(w+len-8) = lj_getu64(q+len-8);
+    } else if (LJ_LIKELY(len <= 32)) {
+      *(uint64_t *)(w+8) = lj_getu64(q+8);
+      *(uint64_t *)(w+len-16) = lj_getu64(q+len-16);
+      *(uint64_t *)(w+len-8) = lj_getu64(q+len-8);
+    } else {
+      memcpy(w, q, len);
+    }
+  } else if (len >= 4) {
+    *(uint32_t *)w = lj_getu32(q);
+    *(uint32_t *)(w+len-4) = lj_getu32(q+len-4);
+  } else if (len >= 2) {
+    *(uint16_t *)w = lj_getu16(q);
+    *(uint16_t *)(w+len-2) = lj_getu16(q+len-2);
+  } else if (len != 0) {
+    *w = *q;
+  }
+#endif
+  return w+len;
+}
+
 /* Helper for CAT. Coercion, iterative concat, __concat metamethod. */
 TValue *lj_meta_cat(lua_State *L, TValue *top, int left)
 {
@@ -379,29 +412,51 @@ TValue *lj_meta_cat(lua_State *L, TValue *top, int left)
       TValue *e, *o = top;
       uint64_t tlen = tvisstr(o) ? strV(o)->len :
 		      tvisbuf(o) ? sbufxlen(bufV(o)) : STRFMT_MAXBUF_NUM;
-      SBuf *sb;
       do {
 	o--; tlen += tvisstr(o) ? strV(o)->len :
 		     tvisbuf(o) ? sbufxlen(bufV(o)) : STRFMT_MAXBUF_NUM;
       } while (--left > 0 && (tvisstr(o-1) || tvisnumber(o-1)));
       if (tlen >= LJ_MAX_STR) lj_err_msg(L, LJ_ERR_STROV);
-      sb = lj_buf_tmp_(L);
-      lj_buf_more(sb, (MSize)tlen);
-      for (e = top, top = o; o <= e; o++) {
-	if (tvisstr(o)) {
-	  GCstr *s = strV(o);
-	  MSize len = s->len;
-	  lj_buf_putmem(sb, strdata(s), len);
-	} else if (tvisbuf(o)) {
-	  SBufExt *sbx = bufV(o);
-	  lj_buf_putmem(sb, sbx->r, sbufxlen(sbx));
-	} else if (tvisint(o)) {
-	  lj_strfmt_putint(sb, intV(o));
-	} else {
-	  lj_strfmt_putfnum(sb, STRFMT_G14, numV(o));
+      if (LJ_LIKELY(!tvisbuf(top) && !tvisbuf(top-1))) {
+	/* Lean path for strings/numbers: copy and format directly into one
+	** temporary buffer and intern once, without an SBuf or putmem calls. */
+	char stackbuf[128];
+	char *buf = stackbuf;
+	TValue *start = o;
+	MSize len = 0;
+	if (LJ_UNLIKELY(tlen > sizeof(stackbuf)))
+	  buf = lj_buf_tmp(L, (MSize)tlen);
+	for (e = top; o <= e; o++) {
+	  if (tvisstr(o)) {
+	    GCstr *s = strV(o);
+	    len = (MSize)(meta_copystr(buf+len, strdata(s), s->len) - buf);
+	  } else if (tvisint(o)) {
+	    len = (MSize)(lj_strfmt_wint(buf+len, intV(o)) - buf);
+	  } else {
+	    len = (MSize)(lj_strfmt_wfnum_g14(buf+len, numV(o)) - buf);
+	  }
 	}
+	setstrV(L, start, lj_str_new(L, buf, len));
+	top = start;
+      } else {
+	SBuf *sb = lj_buf_tmp_(L);
+	lj_buf_more(sb, (MSize)tlen);
+	for (e = top, top = o; o <= e; o++) {
+	  if (tvisstr(o)) {
+	    GCstr *s = strV(o);
+	    MSize len = s->len;
+	    lj_buf_putmem(sb, strdata(s), len);
+	  } else if (tvisbuf(o)) {
+	    SBufExt *sbx = bufV(o);
+	    lj_buf_putmem(sb, sbx->r, sbufxlen(sbx));
+	  } else if (tvisint(o)) {
+	    lj_strfmt_putint(sb, intV(o));
+	  } else {
+	    lj_strfmt_putfnum(sb, STRFMT_G14, numV(o));
+	  }
+	}
+	setstrV(L, top, lj_buf_str(L, sb));
       }
-      setstrV(L, top, lj_buf_str(L, sb));
     }
   } while (left >= 1);
   if (LJ_UNLIKELY(G(L)->gc.total >= G(L)->gc.threshold)) {
