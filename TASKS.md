@@ -13,10 +13,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Two-operand string/number concat fast path in `lj_meta_cat()` (`fe0df96`; swept into loop-state commit)
 - [x] Phase 115: all-number default `table.sort()` comparator specialization (`dd2fb7c`)
 - [x] Phase 116: paired dense append/length fast path in `lj_tab.c` (`fde5210`)
+- [x] Phase 117: matcher close-tail helpers and tag-validated class aliases in `lib_string.c` (`1e3b45c`)
 
 ## Queue (post-phase-114 discovery, profiling in `BENCH_LOG.md`)
 - [ ] Lean strong-table GC array traversal and sweep/onestep hot loops (`src/lj_gc.c`: `gc_traverse_tab` 262, `gc_onestep` 777/846/850/852, `gc_sweepstr` 534/548; `alloc` 25% `gc_onestep`).
-- [ ] Trim matcher class-dispatch/retry and capture-close retry overhead (`src/lib_string.c`: `match` 1441-1545, `bclass_slot_lookup` 475/483/512, `expand_capture_close` 1349/1360, `bclass_expand` 1171; `text` 41.05% `match`).
 - [ ] Lean short-string intern miss/short allocation and large-chunk allocator consolidation (`src/lj_str.c`: `lj_str_new_miss8` 842/856, `lj_str_alloc` 649/659, `lj_str_new` 944/957/968; `src/lj_alloc.c`: `free_forward_large` 1445/1466/1478, `free_backward` ~1548, `malloc_slow` 1305, `lj_alloc_malloc` 1336/1364; suite 18.52% `lj_str_new`).
 
 ## Avoid (already done or measured/rejected)
