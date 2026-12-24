@@ -2729,6 +2729,93 @@ static LJ_AINLINE void add_class_value(lua_State *L, luaL_Buffer *b,
   luaL_addvalue(b);  /* add result to accumulator */
 }
 
+/* Copy a short gap/template into the gsub output buffer without a libc call.
+** Overlapping loads/stores stay inside the source and destination segments.
+*/
+static LJ_AINLINE char *gsub_copystr(char *w, const char *q, MSize len)
+{
+#if defined(LUAJIT_NO_UNALIGNED)
+  memcpy(w, q, len);
+#else
+  if (LJ_LIKELY(len >= 8)) {
+    *(uint64_t *)w = lj_getu64(q);
+    if (LJ_LIKELY(len <= 16)) {
+      *(uint64_t *)(w+len-8) = lj_getu64(q+len-8);
+    } else if (LJ_LIKELY(len <= 32)) {
+      *(uint64_t *)(w+8) = lj_getu64(q+8);
+      *(uint64_t *)(w+len-16) = lj_getu64(q+len-16);
+      *(uint64_t *)(w+len-8) = lj_getu64(q+len-8);
+    } else {
+      memcpy(w, q, len);
+    }
+  } else if (len >= 4) {
+    *(uint32_t *)w = lj_getu32(q);
+    *(uint32_t *)(w+len-4) = lj_getu32(q+len-4);
+  } else if (len >= 2) {
+    *(uint16_t *)w = lj_getu16(q);
+    *(uint16_t *)(w+len-2) = lj_getu16(q+len-2);
+  } else if (len != 0) {
+    *w = *q;
+  }
+#endif
+  return w+len;
+}
+
+/* Classify a string/number replacement template for the single-class gsub
+** leaf. Returns 0 for invalid capture escapes and trailing bare % so the
+** general class buffer path keeps its exact lazy error/NUL behavior.
+*/
+static LJ_AINLINE int gsub_class_parse(const char *news, size_t nl,
+				       size_t *elenp, int *has_escp)
+{
+  size_t i, elen = 0;
+  int has_esc = 0;
+  for (i = 0; i < nl; i++) {
+    if (LJ_UNLIKELY(news[i] == L_ESC)) {
+      has_esc = 1;
+      if (++i >= nl)
+	return 0;
+      if (lj_char_isdigit(uchar(news[i])) &&
+	  news[i] != '0' && news[i] != '1')
+	return 0;
+    }
+    elen++;
+  }
+  *elenp = elen;
+  *has_escp = has_esc;
+  return 1;
+}
+
+/* Emit one validated replacement template for match byte mc. */
+static LJ_AINLINE char *gsub_class_emit_esc(char *w, const char *news,
+					    size_t nl, char mc)
+{
+  size_t i;
+  for (i = 0; i < nl; i++) {
+    char c = news[i];
+    if (c != L_ESC) {
+      *w++ = c;
+    } else {
+      c = news[++i];
+      if (lj_char_isdigit(uchar(c)))
+	*w++ = mc;  /* %0 or %1 = the whole single-byte match. */
+      else
+	*w++ = c;
+    }
+  }
+  return w;
+}
+
+static LJ_AINLINE int gsub_class_push(lua_State *L, GCstr *out, int n)
+{
+  setstrV(L, L->top, out);
+  incr_top(L);
+  setintV(L->top, n);
+  incr_top(L);
+  lj_gc_check(L);
+  return 2;
+}
+
 /* gsub() for a single character-class pattern: each match is one byte, so
 ** the replacement loop skips match() recursion and reuses one compiled class
 ** descriptor for the whole scan.
@@ -2767,6 +2854,189 @@ static LJ_NOINLINE int string_gsub_class(lua_State *L, const char *src,
   return 2;
 }
 
+/* Lean single-class gsub loop for string/number replacements. The output
+** length is known for single-byte replacements (single pass), and counted up
+** front only when the possible result cannot fit the stack buffer, so the
+** result is built directly in one dedicated buffer and interned once without
+** per-match luaL_Buffer overhead.
+*/
+static LJ_NOINLINE int string_gsub_class_str(lua_State *L, GCstr *s,
+					     const char *p, MSize plen,
+					     int max_s, const char *news,
+					     size_t nl)
+{
+  const char *src = strdata(s);
+  const char *end = src + s->len;
+  PClassSlot *pc = bclass_lookup_leaf(L, p, plen);
+  const char *q = src;
+  const char *hit = bclass_slot_find(pc, src, end);
+  const char *first = hit;
+  size_t elen;
+  int has_esc;
+  int n = 0;
+  char stackbuf[256];
+
+  if (LJ_UNLIKELY(hit == NULL))
+    return gsub_class_push(L, s, 0);
+
+  /* A lone %0/%1 replacement is the identity operation: count matches and
+  ** return the source string without copying or interning a new buffer. */
+  if (nl == 2 && news[0] == L_ESC &&
+      (news[1] == '0' || news[1] == '1')) {
+    for (;;) {
+      n++;
+      if (n >= max_s) break;
+      hit = bclass_slot_find(pc, hit + 1, end);
+      if (hit == NULL) break;
+    }
+    return gsub_class_push(L, s, n);
+  }
+
+  if (LJ_UNLIKELY(!gsub_class_parse(news, nl, &elen, &has_esc))) {
+    GSubRepl repl;
+    repl.s = news;
+    repl.l = nl;
+    return string_gsub_class(L, src, s->len, p, plen, max_s, repl);
+  }
+
+  if (elen == 0 && s->len > sizeof(stackbuf)) {
+    /* Long deletion: count matches first so the temporary buffer is sized to
+    ** the actual result instead of the whole source. */
+    int rem;
+    MSize olen;
+    char *out, *w;
+    for (;;) {
+      n++;
+      if (n >= max_s) break;
+      hit = bclass_slot_find(pc, hit + 1, end);
+      if (hit == NULL) break;
+    }
+    olen = s->len - (MSize)n;
+    out = olen <= sizeof(stackbuf) ? stackbuf : lj_buf_tmp(L, olen);
+    w = out;
+    q = src;
+    for (rem = n; rem > 0; rem--) {
+      hit = bclass_slot_find(pc, q, end);
+      if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+      q = hit + 1;
+    }
+    if (q < end)
+      w = gsub_copystr(w, q, (MSize)(end - q));
+    return gsub_class_push(L, lj_str_new(L, out, (size_t)(w - out)), n);
+  }
+
+  if (elen <= 1) {
+    char *out = s->len <= sizeof(stackbuf) ? stackbuf :
+		lj_buf_tmp(L, s->len);
+    char *w = out;
+    if (elen == 0) {
+      for (;;) {
+	if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	n++;
+	q = hit + 1;
+	if (n >= max_s) break;
+	hit = bclass_slot_find(pc, q, end);
+	if (hit == NULL) break;
+      }
+    } else if (!has_esc) {
+      char rc = news[0];
+      for (;;) {
+	if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	*w++ = rc;
+	n++;
+	q = hit + 1;
+	if (n >= max_s) break;
+	hit = bclass_slot_find(pc, q, end);
+	if (hit == NULL) break;
+      }
+    } else if (lj_char_isdigit(uchar(news[1]))) {
+      for (;;) {
+	if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	*w++ = *hit;
+	n++;
+	q = hit + 1;
+	if (n >= max_s) break;
+	hit = bclass_slot_find(pc, q, end);
+	if (hit == NULL) break;
+      }
+    } else {
+      char rc = news[1];
+      for (;;) {
+	if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	*w++ = rc;
+	n++;
+	q = hit + 1;
+	if (n >= max_s) break;
+	hit = bclass_slot_find(pc, q, end);
+	if (hit == NULL) break;
+      }
+    }
+    if (q < end)
+      w = gsub_copystr(w, q, (MSize)(end - q));
+    return gsub_class_push(L, lj_str_new(L, out, (size_t)(w - out)), n);
+  } else {
+    size_t cntmax = s->len < (size_t)max_s ? (size_t)s->len : (size_t)max_s;
+    uint64_t maxlen = (uint64_t)s->len +
+		      (uint64_t)cntmax * (uint64_t)(elen - 1);
+    char *out, *w;
+    if (LJ_LIKELY(maxlen <= sizeof(stackbuf))) {
+      /* Common short subject/short replacement: worst-case output fits the
+      ** stack buffer, so avoid the counting pass and write in one pass. */
+      w = stackbuf;
+      hit = first;
+      for (;;) {
+	if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	if (!has_esc)
+	  w = gsub_copystr(w, news, (MSize)nl);
+	else
+	  w = gsub_class_emit_esc(w, news, nl, *hit);
+	n++;
+	q = hit + 1;
+	if (n >= max_s) break;
+	hit = bclass_slot_find(pc, q, end);
+	if (hit == NULL) break;
+      }
+      if (q < end)
+	w = gsub_copystr(w, q, (MSize)(end - q));
+      return gsub_class_push(L, lj_str_new(L, stackbuf, (size_t)(w - stackbuf)),
+			     n);
+    } else {
+      int rem;
+      for (;;) {
+	n++;
+	if (n >= max_s) break;
+	hit = bclass_slot_find(pc, hit + 1, end);
+	if (hit == NULL) break;
+      }
+      maxlen = (uint64_t)s->len + (uint64_t)n * (uint64_t)(elen - 1);
+      if (LJ_UNLIKELY(maxlen >= LJ_MAX_STR))
+	lj_err_msg(L, LJ_ERR_STROV);
+      out = maxlen <= sizeof(stackbuf) ? stackbuf :
+	    lj_buf_tmp(L, (MSize)maxlen);
+      w = out;
+      q = src;
+      if (!has_esc) {
+	for (rem = n; rem > 0; rem--) {
+	  hit = bclass_slot_find(pc, q, end);
+	  if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	  w = gsub_copystr(w, news, (MSize)nl);
+	  q = hit + 1;
+	}
+      } else {
+	for (rem = n; rem > 0; rem--) {
+	  hit = bclass_slot_find(pc, q, end);
+	  if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	  w = gsub_class_emit_esc(w, news, nl, *hit);
+	  q = hit + 1;
+	}
+      }
+      if (q < end)
+	w = gsub_copystr(w, q, (MSize)(end - q));
+      return gsub_class_push(L, lj_str_new(L, out, (size_t)(w - out)), n);
+    }
+  }
+}
+
 /* Fast entry for gsub() with a single character-class pattern and string
 ** arguments. Mirrors the argument handling of string_gsub_core(), then runs
 ** the class leaf directly without touching the normal core's hot path.
@@ -2776,16 +3046,41 @@ static LJ_NOINLINE int string_gsub_class_entry(lua_State *L, GCstr *s,
 {
   const char *src = strdata(s);
   size_t srcl = s->len;
-  int tr = lua_type(L, 3);
-  int max_s = luaL_optint(L, 4, (int)(srcl + 1));
+  TValue *ro = L->base + 2;
+  TValue *mo = L->base + 3;
+  int max_s;
   GSubRepl repl;
-  if (!(tr == LUA_TNUMBER || tr == LUA_TSTRING ||
-	tr == LUA_TFUNCTION || tr == LUA_TTABLE))
+  if (LJ_UNLIKELY(ro >= L->top))
     lj_err_arg(L, 3, LJ_ERR_NOSFT);
-  repl.s = NULL;
-  repl.l = 0;
-  if (tr == LUA_TNUMBER || tr == LUA_TSTRING)
+  /* Fast exact equivalent of luaL_optint() for the common missing/nil/integer
+  ** and number cases. Other values (including numeric strings and errors) use
+  ** the API helper so conversion and diagnostics are unchanged. */
+  if (mo >= L->top || tvisnil(mo)) {
+    max_s = (int)(srcl + 1);
+  } else if (tvisint(mo)) {
+    max_s = intV(mo);
+  } else if (tvisnum(mo)) {
+    max_s = (int)(lua_Integer)lj_num2int_type(numV(mo), lua_Integer);
+  } else {
+    max_s = luaL_optint(L, 4, (int)(srcl + 1));
+  }
+  if (LJ_LIKELY(tvisstr(ro))) {
+    GCstr *rs = strV(ro);
+    repl.s = strdata(rs);
+    repl.l = rs->len;
+  } else if (tvisnumber(ro)) {
     repl.s = lua_tolstring(L, 3, &repl.l);
+  } else if (tvisfunc(ro) || tvistab(ro)) {
+    repl.s = NULL;
+    repl.l = 0;
+  } else {
+    lj_err_arg(L, 3, LJ_ERR_NOSFT);
+    return 0;  /* unreachable */
+  }
+  if (max_s <= 0 || srcl == 0)
+    return gsub_class_push(L, s, 0);
+  if (repl.s != NULL)
+    return string_gsub_class_str(L, s, p, plen, max_s, repl.s, repl.l);
   return string_gsub_class(L, src, srcl, p, plen, max_s, repl);
 }
 
