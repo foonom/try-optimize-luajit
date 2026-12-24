@@ -837,10 +837,20 @@ static LJ_NOINLINE GCstr *lj_str_new_miss_second(lua_State *L, const char *str,
 ** and the short hash has no sparse fallback.
 */
 static LJ_NOINLINE GCstr *lj_str_new_miss8(lua_State *L, const char *str,
-					   MSize len, uint32_t lo,
-					   uint32_t hi, global_State *g)
+					   MSize len, global_State *g)
 {
-  StrHash hash = hash_short_words(g->str.seed, lo, hi);
+  uint32_t lo, hi;
+  StrHash hash;
+  if (LJ_LIKELY(len >= 4)) {
+    lo = lj_getu32(str);
+    hi = lj_getu32(str+len-4);
+  } else {
+    lo = (uint32_t)*(const uint8_t *)str |
+	 ((uint32_t)*(const uint8_t *)(str+len-1) << 8) |
+	 ((uint32_t)len << 16);
+    hi = *(const uint8_t *)(str+(len>>1));
+  }
+  hash = hash_short_words(g->str.seed, lo, hi);
   MSize coll = 0;
   GCobj *o;
   o = gcref(g->str.tab[hash & g->str.mask]);
@@ -881,9 +891,10 @@ static LJ_NOINLINE GCstr *lj_str_new_miss8(lua_State *L, const char *str,
 ** short-key branch; the long (>32 byte) path stays in lj_str_new_miss_long().
 */
 static LJ_NOINLINE GCstr *lj_str_new_miss32(lua_State *L, const char *str,
-					    MSize len, uint32_t lo,
-					    uint32_t hi, global_State *g)
+					    MSize len, global_State *g)
 {
+  uint32_t lo = lj_getu32(str);
+  uint32_t hi = lj_getu32(str+len-4);
   StrHash hash = hash_sparse_words(g->str.seed, str, len, lo, hi);
   MSize coll = 0;
   GCobj *o;
@@ -939,52 +950,85 @@ static LJ_NOINLINE GCstr *lj_str_new_long(lua_State *L, const char *str,
   return lj_str_new_miss_long(L, g, str, len, lo, hi);
 }
 
+/* Cold helpers for tiny keys and invalid lengths, defined after the hot leaf
+** so lj_str_new() keeps its compact code placement. */
+static LJ_NOINLINE GCstr *lj_str_new_tiny(lua_State *L, const char *str,
+					  MSize len);
+static LJ_NOINLINE GCstr *lj_str_new_err(lua_State *L, size_t lenx);
+
 /* Intern a string and return string object. */
 GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 {
   if (LJ_LIKELY(lenx-1 < LJ_MAX_STR-1)) {
     MSize len = (MSize)lenx;
-    uint32_t lo, hi;
     if (LJ_LIKELY(len >= 4)) {  /* Caveat: unaligned access! */
-      lo = lj_getu32(str);
-      hi = lj_getu32(str+len-4);
-    } else {
-      lo = (uint32_t)*(const uint8_t *)str |
-	   ((uint32_t)*(const uint8_t *)(str+len-1) << 8) |
-	   ((uint32_t)len << 16);
-      hi = *(const uint8_t *)(str+(len>>1));
-    }
-    if (LJ_LIKELY(len <= 32)) {
-      uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
-      /* Check the direct-mapped hit cache before hashing or touching the
-      ** intern table. The compact tag carries the exact length and part of
-      ** the signature, so collisions and stale slots reject before the
-      ** cached object is dereferenced; the full payload compare still
-      ** verifies the hit. */
-      global_State *g = G(L);
-      uint32_t h = lj_str_hit_hash(sig);
-      uint32_t hidx = lj_str_hit_index(h);
-      StrHitSlot slot = g->strhit[hidx];
-      if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag_short(h, len))) {
-	GCstr *sx = str_hit_ptr(slot);
-	if (LJ_LIKELY(len <= 8 ?
-	    str_streq_words8(strdata(sx), len, lo, hi) :
-	    str_streq_short(str, strdata(sx), len))) {
-	  str_resurrect(g, obj2gco(sx));
-	  return sx;  /* Return cached existing string. */
+      uint32_t lo = lj_getu32(str);
+      uint32_t hi = lj_getu32(str+len-4);
+      if (LJ_LIKELY(len <= 32)) {
+	uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
+	/* Check the direct-mapped hit cache before hashing or touching the
+	** intern table. The compact tag carries the exact length and part of
+	** the signature, so collisions and stale slots reject before the
+	** cached object is dereferenced; the full payload compare still
+	** verifies the hit. */
+	global_State *g = G(L);
+	uint32_t h = lj_str_hit_hash(sig);
+	uint32_t hidx = lj_str_hit_index(h);
+	StrHitSlot slot = g->strhit[hidx];
+	if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag_short(h, len))) {
+	  GCstr *sx = str_hit_ptr(slot);
+	  if (LJ_LIKELY(len <= 8 ?
+	      str_streq_words8(strdata(sx), len, lo, hi) :
+	      str_streq_short(str, strdata(sx), len))) {
+	    str_resurrect(g, obj2gco(sx));
+	    return sx;  /* Return cached existing string. */
+	  }
 	}
+	if (LJ_LIKELY(len <= 8))
+	  return lj_str_new_miss8(L, str, len, g);
+	return lj_str_new_miss32(L, str, len, g);
       }
-      if (LJ_LIKELY(len <= 8))
-	return lj_str_new_miss8(L, str, len, lo, hi, g);
-      return lj_str_new_miss32(L, str, len, lo, hi, g);
+      return lj_str_new_long(L, str, len, lo, hi);
     }
-    return lj_str_new_long(L, str, len, lo, hi);
-  } else {
-    global_State *g = G(L);
-    if (lenx)
-      lj_err_msg(L, LJ_ERR_STROV);
-    return &g->strempty;
+    return lj_str_new_tiny(L, str, len);
   }
+  return lj_str_new_err(L, lenx);
+}
+
+/* Cold hit-cache/interning entry for 1..3 byte keys, kept out of line so
+** the common >=4 byte leaf in lj_str_new() stays free of the byte-packed
+** prefix path and its callee-saved register needs.
+*/
+static LJ_NOINLINE GCstr *lj_str_new_tiny(lua_State *L, const char *str,
+					  MSize len)
+{
+  uint32_t lo = (uint32_t)*(const uint8_t *)str |
+		((uint32_t)*(const uint8_t *)(str+len-1) << 8) |
+		((uint32_t)len << 16);
+  uint32_t hi = *(const uint8_t *)(str+(len>>1));
+  uint32_t sig = (uint32_t)len ^ lo ^ lj_rol(hi, 13);
+  global_State *g = G(L);
+  uint32_t h = lj_str_hit_hash(sig);
+  uint32_t hidx = lj_str_hit_index(h);
+  StrHitSlot slot = g->strhit[hidx];
+  if (LJ_LIKELY(str_hit_slot_tag(slot) == str_hit_tag_short(h, len))) {
+    GCstr *sx = str_hit_ptr(slot);
+    if (LJ_LIKELY(str_streq_words8(strdata(sx), len, lo, hi))) {
+      str_resurrect(g, obj2gco(sx));
+      return sx;  /* Return cached existing string. */
+    }
+  }
+  return lj_str_new_miss8(L, str, len, g);
+}
+
+/* Cold overflow/empty-string entry, kept out of line so lj_str_new() needs
+** no stack alignment or frame setup on its hot path. */
+static LJ_NOINLINE GCstr *lj_str_new_err(lua_State *L, size_t lenx)
+{
+  global_State *g = G(L);
+  if (lenx)
+    lj_err_msg(L, LJ_ERR_STROV);
+  return &g->strempty;
 }
 
 /* Recycle a dead block into its size class, or free it. The work is inline
