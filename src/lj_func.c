@@ -10,6 +10,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "lj_err.h"
 #include "lj_gc.h"
 #include "lj_func.h"
 #include "lj_trace.h"
@@ -120,10 +121,29 @@ GCfunc *lj_func_newC(lua_State *L, MSize nelems, GCtab *env)
   return fn;
 }
 
-static GCfunc *func_newL(lua_State *L, GCproto *pt, GCtab *env)
+/* Allocate and initialize a new Lua closure. This inlines the common
+** lj_mem_newgco() allocation, root linkage and header setup so the frequent
+** closure-creation path avoids an out-of-line allocator call and repeated
+** global-state reloads. The object state and GC accounting match the
+** generic path exactly.
+*/
+static LJ_AINLINE GCfunc *func_newL_alloc(lua_State *L, GCproto *pt,
+                                          GCtab *env, MSize nuv,
+                                          global_State *g)
 {
-  uint32_t count;
-  GCfunc *fn = (GCfunc *)lj_mem_newgco(L, sizeLfunc((MSize)pt->sizeuv));
+  GCfunc *fn;
+  GCobj *o;
+  GCSize size = (GCSize)sizeLfunc(nuv);
+  o = (GCobj *)g->allocf(g->allocd, NULL, 0, size);
+  if (LJ_UNLIKELY(o == NULL))
+    lj_err_mem(L);
+  lj_assertG(checkptrGC(o),
+             "allocated memory address %p outside required range", o);
+  fn = (GCfunc *)o;
+  g->gc.total += size;
+  setgcrefr(o->gch.nextgc, g->gc.root);
+  setgcref(g->gc.root, o);
+  newwhite(g, o);
   fn->l.gct = ~LJ_TFUNC;
   fn->l.ffid = FF_LUA;
   fn->l.nupvalues = 0;  /* Set to zero until upvalues are initialized. */
@@ -131,9 +151,14 @@ static GCfunc *func_newL(lua_State *L, GCproto *pt, GCtab *env)
   setmref(fn->l.pc, proto_bc(pt));
   setgcref(fn->l.env, obj2gco(env));
   /* Saturating 3 bit counter (0..7) for created closures. */
-  count = (uint32_t)pt->flags + PROTO_CLCOUNT;
-  pt->flags = (uint8_t)(count - ((count >> PROTO_CLC_BITS) & PROTO_CLCOUNT));
+  if (pt->flags < PROTO_CLCOUNT * 7)
+    pt->flags = (uint8_t)(pt->flags + PROTO_CLCOUNT);
   return fn;
+}
+
+static LJ_AINLINE GCfunc *func_newL(lua_State *L, GCproto *pt, GCtab *env)
+{
+  return func_newL_alloc(L, pt, env, pt->sizeuv, G(L));
 }
 
 /* Create a new Lua function with empty upvalues. */
@@ -160,12 +185,30 @@ GCfunc *lj_func_newL_gc(lua_State *L, GCproto *pt, GCfuncL *parent)
   GCRef *puv;
   MSize i, nuv;
   TValue *base;
-  lj_gc_check_fixtop(L);
-  fn = func_newL(L, pt, tabref(parent->env));
+  global_State *g = G(L);
+  nuv = pt->sizeuv;
+  if (LJ_UNLIKELY(g->gc.total >= g->gc.threshold))
+    lj_gc_step_fixtop(L);
+  fn = func_newL_alloc(L, pt, tabref(parent->env), nuv, g);
+  if (LJ_LIKELY(nuv == 0))
+    return fn;
   /* NOBARRIER: The GCfunc is new (marked white). */
   puv = parent->uvptr;
-  nuv = pt->sizeuv;
   base = L->base;
+  if (nuv == 1) {
+    uint32_t v = proto_uv(pt)[0];
+    GCupval *uv;
+    if ((v & PROTO_UV_LOCAL)) {
+      uv = func_finduv(L, base + (v & 0xff));
+      uv->immutable = ((v / PROTO_UV_IMMUTABLE) & 1);
+      uv->dhash = (uint32_t)(uintptr_t)mref(parent->pc, char) ^ (v << 24);
+    } else {
+      uv = &gcref(puv[v])->uv;
+    }
+    setgcref(fn->l.uvptr[0], obj2gco(uv));
+    fn->l.nupvalues = 1;
+    return fn;
+  }
   for (i = 0; i < nuv; i++) {
     uint32_t v = proto_uv(pt)[i];
     GCupval *uv;
