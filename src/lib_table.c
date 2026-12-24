@@ -87,15 +87,22 @@ LJLIB_CF(table_insert)		LJLIB_REC(.)
   if (nargs != 2*sizeof(TValue)) {
     if (nargs != 3*sizeof(TValue))
       lj_err_caller(L, LJ_ERR_TABINS);
+    n = lj_lib_checkint(L, 2);
     /* NOBARRIER: This just moves existing elements around. */
-    for (n = lj_lib_checkint(L, 2); i > n; i--) {
-      /* The set may invalidate the get pointer, so need to do it first! */
-      TValue *dst = lj_tab_setint(L, t, i);
-      cTValue *src = lj_tab_getint(t, i-1);
-      if (src) {
-	copyTV(L, dst, src);
-      } else {
-	setnilV(dst);
+    if (LJ_LIKELY(n >= 1 && n < i && (MSize)i < t->asize)) {
+      /* Destination range fits the array part: shift the tail in bulk. */
+      TValue *array = tvref(t->array);
+      memmove(&array[n+1], &array[n], (size_t)(i - n) * sizeof(TValue));
+    } else {
+      for (; i > n; i--) {
+	/* The set may invalidate the get pointer, so need to do it first! */
+	TValue *dst = lj_tab_setint(L, t, i);
+	cTValue *src = lj_tab_getint(t, i-1);
+	if (src) {
+	  copyTV(L, dst, src);
+	} else {
+	  setnilV(dst);
+	}
       }
     }
     i = n;
