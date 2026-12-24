@@ -519,23 +519,14 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
   return p;
 }
 
-/* Sweep one string interning table chain. Preserves hashalg bit.
-** Inline, so the sweep step walks a batch of chains without a call per chain;
-** the per-dead-string recycling is inline as well. The head value and the
-** other-white mask are passed in: the step already loaded the head to skip
-** empty chains and computes the mask once per batch. The chain head is only
-** written back when a node died, since otherwise the relinked list is the
-** same value the bucket already holds.
+/* Sweep the remainder of a string chain after the head node was processed.
+** `*p` is the link that pointed at `o`: either the chain anchor (head died)
+** or the live predecessor's nextgc (head survived). Dead nodes are unlinked
+** through p; live nodes simply advance the link pointer.
 */
-static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
-				   uintptr_t u, int ow)
+static LJ_AINLINE void gc_sweepstr_tail(global_State *g, GCRef *p, GCobj *o,
+					int ow)
 {
-  /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
-  GCRef q;
-  GCRef *p = &q;
-  GCobj *o;
-  setgcrefp(q, (u & ~(uintptr_t)1));
-  o = gcref(q);
   while (o != NULL) {
     GCRef nextr = o->gch.nextgc;  /* Load next link before sweeping. */
     GCobj *next = gcref(nextr);
@@ -553,9 +544,45 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
     }
     o = next;
   }
-  /* Skip writing a chain head back when no node in the chain died. */
-  if (LJ_UNLIKELY(gcrefu(q) != (u & ~(uintptr_t)1)))
+}
+
+/* Sweep one string interning table chain. Preserves hashalg bit.
+** Inline, so the sweep step walks a batch of chains without a call per chain;
+** the per-dead-string recycling is inline as well. The head value and the
+** other-white mask are passed in: the step already loaded the head to skip
+** empty chains and computes the mask once per batch. The chain head is only
+** written back when a node died, since otherwise the relinked list is the
+** same value the bucket already holds.
+**
+** Most chains hold a single live string: specialize the head check and its
+** next-link test so that case neither initializes a local head copy nor
+** compares/writes the bucket back. The remaining nodes go through the tail
+** helper; only a dead head writes the anchor.
+*/
+static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
+				   uintptr_t u, int ow)
+{
+  /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
+  GCobj *o = (GCobj *)(uintptr_t)(u & ~(uintptr_t)1);
+  GCRef nextr = o->gch.nextgc;
+  GCobj *next = gcref(nextr);
+  GC_PREFETCH_HOT(next);
+  if (LJ_LIKELY(((o->gch.marked ^ LJ_GC_WHITES) & ow))) {
+    lj_assertG(!isdead(g, o) || (o->gch.marked & LJ_GC_FIXED),
+	       "sweep of undead string");
+    makewhite(g, o);
+    if (LJ_LIKELY(next == NULL))
+      return;
+    gc_sweepstr_tail(g, &o->gch.nextgc, next, ow);
+  } else {
+    GCRef q;
+    lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
+	       "sweep of unlive string");
+    setgcrefr(q, nextr);
+    lj_str_recycle(g, gco2str(o));
+    gc_sweepstr_tail(g, &q, next, ow);
     setgcrefp(*chain, (gcrefu(q) | (u & 1)));
+  }
 }
 
 /* Check whether we can clear a key or a value slot from a table. */
@@ -727,15 +754,18 @@ void lj_gc_freeall(global_State *g)
   /* Free everything, except super-fixed objects (the main thread). */
   g->gc.currentwhite = LJ_GC_WHITES | LJ_GC_SFIXED;
   gc_fullsweep(g, &g->gc.root);
-  for (i = g->str.mask; i != ~(MSize)0; i--)  /* Free all string hash chains. */
-    gc_sweepstr(g, &g->str.tab[i], gcrefu(g->str.tab[i]), otherwhite(g));
+  for (i = g->str.mask; i != ~(MSize)0; i--) {  /* Free all string hash chains. */
+    uintptr_t u = gcrefu(g->str.tab[i]);
+    if (u != 0)
+      gc_sweepstr(g, &g->str.tab[i], u, otherwhite(g));
+  }
   lj_str_freepool(g);  /* Now release the recycled short-string blocks. */
 }
 
 /* -- Collector ----------------------------------------------------------- */
 
 /* Atomic part of the GC cycle, transitioning from mark to sweep phase. */
-static void atomic(global_State *g, lua_State *L)
+static LJ_NOINLINE void atomic(global_State *g, lua_State *L)
 {
   size_t udsize;
 
@@ -775,6 +805,142 @@ static void atomic(global_State *g, lua_State *L)
   g->gc.estimate = g->gc.total - (GCSize)udsize;  /* Initial estimate. */
 }
 
+/* Sweep a batch of string interning table chains. Kept out of line so the
+** common state dispatcher stays a small leaf; the inlined per-chain walk is
+** still shared across the four-head loop below.
+*/
+static LJ_NOINLINE size_t gc_sweepstring_step(global_State *g)
+{
+  GCSize old = g->gc.total;
+  MSize start = g->gc.sweepstr, i = start, e = g->str.mask;
+  GCRef *tab = g->str.tab;
+  MSize end;
+  size_t cost;
+  /* Sweep at most GCSWEEPSTRMAX chains per step. Turn the cost budget into
+  ** an exclusive end index once, so the inner loop only compares against
+  ** one bound instead of re-testing the budget per chain. Charging the same
+  ** GCSWEEPCOST per chain after the batch keeps the step accounting, the
+  ** batch size and the shrink decisions unchanged; this only lowers the
+  ** per-chain overhead.
+  **
+  ** The main loop loads four chain heads at once and then sweeps the
+  ** non-empty ones. With the intern table at its usual 50-75% load factor
+  ** most four-slot groups contain a chain, so an all-empty-group test would
+  ** nearly always fail, but the already-loaded heads need no reload and the
+  ** loop-bound test runs once per four chains. The tail keeps the plain
+  ** one-chain path for the last (up to three) slots of the table. The table
+  ** pointer stays in a local because nothing in the sweep can resize or
+  ** rehash the intern table.
+  **
+  ** Unlike the buckets, the first node of each chain is a random access, so
+  ** sweeping four chains one after the other serialises four misses. The
+  ** head nodes of the next four-chain group are prefetched while the current
+  ** group is swept (high locality: they are used within a few hundred
+  ** cycles), and the first group's nodes are prefetched before the loop.
+  ** Empty buckets prefetch the zero address, which is a no-op hint and
+  ** avoids a data-dependent branch per chain; the eight inserted prefetches
+  ** are cheap next to the miss they overlap.
+  */
+  end = e - i + 1;
+  if (end > GCSWEEPSTRMAX) end = GCSWEEPSTRMAX;
+  end += i;
+  {
+    int ow = otherwhite(g);
+    if (i + 4 <= end) {
+      GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i]));
+      GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+1]));
+      GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+2]));
+      GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+3]));
+    }
+    while (i + 4 <= end) {
+      uintptr_t u0 = gcrefu(tab[i]);
+      uintptr_t u1 = gcrefu(tab[i+1]);
+      uintptr_t u2 = gcrefu(tab[i+2]);
+      uintptr_t u3 = gcrefu(tab[i+3]);
+      if (i + 8 <= end) {
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+4]));
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+5]));
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+6]));
+	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+7]));
+      }
+      if (LJ_UNLIKELY(u0 != 0)) gc_sweepstr(g, &tab[i], u0, ow);
+      if (LJ_UNLIKELY(u1 != 0)) gc_sweepstr(g, &tab[i+1], u1, ow);
+      if (LJ_UNLIKELY(u2 != 0)) gc_sweepstr(g, &tab[i+2], u2, ow);
+      if (LJ_UNLIKELY(u3 != 0)) gc_sweepstr(g, &tab[i+3], u3, ow);
+      i += 4;
+    }
+    while (i < end) {
+      GCRef *chain = &tab[i++];
+      uintptr_t u = gcrefu(*chain);
+      if (LJ_UNLIKELY(u != 0))
+	gc_sweepstr(g, chain, u, ow);  /* Sweep a non-empty chain. */
+    }
+  }
+  g->gc.sweepstr = i;
+  cost = (size_t)(i - start) * GCSWEEPCOST;
+  if (i > e) {
+    /* The whole intern table is swept: decide whether the block pool's
+    ** retention budget should grow. A single busy sweep can overflow it
+    ** (one-shot churn, the load phase of a program), and growing for that
+    ** would keep memory that the next cycles never reuse. Only sustained
+    ** demand -- several consecutive sweeps that had to turn blocks away --
+    ** doubles the budget, up to the hard cap. A sweep that fits resets the
+    ** streak, so an occasional spike does not accumulate over time.
+    */
+    if (g->str.poolfull) {
+      g->str.poolfull = 0;
+      if (++g->str.poolpressure >= LJ_STRPOOL_GROW_SWEEPS &&
+	  g->strpoolcap < LJ_STRPOOL_MAXBYTES) {
+	g->strpoolcap <<= 1;
+	g->str.poolpressure = 0;
+      }
+    } else {
+      g->str.poolpressure = 0;
+    }
+    g->gc.state = GCSsweep;  /* All string hash chains sweeped. */
+  }
+  lj_assertG(old >= g->gc.total, "sweep increased memory");
+  g->gc.estimate -= old - g->gc.total;
+  return cost;
+}
+
+/* Sweep one batch of ordinary GC objects. */
+static LJ_NOINLINE size_t gc_sweep_step(lua_State *L, global_State *g)
+{
+  GCSize old = g->gc.total;
+  setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), GCSWEEPMAX));
+  lj_assertG(old >= g->gc.total, "sweep increased memory");
+  g->gc.estimate -= old - g->gc.total;
+  if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
+    /* Shrink only when the table is quite sparse (1/8 load). With the old
+    ** 1/4 threshold a workload that keeps re-growing the table after each
+    ** sweep oscillated between two sizes, rehashing every string twice per
+    ** GC cycle. The extra hysteresis leaves the table at its current size
+    ** when the live set is between 1/8 and 1/4 full.
+    **
+    ** The high-water mark recorded at the start of the sweep guards the
+    ** other half of that oscillation: if the number of interned strings
+    ** during this cycle was more than half of the shrunk table, halving
+    ** would only make the next cycle grow it right back. That is exactly
+    ** the mutate-then-collect pattern (build thousands of unique keys,
+    ** drop them, collect), where the live set is small but the churn peak
+    ** fills the table. Keep the larger table until a whole cycle's peak
+    ** fits in the smaller one with room to spare.
+    */
+    if (g->str.num <= (g->str.mask >> 3) &&
+	g->str.peak <= (g->str.mask >> 2) &&
+	g->str.mask > LJ_MIN_STRTAB*2-1)
+      lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
+    if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
+      g->gc.state = GCSfinalize;
+    } else {  /* Otherwise skip this phase to help the JIT. */
+      g->gc.state = GCSpause;  /* End of GC cycle. */
+      g->gc.debt = 0;
+    }
+  }
+  return GCSWEEPMAX*GCSWEEPCOST;
+}
+
 /* GC state machine. Returns a cost estimate for each step performed. */
 static size_t gc_onestep(lua_State *L)
 {
@@ -796,133 +962,10 @@ static size_t gc_onestep(lua_State *L)
     g->gc.sweepstr = 0;
     gc_ppfx_clear(g);  /* Pattern strings may be recycled by this sweep. */
     return 0;
-  case GCSsweepstring: {
-    GCSize old = g->gc.total;
-    MSize start = g->gc.sweepstr, i = start, e = g->str.mask;
-    GCRef *tab = g->str.tab;
-    MSize end;
-    size_t cost;
-    /* Sweep at most GCSWEEPSTRMAX chains per step. Turn the cost budget into
-    ** an exclusive end index once, so the inner loop only compares against
-    ** one bound instead of re-testing the budget per chain. Charging the same
-    ** GCSWEEPCOST per chain after the batch keeps the step accounting, the
-    ** batch size and the shrink decisions unchanged; this only lowers the
-    ** per-chain overhead.
-    **
-    ** The main loop loads four chain heads at once and then sweeps the
-    ** non-empty ones. With the intern table at its usual 50-75% load factor
-    ** most four-slot groups contain a chain, so an all-empty-group test would
-    ** nearly always fail, but the already-loaded heads need no reload and the
-    ** loop-bound test runs once per four chains. The tail keeps the plain
-    ** one-chain path for the last (up to three) slots of the table. The table
-    ** pointer stays in a local because nothing in the sweep can resize or
-    ** rehash the intern table.
-    **
-    ** Unlike the buckets, the first node of each chain is a random access, so
-    ** sweeping four chains one after the other serialises four misses. The
-    ** head nodes of the next four-chain group are prefetched while the current
-    ** group is swept (high locality: they are used within a few hundred
-    ** cycles), and the first group's nodes are prefetched before the loop.
-    ** Empty buckets prefetch the zero address, which is a no-op hint and
-    ** avoids a data-dependent branch per chain; the eight inserted prefetches
-    ** are cheap next to the miss they overlap.
-    */
-    end = e - i + 1;
-    if (end > GCSWEEPSTRMAX) end = GCSWEEPSTRMAX;
-    end += i;
-    {
-      int ow = otherwhite(g);
-      if (i + 4 <= end) {
-	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i]));
-	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+1]));
-	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+2]));
-	GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+3]));
-      }
-      while (i + 4 <= end) {
-	uintptr_t u0 = gcrefu(tab[i]);
-	uintptr_t u1 = gcrefu(tab[i+1]);
-	uintptr_t u2 = gcrefu(tab[i+2]);
-	uintptr_t u3 = gcrefu(tab[i+3]);
-	if (i + 8 <= end) {
-	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+4]));
-	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+5]));
-	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+6]));
-	  GC_PREFETCH_HOT((GCobj *)(uintptr_t)gcrefu(tab[i+7]));
-	}
-	if (LJ_UNLIKELY(u0 != 0)) gc_sweepstr(g, &tab[i], u0, ow);
-	if (LJ_UNLIKELY(u1 != 0)) gc_sweepstr(g, &tab[i+1], u1, ow);
-	if (LJ_UNLIKELY(u2 != 0)) gc_sweepstr(g, &tab[i+2], u2, ow);
-	if (LJ_UNLIKELY(u3 != 0)) gc_sweepstr(g, &tab[i+3], u3, ow);
-	i += 4;
-      }
-      while (i < end) {
-	GCRef *chain = &tab[i++];
-	uintptr_t u = gcrefu(*chain);
-	if (LJ_UNLIKELY(u != 0))
-	  gc_sweepstr(g, chain, u, ow);  /* Sweep a non-empty chain. */
-      }
-    }
-    g->gc.sweepstr = i;
-    cost = (size_t)(i - start) * GCSWEEPCOST;
-    if (i > e) {
-      /* The whole intern table is swept: decide whether the block pool's
-      ** retention budget should grow. A single busy sweep can overflow it
-      ** (one-shot churn, the load phase of a program), and growing for that
-      ** would keep memory that the next cycles never reuse. Only sustained
-      ** demand -- several consecutive sweeps that had to turn blocks away --
-      ** doubles the budget, up to the hard cap. A sweep that fits resets the
-      ** streak, so an occasional spike does not accumulate over time.
-      */
-      if (g->str.poolfull) {
-	g->str.poolfull = 0;
-	if (++g->str.poolpressure >= LJ_STRPOOL_GROW_SWEEPS &&
-	    g->strpoolcap < LJ_STRPOOL_MAXBYTES) {
-	  g->strpoolcap <<= 1;
-	  g->str.poolpressure = 0;
-	}
-      } else {
-	g->str.poolpressure = 0;
-      }
-      g->gc.state = GCSsweep;  /* All string hash chains sweeped. */
-    }
-    lj_assertG(old >= g->gc.total, "sweep increased memory");
-    g->gc.estimate -= old - g->gc.total;
-    return cost;
-    }
-  case GCSsweep: {
-    GCSize old = g->gc.total;
-    setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), GCSWEEPMAX));
-    lj_assertG(old >= g->gc.total, "sweep increased memory");
-    g->gc.estimate -= old - g->gc.total;
-    if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
-      /* Shrink only when the table is quite sparse (1/8 load). With the old
-      ** 1/4 threshold a workload that keeps re-growing the table after each
-      ** sweep oscillated between two sizes, rehashing every string twice per
-      ** GC cycle. The extra hysteresis leaves the table at its current size
-      ** when the live set is between 1/8 and 1/4 full.
-      **
-      ** The high-water mark recorded at the start of the sweep guards the
-      ** other half of that oscillation: if the number of interned strings
-      ** during this cycle was more than half of the shrunk table, halving
-      ** would only make the next cycle grow it right back. That is exactly
-      ** the mutate-then-collect pattern (build thousands of unique keys,
-      ** drop them, collect), where the live set is small but the churn peak
-      ** fills the table. Keep the larger table until a whole cycle's peak
-      ** fits in the smaller one with room to spare.
-      */
-      if (g->str.num <= (g->str.mask >> 3) &&
-	  g->str.peak <= (g->str.mask >> 2) &&
-	  g->str.mask > LJ_MIN_STRTAB*2-1)
-	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
-      if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
-	g->gc.state = GCSfinalize;
-      } else {  /* Otherwise skip this phase to help the JIT. */
-	g->gc.state = GCSpause;  /* End of GC cycle. */
-	g->gc.debt = 0;
-      }
-    }
-    return GCSWEEPMAX*GCSWEEPCOST;
-    }
+  case GCSsweepstring:
+    return gc_sweepstring_step(g);
+  case GCSsweep:
+    return gc_sweep_step(L, g);
   case GCSfinalize:
     if (gcref(g->gc.mmudata) != NULL) {
       GCSize old = g->gc.total;
@@ -957,7 +1000,11 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
   if (g->gc.total > g->gc.threshold)
     g->gc.debt += g->gc.total - g->gc.threshold;
   do {
-    lim -= (GCSize)gc_onestep(L);
+    if (LJ_LIKELY(g->gc.state == GCSpropagate &&
+		  gcref(g->gc.gray) != NULL))
+      lim -= (GCSize)propagatemark(g);  /* Propagate one gray object. */
+    else
+      lim -= (GCSize)gc_onestep(L);
     if (g->gc.state == GCSpause) {
       g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
       g->vmstate = ostate;
