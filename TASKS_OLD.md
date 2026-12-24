@@ -248,3 +248,10 @@ notes are in the matching `BENCH_LOG.md` phase/task section.
 - [x] Ph102 Word-wise dense-growth occupancy scan and nil fill (`9e1f92c`)
 - [x] Ph103 Lean anchored tokenizer pattern leaf (`4ca36a3`)
 - [x] Ph104 Dedicated class-run `string.gmatch` iterator leaf (`60b3b56`)
+
+## Archived `src/` optimization index (Ph106-Ph110)
+- [x] Ph106 Inline integer/nil helper fast paths (`6ef4bfa`)
+- [x] Ph107 Compiled class descriptors for short pattern remainders (`ebcc098`)
+- [x] Ph108 Direct string-receiver/string-key `BC_TGETS` fast path (`9271cda`)
+- [x] Ph109 Paired-digit short-decimal `lj_strscan_scan()` fast path (`8f5eef1`)
+- [x] Ph110 DSE call barrier preserving recorded UCLO frame-sync stores (`bbda27b`)

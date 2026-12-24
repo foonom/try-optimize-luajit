@@ -4,16 +4,15 @@ measurements, A/B tables and regression notes for every done item live in
 `BENCH_LOG.md` (section per phase); this file only keeps the index.
 
 ## Done (one line + commit; details archived in `TASKS_OLD.md`)
-- [x] Ph36-94 + Tasks 1-5: string/buffer/format/pattern/JIT/GC/sort/table/allocator phases (`547fb0c`..`b83e0b2`)
-- [x] Ph95-104: match/getindex/table-growth/pattern leaves and tail refinements (`a85d988`..`60b3b56`; index `eb502c5`, `TASKS_OLD.md`)
-- [x] Phase 106: inline integer/nil helper fast paths (`6ef4bfa`)
-- [x] Phase 107: compiled class descriptors for short pattern remainders (`ebcc098`)
-- [x] Phase 108: direct string-receiver/string-key `BC_TGETS` fast path (`9271cda`)
-- [x] Phase 109: paired-digit short-decimal `lj_strscan_scan()` fast path (`8f5eef1`)
-- [x] Phase 110: DSE call barrier preserving recorded UCLO frame-sync stores (`bbda27b`)
+- [x] Ph36-104 + Tasks 1-5: string/buffer/format/pattern/JIT/GC/sort/table/allocator phases (`547fb0c`..`60b3b56`; index `eb502c5`, `TASKS_OLD.md`)
+- [x] Ph106-110: inline int/nil helpers, short pattern classes, direct `TGETS`, paired-digit strscan, DSE call barrier (`6ef4bfa`..`bbda27b`; `TASKS_OLD.md`)
 
 ## Queue
-- No queued `src/` tasks.
+- [ ] Add a dense-array backward-shift fast path in `table.insert()` (`src/lib_table.c`, interior-insert loop lines 91-99): when the destination range fits the array without resize/holes, shift the tail in bulk instead of calling `lj_tab_setint()`/`lj_tab_getint()` per element; preserve hash parts, holes, negative/out-of-range positions, GC barriers and argument errors. Profile evidence: 52.1% of the `tables` macro (240k calls, line samples concentrated at 91/94/95).
+- [ ] Add a direct fractional short-decimal fast path to `lj_strscan_scan()` (`src/lj_strscan.c`): parse common unsigned `digits.digits` inputs in one pass with exact single-rounding semantics instead of the preliminary scan plus `strscan_dec()` rescan; fall back for signs, leading zeros, exponents, suffixes, malformed inputs and all non-TONUM formats. Profile evidence: `strscan_dec()` 21.2% of the `parse` macro (1.725M calls, hottest lines 279/280).
+- [ ] Add a lean two-operand string/number concatenation path in `lj_meta_cat()` (`src/lj_meta.c`, lines 380-404): avoid temporary `SBuf` setup, per-operand `lj_buf_putmem()` calls and `lj_buf_str()` for the common two-string or string+number case, using direct length/copy/intern helpers; preserve buffers, integer/G14 number formatting, `__concat` metamethods, `LJ_MAX_STR` errors and the GC step. Profile evidence: `lj_meta_cat()` 7.2% of the `json` macro (1.66M calls).
+- [ ] Add a lean Lua-closure allocation path for upvalue-free and inherited-upvalue closures in `lj_func_newL_gc()`/`func_newL()` (`src/lj_func.c`): streamline the GC check, size computation, header/closure-counter initialization and upvalue loop, keeping white-mark/GC parity and matching `lj_func_newL_jit()`. Profile evidence: `lj_func_newL_gc()` 8.5% of the `callbacks` macro (4.8M calls) plus `lj_mem_newgco()` 4.3%.
+- [ ] Add a lean string-replacement loop in the cached single-class `string.gsub()` leaf (`string_gsub_class()`/`string_gsub_class_entry()`, `src/lib_string.c`): handle empty and literal (`%0`/`%1`-aware) string replacements without per-match `luaL_Buffer`/`add_class_value()` overhead, while preserving function/table replacements, `max_s`, anchors/quantifiers fallback, captures and error behavior. Profile evidence: `methods` macro performs 5M single-class `gsub` calls; `string_gsub_class_entry()`/`luaL_addlstring` and adjacent class-routine samples are prominent.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
