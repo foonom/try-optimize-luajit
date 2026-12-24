@@ -33,7 +33,7 @@
 #define GCSWEEPMAX	40
 #define GCSWEEPCOST	10
 #define GCFINALIZECOST	100
-#define GCSWEEPSTRMAX	16  /* String hash chains swept per step. */
+#define GCSWEEPSTRMAX	256  /* String hash chains swept per step. */
 
 /* Prefetch hint for the linked GC lists walked by sweep. Non-GCC compilers
 ** just skip the hint.

@@ -1,6 +1,6 @@
 -- Regression: GCSweepstring batches four intern-table chains at a time.
 --
--- The string sweep now walks up to GCSWEEPSTRMAX (16) chains per step. The
+-- The string sweep now walks up to GCSWEEPSTRMAX (256) chains per step. The
 -- main loop loads four chain heads together and sweeps the non-empty ones from
 -- those registers, then a tail loop handles the last one to three slots of the
 -- table. The head value and the other-white mask are passed to gc_sweepstr(),
