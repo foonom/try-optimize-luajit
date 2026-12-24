@@ -101,6 +101,12 @@ static void strscan_double(uint64_t x, TValue *o, int32_t ex2, int32_t neg)
   o->n = n;
 }
 
+/* Exact powers of ten representable as doubles (10^0 .. 10^15). */
+static const double strscan_pow10[16] = {
+  1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+  1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+};
+
 /* Parse hexadecimal number. */
 static StrScanFmt strscan_hex(const uint8_t *p, TValue *o,
 			      StrScanFmt fmt, uint32_t opt,
@@ -393,13 +399,13 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
       while (q + 1 < pe) {
 	uint32_t d1 = (uint32_t)(q[0] - '0');
 	uint32_t d2 = (uint32_t)(q[1] - '0');
-	if (LJ_UNLIKELY(d1 > 9 || d2 > 9)) goto scan_fallback;
+	if (LJ_UNLIKELY(d1 > 9 || d2 > 9)) goto scan_dec_frac;
 	x = x * 100u + d1 * 10u + d2;
 	q += 2;
       }
       if (q < pe) {
 	uint32_t d = (uint32_t)(*q - '0');
-	if (LJ_UNLIKELY(d >= 10)) goto scan_fallback;
+	if (LJ_UNLIKELY(d >= 10)) goto scan_dec_frac;
 	x = x * 10u + d;
 	q++;
       }
@@ -410,6 +416,42 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
 	o->i = (int32_t)x;
 	return STRSCAN_INT;
       }
+    }
+  }
+scan_dec_frac:
+  /* Fast path for plain short unsigned digits.digits decimals (TONUM only).
+  ** With <= 16 significant digits the mantissa and 10^frac are exact doubles
+  ** and a single IEEE division rounds once, matching strscan_dec()'s exact
+  ** conversion. Signs, leading zeros, exponents, suffixes, malformed inputs
+  ** and every non-TONUM format fall through to the general scanner.
+  */
+  if (LJ_LIKELY(len >= 3 && len <= 17 && opt == STRSCAN_OPT_TONUM)) {
+    const uint8_t *q = p;
+    uint64_t x = 0;
+    uint32_t ndig = 0, nfrac = 0;
+    uint32_t c = (uint32_t)(*q - '1');
+    if (LJ_UNLIKELY(c >= 9)) goto scan_fallback;
+    while (q < pe && *q != '.') {
+      uint32_t d = (uint32_t)(*q - '0');
+      if (LJ_UNLIKELY(d > 9)) goto scan_fallback;
+      x = x * 10 + d;
+      ndig++;
+      q++;
+    }
+    if (LJ_UNLIKELY(q >= pe)) goto scan_fallback;
+    q++;  /* Skip decimal point. */
+    while (q < pe) {
+      uint32_t d = (uint32_t)(*q - '0');
+      if (LJ_UNLIKELY(d > 9)) goto scan_fallback;
+      x = x * 10 + d;
+      ndig++;
+      nfrac++;
+      q++;
+    }
+    if (LJ_LIKELY(nfrac != 0 && ndig <= 16 &&
+		 x <= U64x(00200000,00000000))) {
+      o->n = (double)x / strscan_pow10[nfrac];
+      return STRSCAN_NUM;
     }
   }
 scan_fallback:
