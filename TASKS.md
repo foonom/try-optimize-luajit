@@ -15,9 +15,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Phase 116: paired dense append/length fast path in `lj_tab.c` (`fde5210`)
 - [x] Phase 117: matcher close-tail helpers and tag-validated class aliases in `lib_string.c` (`1e3b45c`)
 - [x] Phase 118: single-call 256-chain string-sweep batches in `lj_gc.c` (`e2bef7d`)
+- [x] Phase 119: lean short-string intern misses and pooled allocation in `lj_str.c` (`a4b1133`)
 
 ## Queue (post-phase-114 discovery, profiling in `BENCH_LOG.md`)
-- [ ] Lean short-string intern miss/short allocation and large-chunk allocator consolidation (`src/lj_str.c`: `lj_str_new_miss8` 842/856, `lj_str_alloc` 649/659, `lj_str_new` 944/957/968; `src/lj_alloc.c`: `free_forward_large` 1445/1466/1478, `free_backward` ~1548, `malloc_slow` 1305, `lj_alloc_malloc` 1336/1364; suite 18.52% `lj_str_new`).
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
