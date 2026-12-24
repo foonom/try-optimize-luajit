@@ -297,6 +297,17 @@ static LJ_AINLINE int sort_comp_str(lua_State *L, cTValue *a, cTValue *b)
   return lj_str_cmp(strV(a), strV(b)) < 0;
 }
 
+/* All-number default comparator. Both operands are validated numbers, so it
+** uses the same int/int and mixed-number ordering as sort_comp_def() without
+** the nil/type/metamethod dispatch on every comparison.
+*/
+static LJ_AINLINE int sort_comp_num(lua_State *L, cTValue *a, cTValue *b)
+{
+  UNUSED(L);
+  if (tvisint(a) && tvisint(b)) return intV(a) < intV(b);
+  return numberVnum(a) < numberVnum(b);
+}
+
 #define AUXSORT_FUNC(NAME, COMP) \
 static void NAME(lua_State *L, GCtab *t, int32_t l, int32_t u) \
 { \
@@ -357,6 +368,7 @@ static void NAME(lua_State *L, GCtab *t, int32_t l, int32_t u) \
 AUXSORT_FUNC(auxsort_lua, sort_comp_lua)
 AUXSORT_FUNC(auxsort_def, sort_comp_def)
 AUXSORT_FUNC(auxsort_str, sort_comp_str)
+AUXSORT_FUNC(auxsort_num, sort_comp_num)
 
 #undef AUXSORT_FUNC
 
@@ -475,10 +487,13 @@ LJLIB_LUA(table_sort_lua) /*
     end
   end
 */
-/* Check whether t[1..n] are all strings (raw array/hash slots). */
-static int sort_allstr(GCtab *t, int32_t n)
+/* Classify raw t[1..n] slots (array/hash): 1 = all strings, 2 = all numbers,
+** 0 = mixed, nil/hole or other values that must use the generic comparator.
+*/
+static int sort_classify(GCtab *t, int32_t n)
 {
   int32_t i;
+  int kind = 0;
   for (i = 1; i <= n; i++) {
     cTValue *v;
     if (LJ_LIKELY(inarray(t, i))) {
@@ -487,9 +502,17 @@ static int sort_allstr(GCtab *t, int32_t n)
       v = lj_tab_getinth(t, i);
       if (!v) return 0;
     }
-    if (!tvisstr(v)) return 0;
+    if (tvisstr(v)) {
+      if (kind == 2) return 0;
+      kind = 1;
+    } else if (tvisnumber(v)) {
+      if (kind == 1) return 0;
+      kind = 2;
+    } else {
+      return 0;
+    }
   }
-  return 1;
+  return kind;
 }
 
 LJLIB_PUSH(lastcl)
@@ -506,8 +529,11 @@ LJLIB_CF(table_sort)
   setnilV(L->base+5);
   L->top = L->base+5;
   if (tvisnil(L->base+1)) {
-    if (gcref(t->metatable) == NULL && sort_allstr(t, n))
+    int kind = gcref(t->metatable) == NULL ? sort_classify(t, n) : 0;
+    if (kind == 1)
       auxsort_str(L, t, 1, n);
+    else if (kind == 2)
+      auxsort_num(L, t, 1, n);
     else
       auxsort_def(L, t, 1, n);
   } else if (LJ_LIKELY(isluafunc(funcV(L->base+1)) && n > 1)) {
