@@ -574,9 +574,13 @@ TRef LJ_FASTCALL lj_opt_dse_ustore(jit_State *J)
       /* Different value: try to eliminate the redundant store. */
       if (ref > J->chain[IR_LOOP]) {  /* Quick check to avoid crossing LOOP. */
 	IRIns *ir;
-	/* Check for any intervening guards (includes conflicting loads). */
+	/* Check for any intervening guards (includes conflicting loads) or
+	** calls that may observe memory (e.g. lj_func_closeuv reading a
+	** frame slot synced by a recorded UCLO).
+	*/
 	for (ir = IR(J->cur.nins-1); ir > store; ir--)
-	  if (irt_isguard(ir->t))
+	  if (irt_isguard(ir->t) || ir->o == IR_CALLS ||
+	      ir->o == IR_CALLXS || ir->o == IR_CALLA)
 	    goto doemit;  /* No elimination possible. */
 	/* Remove redundant store from chain and replace with NOP. */
 	*refp = store->prev;
