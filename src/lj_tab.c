@@ -662,8 +662,9 @@ static const uint8_t tab_nonnil4[256] = {
 #endif
 
 /* Count non-nil array slots up to the density threshold. GC64 nil is all
-** ones, so 8-byte word loads and the SSE2 lane test process four TValues per
-** chunk; stop as soon as the threshold is met.
+** ones, so SSE2 lane tests process eight TValues per chunk (with a 4-wide tail)
+** and stop as soon as the threshold is met. A zero mask means every lane is
+** non-nil, which avoids the lookup-table count for dense chunks.
 */
 static LJ_AINLINE uint32_t tab_count_dense(const TValue *a, uint32_t asize,
 					   uint32_t need)
@@ -671,6 +672,29 @@ static LJ_AINLINE uint32_t tab_count_dense(const TValue *a, uint32_t asize,
   uint32_t i = 0, cnt = 0;
 #if LJ_GC64 && (LJ_TARGET_X64 || LJ_TARGET_X86)
   const __m128i ones = _mm_set1_epi32(-1);
+  if (need >= 8) {
+    while (i + 8 <= asize) {
+      __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 2));
+      __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 4));
+      __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 6));
+      __m128i e0 = _mm_cmpeq_epi32(v0, ones);
+      __m128i e1 = _mm_cmpeq_epi32(v1, ones);
+      __m128i e2 = _mm_cmpeq_epi32(v2, ones);
+      __m128i e3 = _mm_cmpeq_epi32(v3, ones);
+      __m128i p0 = _mm_packs_epi32(e0, e1);
+      __m128i p1 = _mm_packs_epi32(e2, e3);
+      uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_packs_epi16(p0, p1));
+      if (LJ_LIKELY(m == 0)) {
+	cnt += 8;
+      } else {
+	cnt += tab_nonnil4[m & 0xff] + tab_nonnil4[m >> 8];
+      }
+      if (cnt >= need)
+	return cnt;
+      i += 8;
+    }
+  }
   while (i + 4 <= asize) {
     __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
     __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 2));
@@ -992,36 +1016,53 @@ LJ_NOINLINE static MSize tab_len_slow(GCtab *t, size_t hi)
   return (MSize)lo;
 }
 
-/* Check whether array slot i is a border (t[i] ~= nil and t[i+1] == nil).
-** The last array slot is only a border if no hash part can continue it.
-*/
-static LJ_AINLINE int tab_isborder(const GCtab *t, size_t i)
-{
-  size_t asize = (size_t)t->asize;
-  if (i >= asize || tvisnil(arrayslot(t, i)))
-    return 0;
-  return i+1 < asize ? tvisnil(arrayslot(t, i+1)) : t->hmask == 0;
-}
-
 /* Compute table length. Fast path. */
 MSize LJ_FASTCALL lj_tab_len(GCtab *t)
 {
-  size_t hi = (size_t)t->asize;
+  size_t asize = (size_t)t->asize;
+  size_t hi = asize;
   size_t hint = (size_t)t->lenhint;
   if (hi) hi--;
   /* Tables usually change by one element at the border between two length
-  ** queries (t[#t+1] = v or t[#t] = nil). Revalidate the cached border and
-  ** its immediate neighbours before falling back to a binary search. A hit
-  ** always yields a real border, even if the table changed in the meantime.
+  ** queries (t[#t+1] = v or t[#t] = nil). Validate the cached border and its
+  ** immediate neighbours from one set of slot loads before falling back to a
+  ** binary search. A hit always yields a real border, even if the table
+  ** changed in the meantime. A non-nil cached border can only shift forward
+  ** (hint-1 cannot be a border when t[hint] is non-nil), and a nil slot only
+  ** needs the predecessor to validate the backward shift.
   */
-  if (tab_isborder(t, hint)) {
-    return (MSize)hint;
-  } else if (hint > 0 && tab_isborder(t, hint-1)) {
-    t->lenhint = (MSize)(hint-1);
-    return (MSize)(hint-1);
-  } else if (tab_isborder(t, hint+1)) {
-    t->lenhint = (MSize)(hint+1);
-    return (MSize)(hint+1);
+  if (LJ_LIKELY(hint < asize)) {
+    cTValue *a = arrayslot(t, hint);
+    if (!tvisnil(a)) {
+      if (LJ_LIKELY(hint < hi)) {
+	if (tvisnil(a+1))
+	  return (MSize)hint;
+	if (hint+1 < hi) {
+	  if (tvisnil(a+2)) {
+	    t->lenhint = (MSize)(hint+1);
+	    return (MSize)(hint+1);
+	  }
+	} else if (t->hmask == 0) {
+	  t->lenhint = (MSize)(hint+1);
+	  return (MSize)(hint+1);
+	}
+      } else if (t->hmask == 0) {
+	return (MSize)hint;
+      }
+    } else if (hint > 0 && !tvisnil(a-1)) {
+      t->lenhint = (MSize)(hint-1);
+      return (MSize)(hint-1);
+    } else if (hint < hi && !tvisnil(a+1) &&
+	       (hint+1 < hi ? tvisnil(a+2) : t->hmask == 0)) {
+      t->lenhint = (MSize)(hint+1);
+      return (MSize)(hint+1);
+    }
+  } else if (hint == asize && asize > 0) {
+    /* One past the last slot: the predecessor may still be the border. */
+    if (!tvisnil(arrayslot(t, hi)) && t->hmask == 0) {
+      t->lenhint = (MSize)hi;
+      return (MSize)hi;
+    }
   }
   /* In a growing array the last array element is very likely nil. */
   if (hi > 0 && LJ_LIKELY(tvisnil(arrayslot(t, hi)))) {
@@ -1043,14 +1084,24 @@ MSize LJ_FASTCALL lj_tab_len(GCtab *t)
 }
 
 #if LJ_HASJIT
-/* Verify hinted table length or compute it. */
+/* Verify hinted table length or compute it. Keep the hot validation path in a
+** single fetch line, since JIT traces call it in tight append loops, and record
+** the validated border so later unhinted #t queries can reuse it.
+*/
+#if defined(__GNUC__) || defined(__clang__)
+LJ_ALIGN(64)
+#endif
 MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint)
 {
   size_t asize = (size_t)t->asize;
   cTValue *tv = arrayslot(t, hint);
   if (LJ_LIKELY(hint+1 < asize)) {
-    if (LJ_LIKELY(!tvisnil(tv) && tvisnil(tv+1))) return (MSize)hint;
+    if (LJ_LIKELY(!tvisnil(tv) && tvisnil(tv+1))) {
+      t->lenhint = (MSize)hint;
+      return (MSize)hint;
+    }
   } else if (hint+1 <= asize && LJ_LIKELY(t->hmask == 0) && !tvisnil(tv)) {
+    t->lenhint = (MSize)hint;
     return (MSize)hint;
   }
   return lj_tab_len(t);
