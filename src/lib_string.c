@@ -411,7 +411,7 @@ static LJ_AINLINE PClassSlot *bclass_alias_get(global_State *g,
   if (LJ_UNLIKELY(pa->p != p))
     return NULL;
   pc = pa->pc;
-  return (pc->len != 0 && pclass_src_eq(pc, p, pc->len)) ? pc : NULL;
+  return (LJ_LIKELY(pc->tag == pa->tag)) ? pc : NULL;
 }
 
 static LJ_AINLINE void bclass_alias_set(global_State *g, const char *p,
@@ -420,6 +420,7 @@ static LJ_AINLINE void bclass_alias_set(global_State *g, const char *p,
   PClassAlias *pa = &g->pclass_alias[pclass_hash_ptr(p)];
   pa->p = p;
   pa->pc = pc;
+  pa->tag = pc->tag;
 }
 
 /* Rare generation wrap: invalidate every cached class tag and pattern prefix. */
@@ -427,6 +428,7 @@ static LJ_NOINLINE uint32_t pclass_gen_wrap(global_State *g)
 {
   int k;
   for (k = 0; k < LJ_PCLASS_N; k++) g->pclass[k].tag = 0;
+  for (k = 0; k < LJ_PCLASS_N; k++) g->pclass_alias[k].p = NULL;
   for (k = 0; k < LJ_PPFX_N; k++) g->ppfx[k].pat = NULL;
   for (k = 0; k < LJ_APAT_N; k++) g->apat[k].pat = NULL;
   for (k = 0; k < LJ_GPAT_N; k++) g->gpat[k].pat = NULL;
@@ -471,18 +473,13 @@ static LJ_NOINLINE PClassSlot *bclass_install(lua_State *L, const char *p,
 ** slot never hands out a pointer into another pattern string.
 */
 static LJ_NOINLINE PClassSlot *bclass_slot_lookup(MatchState *ms,
-						  const char *p)
+						  const char *p,
+						  global_State *g)
 {
-  global_State *g = G(ms->L);
   const char *ep;
   MSize len;
   int h, i;
-  PClassSlot *pc = bclass_alias_get(g, p);
-  if (LJ_LIKELY(pc != NULL)) {
-    ms->pc_memo = pc;
-    ms->p_memo = p;
-    return pc;
-  }
+  PClassSlot *pc;
   if (LJ_UNLIKELY(!pclass_item(ms->L, p, &ep, &len))) {
     ms->pc_memo = NULL;
     ms->p_memo = NULL;
@@ -516,7 +513,16 @@ static LJ_AINLINE PClassSlot *bclass_slot(MatchState *ms, const char *p)
   PClassSlot *memo = ms->pc_memo;
   if (LJ_LIKELY(memo != NULL && ms->p_memo == p))
     return memo;
-  return bclass_slot_lookup(ms, p);
+  {
+    global_State *g = G(ms->L);
+    PClassSlot *pc = bclass_alias_get(g, p);
+    if (LJ_LIKELY(pc != NULL)) {
+      ms->pc_memo = pc;
+      ms->p_memo = p;
+      return pc;
+    }
+    return bclass_slot_lookup(ms, p, g);
+  }
 }
 
 /* Cache lookup for the single-class leaves, which have no MatchState to keep
@@ -917,15 +923,6 @@ static LJ_NOINLINE const char *bclass_frontier_find(MatchState *ms,
   }
 }
 
-/* Count the maximum expansion of a compiled class item with the word-wise
-** range scan (exact scalar fallback inside bclass_scan_run()).
-*/
-static LJ_NOINLINE ptrdiff_t bclass_max_expand(MatchState *ms, PClassSlot *pc,
-					       const char *s)
-{
-  return bclass_scan_run(pc, s, ms->src_end);
-}
-
 /* Description of the first item in a pattern that consumes input. The
 ** pattern matcher calls match() at every input position. If a successful
 ** match always has to consume an item that the current position cannot
@@ -1112,6 +1109,39 @@ static LJ_NOINLINE const char *expand_capture_close(MatchState *ms,
 						    const char *s, const char *e,
 						    const char *p, int depth);
 
+/* Close the pending capture at the end of the pattern or before an end
+** anchor, preserving expand_capture_close()'s depth-limit diagnostics. These
+** are the common tails after a quantified capture (`(%d+)' and `(%d+)$'), so
+** handling them at the call site avoids an out-of-line call for every match.
+*/
+static LJ_AINLINE const char *capture_close_end(MatchState *ms, const char *e,
+						int depth)
+{
+  int l = ms->pending;
+  if (LJ_UNLIKELY(l < 0))
+    lj_err_caller(ms->L, LJ_ERR_STRPATC);
+  if (LJ_UNLIKELY(depth >= LJ_MAX_XLEVEL - 1))
+    lj_err_caller(ms->L, LJ_ERR_STRPATX);
+  ms->pending = ms->prevcap[l];
+  ms->capture[l].len = e - ms->capture[l].init;
+  return e;
+}
+
+static LJ_AINLINE const char *capture_close_dollar(MatchState *ms,
+						   const char *e, int depth)
+{
+  int l = ms->pending;
+  if (LJ_UNLIKELY(l < 0))
+    lj_err_caller(ms->L, LJ_ERR_STRPATC);
+  if (LJ_UNLIKELY(depth >= LJ_MAX_XLEVEL - 1))
+    lj_err_caller(ms->L, LJ_ERR_STRPATX);
+  if (LJ_UNLIKELY(e != ms->src_end))
+    return NULL;  /* Shrinking the repeat cannot reach the end anchor. */
+  ms->pending = ms->prevcap[l];
+  ms->capture[l].len = e - ms->capture[l].init;
+  return e;
+}
+
 static const char *max_expand(MatchState *ms, const char *s,
 			      const char *p, const char *ep, int depth)
 {
@@ -1151,8 +1181,14 @@ static const char *max_expand(MatchState *ms, const char *s,
   }
   /* A following `)' closes a capture. Handle retries directly in the
   ** capture-closing helper instead of recursing through match() per byte. */
-  if (ep[1] == ')')
-    return expand_capture_close(ms, s, s+i, ep+2, depth);
+  if (ep[1] == ')') {
+    const char *tail = ep+2;
+    if (LJ_LIKELY(*tail == '\0'))
+      return capture_close_end(ms, s+i, depth);
+    if (tail[0] == '$' && tail[1] == '\0')
+      return capture_close_dollar(ms, s+i, depth);
+    return expand_capture_close(ms, s, s+i, tail, depth);
+  }
   /* keeps trying to match with the maximum repetitions */
   while (i>=0) {
     const char *res = match(ms, (s+i), ep+1, depth);
@@ -1169,10 +1205,16 @@ static LJ_NOINLINE const char *bclass_expand(MatchState *ms, const char *s,
 					     const char *ep, PClassSlot *pc,
 					     int depth)
 {
-  ptrdiff_t i = bclass_max_expand(ms, pc, s);
+  ptrdiff_t i = bclass_scan_run(pc, s, ms->src_end);
   const char *p = ep+1;
-  if (*p == ')')
-    return expand_capture_close(ms, s, s+i, p+1, depth);
+  if (*p == ')') {
+    const char *tail = p+1;
+    if (LJ_LIKELY(*tail == '\0'))
+      return capture_close_end(ms, s+i, depth);
+    if (tail[0] == '$' && tail[1] == '\0')
+      return capture_close_dollar(ms, s+i, depth);
+    return expand_capture_close(ms, s, s+i, tail, depth);
+  }
   while (i>=0) {
     const char *res = match(ms, (s+i), p, depth);
     if (res) return res;

@@ -692,6 +692,7 @@ typedef struct PClassSlot {
 typedef struct PClassAlias {
   const char *p;	/* Pattern item occurrence pointer (NULL: unused). */
   PClassSlot *pc;	/* Resolved content-keyed class slot. */
+  uint32_t tag;		/* PClassSlot install tag at resolution. */
 } PClassAlias;
 
 /* Cache of parsed pattern prefixes (leading captures and first item). gmatch
