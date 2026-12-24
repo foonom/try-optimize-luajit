@@ -9,10 +9,11 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Phase 106: inline integer/nil helper fast paths (`6ef4bfa`)
 - [x] Phase 107: compiled class descriptors for short pattern remainders (`ebcc098`)
 - [x] Phase 108: direct string-receiver/string-key `BC_TGETS` fast path (`9271cda`)
+- [x] Phase 109: paired-digit short-decimal `lj_strscan_scan()` fast path (`8f5eef1`)
+- [x] Phase 110: DSE call barrier preserving recorded UCLO frame-sync stores (`bbda27b`)
 
 ## Queue
-- [ ] Fix `BC_UCLO` recorder stack/snapshot corruption in `src/lj_record.c` (regression must pin `env2.lua C` 646 x30 and `bugfull.lua 100` 13726; phase-53 close sync, no wrong SSA slot).
-- [ ] Add a plain short-decimal fast path to `lj_strscan_scan()` in `src/lj_strscan.c` (<=9 digits, no sign/dot/exponent; preserve hex/octal/binary/C suffix/negative-zero/overflow/whitespace/inf/nan and error semantics).
+- No queued `src/` tasks.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
