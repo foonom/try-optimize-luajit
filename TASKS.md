@@ -11,9 +11,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Phase 113: lean Lua-closure allocation in `lj_func_newL_gc()`/`func_newL()` (`5fe903a`)
 - [x] Phase 114: lean string-replacement loop in cached single-class `string.gsub()` leaf (`80bdde9`)
 - [x] Two-operand string/number concat fast path in `lj_meta_cat()` (`fe0df96`; swept into loop-state commit)
+- [x] Phase 115: all-number default `table.sort()` comparator specialization (`dd2fb7c`)
 
 ## Queue (post-phase-114 discovery, profiling in `BENCH_LOG.md`)
-- [ ] Specialize default all-number `table.sort()` after scanning array (`src/lib_table.c`: `auxsort_def` 358, `sort_comp_def` 282-285; `tables` 90.09% `auxsort_def`).
 - [ ] Lean strong-table GC array traversal and sweep/onestep hot loops (`src/lj_gc.c`: `gc_traverse_tab` 262, `gc_onestep` 777/846/850/852, `gc_sweepstr` 534/548; `alloc` 25% `gc_onestep`).
 - [ ] Dense append/length paired fast path using validated border/density state (`src/lj_tab.c`: `lj_tab_len` 1010/1011/1043, `tab_isborder` 1001, `tab_count_dense` 674/681, `tab_setint_grow` 737; `callbacks` 42.11% `lj_tab_len`).
 - [ ] Trim matcher class-dispatch/retry and capture-close retry overhead (`src/lib_string.c`: `match` 1441-1545, `bclass_slot_lookup` 475/483/512, `expand_capture_close` 1349/1360, `bclass_expand` 1171; `text` 41.05% `match`).
