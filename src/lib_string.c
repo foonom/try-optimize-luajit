@@ -2407,6 +2407,9 @@ static LJ_NOINLINE int str_find_class_entry(lua_State *L, GCstr *s,
 		str_find_class(L, s, st, p);
 }
 
+static LJ_NOINLINE int str_find_capture_entry(lua_State *L, GCstr *s,
+					      GCstr *pat);
+
 LJLIB_CF(string_find)		LJLIB_REC(.)
 {
   TValue *o = L->base;
@@ -2434,6 +2437,8 @@ LJLIB_CF(string_find)		LJLIB_REC(.)
 	if (LJ_UNLIKELY(ck == 1 || ck == 2))
 	  return str_find_class_entry(L, s, p, ck == 2);
       }
+      if (memchr(strdata(p), '(', p->len) != NULL)
+	return str_find_capture_entry(L, s, p);
     }
   }
   return str_find_aux(L, 1);
@@ -2663,9 +2668,9 @@ static int gcap_lit_run(const char **pp, const char *pe,
 
 /* Parse and resolve a simple class-run capture pattern:
 **   literal-run? (class-item[?*+]? class-item[?*+]?)? ...
-** up to two captures separated and followed by literal runs. A variable run
-** followed by a literal must be disjoint from that literal's first byte, so
-** greedy matching is deterministic and needs no backtracking. Malformed,
+** up to three captures separated and followed by literal runs. A variable
+** run followed by a literal must be disjoint from that literal's first byte,
+** so greedy matching is deterministic and needs no backtracking. Malformed,
 ** special, non-greedy and ambiguous shapes are cached as unsupported. */
 static LJ_NOINLINE void gcap_load(lua_State *L, GCstr *pat, GCapSlot *cs)
 {
@@ -2677,10 +2682,10 @@ static LJ_NOINLINE void gcap_load(lua_State *L, GCstr *pat, GCapSlot *cs)
     goto done;
   while (p < pe && *p == '(') {
     GCapTrace *ct;
-    if (tmp.ncap >= 2)
+    if (tmp.ncap >= 3)
       goto done;
-    if (tmp.ncap == 1 && tmp.litlen[1] == 0)
-      goto done;
+    if (tmp.ncap >= 1 && tmp.litlen[tmp.ncap] == 0)
+      goto done;  /* Adjacent captures need a literal separator. */
     ct = &tmp.cap[tmp.ncap];
     p++;  /* Skip '(' */
     ct->nitem = 0;
@@ -2823,8 +2828,8 @@ static LJ_AINLINE void gcap_revalidate(lua_State *L, GCapSlot *cs)
 ** Literal runs use memchr() and class runs use the compiled accept map. */
 static LJ_AINLINE const char *gcap_find_match(GCapSlot *cs, const char *s,
                                               const char *end,
-                                              const char *capstart[2],
-                                              const char *capend[2],
+                                              const char *capstart[3],
+                                              const char *capend[3],
                                               const char **endp)
 {
   const char *q;
@@ -2999,7 +3004,73 @@ static LJ_AINLINE const char *gcap_find_match(GCapSlot *cs, const char *s,
   }
 }
 
-/* Lean iterator leaf for simple class-run capture patterns: one or two
+/* Lean `string.find()` leaf for cached deterministic class-run capture
+** patterns. The capture cache already resolved up to three simple class
+** captures separated by literal runs; this path avoids str_find_aux()'s
+** MatchState, pattern_prefix() and recursive match() while keeping argument
+** coercion, start normalization and plain-flag fallbacks unchanged.
+*/
+static LJ_NOINLINE int str_find_capture_entry(lua_State *L, GCstr *s,
+					      GCstr *pat)
+{
+  TValue *o = L->base+2;
+  int32_t start = 1;
+  MSize st;
+  const char *src, *end;
+  const char *capstart[3], *capend[3], *q, *match_end;
+  GCapSlot *cs;
+  int ncap, i;
+  if (o < L->top && !tvisnil(o)) {
+#if LJ_DUALNUM
+    if (!tvisint(o))
+      return str_find_aux(L, 1);
+    start = intV(o);
+#else
+    if (!tvisnumber(o))
+      return str_find_aux(L, 1);
+    start = lj_num2int(numV(o));
+#endif
+  }
+  if (start < 0) start += (int32_t)s->len; else start--;
+  if (start < 0) start = 0;
+  st = (MSize)start;
+  if (LJ_UNLIKELY(st > s->len)) {
+#if LJ_52
+    setnilV(L->top-1);
+    return 1;
+#else
+    st = s->len;
+#endif
+  }
+  cs = gcap_slot(L, pat);
+  if (LJ_UNLIKELY(cs->kind == 0))
+    return str_find_aux(L, 1);
+  gcap_revalidate(L, cs);
+  src = strdata(s);
+  end = src + s->len;
+  q = gcap_find_match(cs, src + st, end, capstart, capend, &match_end);
+  if (LJ_LIKELY(q != NULL)) {
+    ncap = (int)cs->ncap;
+    if (LJ_UNLIKELY(ncap > LUAI_MAXCSTACK ||
+	(L->top - L->base + ncap + 2) > LUAI_MAXCSTACK ||
+	(mref(L->maxstack, TValue) - L->top) <= ncap + 2))
+      luaL_checkstack(L, ncap + 2, "too many captures");
+    lj_gc_check(L);
+    setintV(L->top++, (int32_t)(q - src) + 1);
+    setintV(L->top++, (int32_t)(match_end - src));
+    for (i = 0; i < ncap; i++) {
+      GCstr *cstr = lj_str_new(L, capstart[i],
+			       (size_t)(capend[i] - capstart[i]));
+      setstrV(L, L->top, cstr);
+      L->top++;
+    }
+    return ncap + 2;
+  }
+  setnilV(L->top-1);
+  return 1;
+}
+
+/* Lean iterator leaf for simple class-run capture patterns: up to three
 ** `(class-run)' captures with literal runs before, between and after. The
 ** cached descriptors are tag-validated on every yield and re-resolved when a
 ** callback or another pattern evicts a class slot; unsupported shapes and
@@ -3013,7 +3084,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_capture_aux)
   const char *end = src + str->len;
   const char *s = src + tvpos->u32.lo;
   GCapSlot *cs = gcap_slot(L, pat);
-  const char *capstart[2], *capend[2], *q, *cur;
+  const char *capstart[3], *capend[3], *q, *cur;
   if (LJ_UNLIKELY(cs->kind == 0))
     return lj_cf_string_gmatch_aux(L);
   gcap_revalidate(L, cs);
@@ -4010,7 +4081,7 @@ static LJ_NOINLINE int string_gsub_capture_entry(lua_State *L, GCstr *s,
   GSubRepl repl;
   MatchState ms;
   luaL_Buffer b;
-  const char *capstart[2], *capend[2], *q, *e;
+  const char *capstart[3], *capend[3], *q, *e;
   GCapSlot *cs;
   if (mo >= L->top || tvisnil(mo)) {
     max_s = (int)(srcl + 1);

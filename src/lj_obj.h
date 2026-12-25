@@ -764,14 +764,14 @@ typedef struct GPatSlot {
   uint32_t ptag;	/* PClassSlot install tag at resolution. */
 } GPatSlot;
 
-/* Cache of parsed simple class-run capture patterns for the gmatch capture
-** leaf: literal run, up to two `(class-run)' captures separated and followed
-** by literal runs. Keyed by the interned pattern string object and cleared at
-** the start of the GC string sweep before any string can be recycled. Each
-** class descriptor is cached with its install tag, and the slot records the
-** class-slot install generation at its last full validation, so callbacks or
-** other patterns cannot leave a stale accept map while unchanged generations
-** skip the per-item tag walk.
+/* Cache of parsed simple class-run capture patterns for the gmatch, gsub and
+** find capture leaves: literal runs around up to three `(class-run)' captures.
+** Keyed by the interned pattern string object and cleared at the start of the
+** GC string sweep before any string can be recycled. Each class descriptor is
+** cached with its install tag, and the slot records the class-slot install
+** generation at its last full validation, so callbacks or other patterns
+** cannot leave a stale accept map while unchanged generations skip the
+** per-item tag walk.
 */
 #define LJ_GCAP_BITS		4
 #define LJ_GCAP_N		(1 << LJ_GCAP_BITS)
@@ -793,11 +793,11 @@ typedef struct GCapTrace {
 
 typedef struct GCapSlot {
   GCstr *pat;		/* Pattern string object; NULL when unused. */
-  const char *lit[3];	/* Literal runs before/between/after captures. */
-  uint32_t litlen[3];	/* Literal run lengths. */
-  GCapTrace cap[2];	/* Parsed captures. */
+  const char *lit[4];	/* Literal runs before/between/after captures. */
+  uint32_t litlen[4];	/* Literal run lengths. */
+  GCapTrace cap[3];	/* Parsed captures. */
   uint32_t gen;		/* pclass_gen at last successful revalidation. */
-  uint8_t ncap;		/* Number of captures (0..2). */
+  uint8_t ncap;		/* Number of captures (0..3). */
   uint8_t kind;		/* 0: unsupported, 1: simple capture pattern. */
 } GCapSlot;
 
@@ -853,7 +853,7 @@ typedef struct global_State {
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
   APatSlot apat[LJ_APAT_N];  /* Parsed anchored pattern leaves. */
   GPatSlot gpat[LJ_GPAT_N];  /* gmatch single-class descriptor cache. */
-  GCapSlot gcap[LJ_GCAP_N];  /* gmatch simple class-capture cache. */
+  GCapSlot gcap[LJ_GCAP_N];  /* gmatch/gsub/find class-capture cache. */
   StrHitSlot strhit[LJ_STRHIT_N];  /* Packed intern hit cache. */
 } global_State;
 
