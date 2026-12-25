@@ -321,6 +321,66 @@ static LJ_AINLINE int sort_comp_num_slot(cTValue *a, cTValue *b)
   return numberVnum(a) < numberVnum(b);
 }
 
+/* Dense all-double sort (non-NaN). sort_classify() proved every slot 1..n is
+** in the array part and holds a double, clearing SORT_INTNUM and keeping
+** SORT_DBLNUM (a NaN clears it so the mixed path keeps its error layout).
+** Direct .n compare/swap and a local double pivot avoid TValue copies and
+** per-comparison int tag tests; small partitions finish with insertion sort.
+** Numbers cannot be white GC objects, so no write barrier is needed.
+*/
+static void auxsort_dbl_dense(lua_State *L, TValue *array, int32_t l, int32_t u)
+{
+  while (l < u) {
+    int32_t i, j;
+    double tmp;
+    if (u-l < 64) {
+      /* Small partitions finish with insertion sort. */
+      for (i = l+1; i <= u; i++) {
+        tmp = array[i].n;
+        for (j = i; j > l && tmp < array[j-1].n; j--)
+          array[j].n = array[j-1].n;
+        array[j].n = tmp;
+      }
+      return;
+    }
+    if (array[u].n < array[l].n) {
+      tmp = array[l].n; array[l].n = array[u].n; array[u].n = tmp;
+    }
+    if (u-l == 1) break;
+    i = (l+u)/2;
+    if (array[i].n < array[l].n) {
+      tmp = array[l].n; array[l].n = array[i].n; array[i].n = tmp;
+    } else if (array[u].n < array[i].n) {
+      tmp = array[i].n; array[i].n = array[u].n; array[u].n = tmp;
+    }
+    if (u-l == 2) break;
+    {
+      double pivot = array[i].n;
+      array[i].n = array[u-1].n;
+      array[u-1].n = pivot;
+      i = l; j = u-1;
+      for (;;) {
+        while (array[++i].n < pivot) {
+          if (i >= u) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        while (pivot < array[--j].n) {
+          if (j <= l) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        if (j < i) break;
+        tmp = array[i].n; array[i].n = array[j].n; array[j].n = tmp;
+      }
+      array[u-1].n = array[i].n;
+      array[i].n = pivot;
+    }
+    if (i-l < u-i) {
+      j = l; i = i-1; l = i+2;
+    } else {
+      j = i+1; i = u; u = j-2;
+    }
+    auxsort_dbl_dense(L, array, j, i);
+  }
+}
+
 static void auxsort_num_dense(lua_State *L, TValue *array, int32_t l, int32_t u)
 {
   while (l < u) {
@@ -662,14 +722,16 @@ LJLIB_LUA(table_sort_lua) /*
 */
 /* Classify raw t[1..n] slots (array/hash): low bits 1 = all strings, 2 = all
 ** numbers, 0 = mixed, nil/hole or other values; SORT_DENSE is set while every
-** slot 1..n lives in the array part, SORT_INTNUM while every number is int.
+** slot 1..n lives in the array part, SORT_INTNUM while every number is int,
+** SORT_DBLNUM while every number is a non-NaN double (not int).
 */
 #define SORT_DENSE	4
 #define SORT_INTNUM	8
+#define SORT_DBLNUM	16
 static int sort_classify(GCtab *t, int32_t n)
 {
   int32_t i;
-  int kind = 0, flags = SORT_DENSE | SORT_INTNUM;
+  int kind = 0, flags = SORT_DENSE | SORT_INTNUM | SORT_DBLNUM;
   for (i = 1; i <= n; i++) {
     cTValue *v;
     if (LJ_LIKELY(inarray(t, i))) {
@@ -685,7 +747,12 @@ static int sort_classify(GCtab *t, int32_t n)
     } else if (tvisnumber(v)) {
       if (kind == 1) return 0;
       kind = 2;
-      if (!tvisint(v)) flags &= ~SORT_INTNUM;
+      if (tvisint(v)) {
+        flags &= ~SORT_DBLNUM;
+      } else {
+        flags &= ~SORT_INTNUM;
+        if (LJ_UNLIKELY(tvisnan(v))) flags &= ~SORT_DBLNUM;
+      }
     } else {
       return 0;
     }
@@ -710,6 +777,7 @@ LJLIB_CF(table_sort)
     int kind = gcref(t->metatable) == NULL ? sort_classify(t, n) : 0;
     int dense = kind & SORT_DENSE;
     int ints = kind & SORT_INTNUM;
+    int dbls = kind & SORT_DBLNUM;
     kind &= 3;
     if (kind == 1) {
       if (dense) auxsort_str_dense(L, t, 1, n);
@@ -717,6 +785,7 @@ LJLIB_CF(table_sort)
     } else if (kind == 2) {
       if (dense) {
         if (ints) auxsort_int_dense(L, tvref(t->array), 1, n);
+        else if (dbls) auxsort_dbl_dense(L, tvref(t->array), 1, n);
         else auxsort_num_dense(L, tvref(t->array), 1, n);
       } else {
         auxsort_num(L, t, 1, n);
