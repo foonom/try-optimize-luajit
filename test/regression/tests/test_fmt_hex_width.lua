@@ -1,9 +1,11 @@
--- Regression: direct width/zero/left hex emission in lj_strfmt_putfxint().
+-- Regression: direct width/zero/left/alternate hex emission in
+-- lj_strfmt_putfxint().
 --
--- %x/%X with only width, zero-padding and left-alignment flags now write the
--- nibbles straight into the output buffer with padding around the digit run.
--- These checks pin the padding order, case, width no-truncation, 64-bit
--- cdata, and that %#/precision still take the general formatter unchanged.
+-- %x/%X with only width, zero-padding, left-alignment and alternate-form
+-- flags (and default precision) now write the nibbles straight into the
+-- output buffer from the byte-pair table with padding around the optional 0x
+-- prefix. These checks pin the padding order, case, width no-truncation,
+-- 64-bit cdata, and that precision still takes the general formatter unchanged.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."
 local h = dofile(dir .. "/../lib/harness.lua")
 
@@ -23,17 +25,21 @@ local function hex_digits(v, upper)
 end
 
 local function ref_hex(spec, v)
-  local flags, width, conv = spec:match("^%%([%-0]*)(%d*)([xX])$")
+  local flags, width, conv = spec:match("^%%([%-0#]*)(%d*)([xX])$")
   assert(flags, "bad hex spec " .. spec)
   local left = flags:find("-", 1, true) ~= nil
   local zero = flags:find("0", 1, true) ~= nil
+  local alt = flags:find("#", 1, true) ~= nil
   local w = width ~= "" and tonumber(width) or 0
   local digits = hex_digits(v, conv == "X")
-  if #digits >= w then return digits end
-  local pad = w - #digits
-  if left then return digits .. string.rep(" ", pad) end
-  if zero then return string.rep("0", pad) .. digits end
-  return string.rep(" ", pad) .. digits
+  -- LuaJIT omits the alternate-form prefix for a zero value.
+  local prefix = (alt and v ~= 0) and ("0" .. conv) or ""
+  local total = #prefix + #digits
+  if total >= w then return prefix .. digits end
+  local pad = w - total
+  if left then return prefix .. digits .. string.rep(" ", pad) end
+  if zero then return prefix .. string.rep("0", pad) .. digits end
+  return string.rep(" ", pad) .. prefix .. digits
 end
 
 local values = {
@@ -45,6 +51,9 @@ local specs = {
   "%x", "%X", "%0x", "%-x", "%1x", "%2x", "%4x", "%8x", "%12x",
   "%16x", "%20x", "%08x", "%08X", "%016x", "%04X", "%02x",
   "%-8x", "%-8X", "%-04x", "%-12x", "%32x",
+  "%#x", "%#X", "%#0x", "%#-x", "%#4x", "%#8x", "%#12x", "%#16x",
+  "%#08x", "%#08X", "%#016x", "%#-8x", "%#-8X", "%#-12X", "%#32x",
+  "%-#08x", "%#-12x", "%-0#8x",
 }
 
 local mismatches, checked = 0, 0
@@ -76,6 +85,11 @@ h.eq(format("%-08x", 0x1dead), "1dead   ", "%-08x left wins over zero")
 h.eq(format("%08x", -1), "ffffffffffffffff", "%08x negative int sign-extends")
 h.eq(format("%010x", -2), "fffffffffffffffe", "%010x wide negative int")
 h.eq(format("%020x", 1), "00000000000000000001", "%020x long zero padding")
+h.eq(format("%#12x", 0x1a), "        0x1a", "%#12x space-pads before prefix")
+h.eq(format("%#012x", 0x1a), "0x000000001a", "%#012x zero-pads after prefix")
+h.eq(format("%#-08X", 0x1a), "0X1A    ", "%#-08X left wins over zero")
+h.eq(format("%#x", 0), "0", "%#x omits prefix for zero")
+h.eq(format("%#12x", 0), "           0", "%#12x width includes bare zero")
 
 -- 64-bit cdata values cross the 32-bit split and long width fields.
 local u64 = function(x) return ffi.new("uint64_t", x) end

@@ -537,6 +537,53 @@ static LJ_AINLINE char *strfmt_wdec64rev(char *q, uint64_t u)
   return strfmt_wdec32rev(q, (uint32_t)u);
 }
 
+/* Two hex digits for each byte value, lowercase then uppercase. Emitting a
+** byte at a time from this table replaces two nibble lookups and shifts per
+** byte with one 16-bit copy into the output buffer.
+*/
+static const char strfmt_hex2[1024] =
+  "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+  "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+  "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+  "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+  "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+  "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf"
+  "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+  "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F"
+  "202122232425262728292A2B2C2D2E2F303132333435363738393A3B3C3D3E3F"
+  "404142434445464748494A4B4C4D4E4F505152535455565758595A5B5C5D5E5F"
+  "606162636465666768696A6B6C6D6E6F707172737475767778797A7B7C7D7E7F"
+  "808182838485868788898A8B8C8D8E8F909192939495969798999A9B9C9D9E9F"
+  "A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF"
+  "C0C1C2C3C4C5C6C7C8C9CACBCCCDCECFD0D1D2D3D4D5D6D7D8D9DADBDCDDDEDF"
+  "E0E1E2E3E4E5E6E7E8E9EAEBECEDEEEFF0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF";
+
+static LJ_AINLINE uint32_t strfmt_hexlen(uint64_t k)
+{
+  return k == 0 ? 1 :
+    (k >> 32) ? ((lj_fls((uint32_t)(k >> 32)) >> 2) + 9) :
+		((lj_fls((uint32_t)k) >> 2) + 1);
+}
+
+/* Write n = strfmt_hexlen(k) hex digits ending at p, returning their start. */
+static LJ_AINLINE char *strfmt_whexrev(char *p, uint64_t k, const char *h2)
+{
+  while (k >= 0x100) {
+    uint32_t b = (uint32_t)k & 0xff;
+    p -= 2;
+    memcpy(p, h2 + (b << 1), 2);
+    k >>= 8;
+  }
+  if (k >= 16) {
+    p -= 2;
+    memcpy(p, h2 + ((uint32_t)k << 1), 2);
+  } else {
+    *--p = h2[(k << 1) + 1];
+  }
+  return p;
+}
+
 /* Add formatted signed/unsigned integer to buffer. */
 SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
 {
@@ -548,26 +595,9 @@ SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
 
   /* Plain %x/%X: emit the nibbles straight into the buffer. */
   if ((sf & ~(SFormat)STRFMT_F_UPPER) == STRFMT_X) {
-    const char *hexdig = (sf & STRFMT_F_UPPER) ? "0123456789ABCDEF" :
-						   "0123456789abcdef";
-    uint32_t n = k == 0 ? 1 :
-      (k >> 32) ? ((lj_fls((uint32_t)(k >> 32)) >> 2) + 9) :
-		  ((lj_fls((uint32_t)k) >> 2) + 1);
-    char *p = lj_buf_more(sb, n) + n;
-    while (k >= 0x100) {
-      uint32_t b = (uint32_t)k & 0xff;
-      p -= 2;
-      p[0] = hexdig[b >> 4];
-      p[1] = hexdig[b & 15];
-      k >>= 8;
-    }
-    if (k >= 16) {
-      p -= 2;
-      p[0] = hexdig[k >> 4];
-      p[1] = hexdig[k & 15];
-    } else {
-      *--p = hexdig[k];
-    }
+    const char *h2 = strfmt_hex2 + ((sf & STRFMT_F_UPPER) ? 512 : 0);
+    uint32_t n = strfmt_hexlen(k);
+    char *p = strfmt_whexrev(lj_buf_more(sb, n) + n, k, h2);
     sb->w = p + n;
     return sb;
   }
@@ -602,47 +632,46 @@ SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
     return sb;
   }
 
-  /* %x/%X with width/zero/left flags: emit the nibbles directly into the
-  ** buffer, with padding written around the digit run. %# and precision
-  ** still take the general path below.
+  /* %x/%X with width/zero/left/alternate flags and default precision: emit
+  ** the nibbles directly into the buffer, with padding around the optional
+  ** 0x prefix. Precision and plus/space flags still take the general path.
   */
   if ((sf & ~(SFormat)(STRFMT_F_UPPER|STRFMT_F_LEFT|STRFMT_F_ZERO|
-		       (255u << STRFMT_SH_WIDTH))) == STRFMT_X) {
-    const char *hexdig = (sf & STRFMT_F_UPPER) ? "0123456789ABCDEF" :
-						   "0123456789abcdef";
-    uint32_t n = k == 0 ? 1 :
-      (k >> 32) ? ((lj_fls((uint32_t)(k >> 32)) >> 2) + 9) :
-		  ((lj_fls((uint32_t)k) >> 2) + 1);
+		       STRFMT_F_ALT|(255u << STRFMT_SH_WIDTH))) == STRFMT_X &&
+      (sf & (255u << STRFMT_SH_PREC)) == 0) {
+    const char *h2 = strfmt_hex2 + ((sf & STRFMT_F_UPPER) ? 512 : 0);
+    uint32_t n = strfmt_hexlen(k);
+    uint32_t alt = ((sf & STRFMT_F_ALT) && k != 0) ? 2 : 0;
+    uint32_t pprec = n + alt;
     width = STRFMT_WIDTH(sf);
-    need = width > n ? width : n;
+    need = width > pprec ? width : pprec;
     w = lj_buf_more(sb, need);
-    q = w;
-    if (width > n) {
-      if ((sf & STRFMT_F_LEFT)) {
-	strfmt_fill(w + n, ' ', width - n);
-      } else {
-	q = strfmt_fill(w, (sf & STRFMT_F_ZERO) ? '0' : ' ', width - n);
+    if ((sf & STRFMT_F_LEFT)) {
+      char *p = w;
+      if (alt) {
+	*p++ = '0';
+	*p++ = (sf & STRFMT_F_UPPER) ? 'X' : 'x';
       }
+      p = strfmt_whexrev(p + n, k, h2);
+      if (width > pprec)
+	strfmt_fill(w + pprec, ' ', width - pprec);
+      sb->w = w + need;
+      return sb;
+    } else {
+      uint32_t lead = width > pprec ? width - pprec : 0;
+      char *p = w;
+      if (!(sf & STRFMT_F_ZERO) && lead)
+	p = strfmt_fill(p, ' ', lead);
+      if (alt) {
+	*p++ = '0';
+	*p++ = (sf & STRFMT_F_UPPER) ? 'X' : 'x';
+      }
+      if ((sf & STRFMT_F_ZERO) && lead)
+	p = strfmt_fill(p, '0', lead);
+      p = strfmt_whexrev(p + n, k, h2);
+      sb->w = w + need;
+      return sb;
     }
-    {
-      char *p = q + n;
-      while (k >= 0x100) {
-	uint32_t b = (uint32_t)k & 0xff;
-	p -= 2;
-	p[0] = hexdig[b >> 4];
-	p[1] = hexdig[b & 15];
-	k >>= 8;
-      }
-      if (k >= 16) {
-	p -= 2;
-	p[0] = hexdig[k >> 4];
-	p[1] = hexdig[k & 15];
-      } else {
-	*--p = hexdig[k];
-      }
-    }
-    sb->w = w + need;
-    return sb;
   }
 
   /* Figure out signed prefixes. */
