@@ -31,66 +31,83 @@ static const uint8_t strfmt_map[('x'-'A')+1] = {
   0,STRFMT_O,STRFMT_P,STRFMT_Q,0,STRFMT_S,0,STRFMT_U,0,0,STRFMT_X
 };
 
+static LJ_AINLINE const uint8_t *strfmt_scanlit(const uint8_t *p,
+						 const uint8_t *e)
+{
+  while (p < e && *p != '%')
+    p++;
+  return p;
+}
+
 SFormat LJ_FASTCALL lj_strfmt_parse(FormatState *fs)
 {
   const uint8_t *p = fs->p, *e = fs->e;
   fs->str = (const char *)p;
-  for (; p < e; p++) {
-    if (*p == '%') {  /* Escape char? */
-      if (p[1] == '%') {  /* '%%'? */
-	fs->p = ++p+1;
-	goto retlit;
-      } else {
-	SFormat sf = 0;
-	uint32_t c;
-	if (p != (const uint8_t *)fs->str)
-	  break;
-	for (p++; (uint32_t)*p - ' ' <= (uint32_t)('0' - ' '); p++) {
-	  /* Parse flags. */
-	  if (*p == '-') sf |= STRFMT_F_LEFT;
-	  else if (*p == '+') sf |= STRFMT_F_PLUS;
-	  else if (*p == '0') sf |= STRFMT_F_ZERO;
-	  else if (*p == ' ') sf |= STRFMT_F_SPACE;
-	  else if (*p == '#') sf |= STRFMT_F_ALT;
-	  else break;
-	}
-	if ((uint32_t)*p - '0' < 10) {  /* Parse width. */
-	  uint32_t width = (uint32_t)*p++ - '0';
-	  if ((uint32_t)*p - '0' < 10)
-	    width = (uint32_t)*p++ - '0' + width*10;
-	  sf |= (width << STRFMT_SH_WIDTH);
-	}
-	if (*p == '.') {  /* Parse precision. */
-	  uint32_t prec = 0;
-	  p++;
-	  if ((uint32_t)*p - '0' < 10) {
-	    prec = (uint32_t)*p++ - '0';
-	    if ((uint32_t)*p - '0' < 10)
-	      prec = (uint32_t)*p++ - '0' + prec*10;
-	  }
-	  sf |= ((prec+1) << STRFMT_SH_PREC);
-	}
-	/* Parse conversion. */
-	c = (uint32_t)*p - 'A';
-	if (LJ_LIKELY(c <= (uint32_t)('x' - 'A'))) {
-	  uint32_t sx = strfmt_map[c];
-	  if (sx) {
-	    fs->p = p+1;
-	    return (sf | sx | ((c & 0x20) ? 0 : STRFMT_F_UPPER));
-	  }
-	}
-	/* Return error location. */
-	if (*p >= 32) p++;
-	fs->len = (MSize)(p - (const uint8_t *)fs->str);
-	fs->p = fs->e;
-	return STRFMT_ERR;
+  p = strfmt_scanlit(p, e);
+  if (p < e && p[1] == '%') {  /* '%%' escape inside the literal run. */
+    p++;  /* Keep one '%' in this literal. */
+    fs->p = p+1;
+    fs->len = (MSize)(p - (const uint8_t *)fs->str);
+    return STRFMT_LIT;
+  }
+  if (p == e || p != (const uint8_t *)fs->str) {
+    fs->p = p;
+    fs->len = (MSize)(p - (const uint8_t *)fs->str);
+    return fs->len ? STRFMT_LIT : STRFMT_EOF;
+  }
+  {  /* A format item starts at p. Lean path for flagless conversions. */
+    SFormat sf = 0;
+    uint32_t c;
+    switch (p[1]) {
+    case 'd': case 'i':
+      fs->p = p+2; return STRFMT_D;
+    case 's':
+      fs->p = p+2; return STRFMT_S;
+    case 'q':
+      fs->p = p+2; return STRFMT_Q;
+    default:
+      break;
+    }
+    for (p++; (uint32_t)*p - ' ' <= (uint32_t)('0' - ' '); p++) {
+      /* Parse flags. */
+      if (*p == '-') sf |= STRFMT_F_LEFT;
+      else if (*p == '+') sf |= STRFMT_F_PLUS;
+      else if (*p == '0') sf |= STRFMT_F_ZERO;
+      else if (*p == ' ') sf |= STRFMT_F_SPACE;
+      else if (*p == '#') sf |= STRFMT_F_ALT;
+      else break;
+    }
+    if ((uint32_t)*p - '0' < 10) {  /* Parse width. */
+      uint32_t width = (uint32_t)*p++ - '0';
+      if ((uint32_t)*p - '0' < 10)
+	width = (uint32_t)*p++ - '0' + width*10;
+      sf |= (width << STRFMT_SH_WIDTH);
+    }
+    if (*p == '.') {  /* Parse precision. */
+      uint32_t prec = 0;
+      p++;
+      if ((uint32_t)*p - '0' < 10) {
+	prec = (uint32_t)*p++ - '0';
+	if ((uint32_t)*p - '0' < 10)
+	  prec = (uint32_t)*p++ - '0' + prec*10;
+      }
+      sf |= ((prec+1) << STRFMT_SH_PREC);
+    }
+    /* Parse conversion. */
+    c = (uint32_t)*p - 'A';
+    if (LJ_LIKELY(c <= (uint32_t)('x' - 'A'))) {
+      uint32_t sx = strfmt_map[c];
+      if (sx) {
+	fs->p = p+1;
+	return (sf | sx | ((c & 0x20) ? 0 : STRFMT_F_UPPER));
       }
     }
+    /* Return error location. */
+    if (*p >= 32) p++;
+    fs->len = (MSize)(p - (const uint8_t *)fs->str);
+    fs->p = fs->e;
+    return STRFMT_ERR;
   }
-  fs->p = p;
-retlit:
-  fs->len = (MSize)(p - (const uint8_t *)fs->str);
-  return fs->len ? STRFMT_LIT : STRFMT_EOF;
 }
 
 /* -- Raw conversions ----------------------------------------------------- */
@@ -274,84 +291,6 @@ static LJ_AINLINE char *strfmt_quotechar(char *w, const char *s)
   return w;
 }
 
-/* Add quoted string to buffer. Reserve the worst-case 4 bytes per input byte
-** plus both quotes for short strings, then emit through a local write pointer
-** with one capacity check instead of one per input byte. Longer strings use
-** bounded chunks; near LJ_MAX_BUF the chunk shrinks to one byte to keep the
-** original incremental growth/error boundary.
-*/
-static SBuf *strfmt_putquotedlen(SBuf *sb, const char *s, MSize len)
-{
-  const char *e = s + len;
-  char *w;
-  if (LJ_LIKELY(len <= 64 &&
-      sbuflen(sb) <= LJ_MAX_BUF - (len * 4u + 2u))) {
-    w = lj_buf_more(sb, len * 4u + 2u);
-    *w++ = '"';
-    while (s < e)
-      w = strfmt_quotechar(w, s++);
-    *w++ = '"';
-    sb->w = w;
-    return sb;
-  }
-  lj_buf_putb(sb, '"');
-  while (s < e) {
-    MSize n = (MSize)(e - s);
-    if (n > 64)
-      n = 64;
-    if (LJ_UNLIKELY(n > 1 && sbuflen(sb) > LJ_MAX_BUF - n * 4))
-      n = 1;
-    w = lj_buf_more(sb, n * 4);
-    while (n--)
-      w = strfmt_quotechar(w, s++);
-    sb->w = w;
-  }
-  lj_buf_putb(sb, '"');
-  return sb;
-}
-
-#if LJ_HASJIT
-SBuf * LJ_FASTCALL lj_strfmt_putquoted(SBuf *sb, GCstr *str)
-{
-  return strfmt_putquotedlen(sb, strdata(str), str->len);
-}
-#endif
-
-/* -- Formatted conversions to buffer ------------------------------------- */
-
-/* Add formatted char to buffer. */
-SBuf *lj_strfmt_putfchar(SBuf *sb, SFormat sf, int32_t c)
-{
-  MSize width = STRFMT_WIDTH(sf);
-  char *w = lj_buf_more(sb, width > 1 ? width : 1);
-  if ((sf & STRFMT_F_LEFT)) *w++ = (char)c;
-  while (width-- > 1) *w++ = ' ';
-  if (!(sf & STRFMT_F_LEFT)) *w++ = (char)c;
-  sb->w = w;
-  return sb;
-}
-
-/* Add formatted string to buffer. */
-static SBuf *strfmt_putfstrlen(SBuf *sb, SFormat sf, const char *s, MSize len)
-{
-  MSize width = STRFMT_WIDTH(sf);
-  char *w;
-  if (len > STRFMT_PREC(sf)) len = STRFMT_PREC(sf);
-  w = lj_buf_more(sb, width > len ? width : len);
-  if ((sf & STRFMT_F_LEFT)) w = lj_buf_wmem(w, s, len);
-  while (width-- > len) *w++ = ' ';
-  if (!(sf & STRFMT_F_LEFT)) w = lj_buf_wmem(w, s, len);
-  sb->w = w;
-  return sb;
-}
-
-#if LJ_HASJIT
-SBuf *lj_strfmt_putfstr(SBuf *sb, SFormat sf, GCstr *str)
-{
-  return strfmt_putfstrlen(sb, sf, strdata(str), str->len);
-}
-#endif
-
 /* Fill a small field without turning it into a libc memset call. */
 static LJ_AINLINE char *strfmt_fill(char *w, char c, MSize n)
 {
@@ -379,7 +318,7 @@ static LJ_AINLINE char *strfmt_fill(char *w, char c, MSize n)
   return w + n;
 }
 
-/* Copy a short reversed digit buffer without a libc memcpy call. */
+/* Copy a short byte run without a libc memcpy call. */
 static LJ_AINLINE char *strfmt_copy(char *w, const char *q, MSize n)
 {
   if (n <= 16) {
@@ -399,6 +338,122 @@ static LJ_AINLINE char *strfmt_copy(char *w, const char *q, MSize n)
   }
   return (char *)memcpy(w, q, n) + n;
 }
+
+/* Bytes emitted verbatim by %q (no quote, backslash or control escape). */
+static LJ_AINLINE int strfmt_quotesafe(uint32_t c)
+{
+  return c >= 32 && c != 127 && c != '"' && c != '\\';
+}
+
+/* Add quoted string to buffer. Reserve the worst-case 4 bytes per input byte
+** plus both quotes for short strings, then emit through a local write pointer
+** with one capacity check instead of one per input byte. Longer strings use
+** bounded chunks; near LJ_MAX_BUF the chunk shrinks to one byte to keep the
+** original incremental growth/error boundary.
+*/
+static SBuf *strfmt_putquotedlen(SBuf *sb, const char *s, MSize len)
+{
+  const char *e = s + len;
+  char *w;
+  if (LJ_LIKELY(len <= 64 &&
+      sbuflen(sb) <= LJ_MAX_BUF - (len * 4u + 2u))) {
+    w = lj_buf_more(sb, len * 4u + 2u);
+    *w++ = '"';
+    while (s < e) {
+      const char *q = s;
+      while (q < e && strfmt_quotesafe((uint8_t)*q)) q++;
+      if (q != s) {
+	w = strfmt_copy(w, s, (MSize)(q - s));
+	s = q;
+      }
+      if (s < e)
+	w = strfmt_quotechar(w, s++);
+    }
+    *w++ = '"';
+    sb->w = w;
+    return sb;
+  }
+  lj_buf_putb(sb, '"');
+  while (s < e) {
+    MSize n = (MSize)(e - s);
+    MSize left;
+    if (n > 64)
+      n = 64;
+    if (LJ_UNLIKELY(n > 1 && sbuflen(sb) > LJ_MAX_BUF - n * 4))
+      n = 1;
+    w = lj_buf_more(sb, n * 4);
+    left = n;
+    while (left) {
+      const char *q = s;
+      const char *ce = s + left;
+      while (q < ce && strfmt_quotesafe((uint8_t)*q)) q++;
+      if (q != s) {
+	w = strfmt_copy(w, s, (MSize)(q - s));
+	left -= (MSize)(q - s);
+	s = q;
+      }
+      if (left) {
+	w = strfmt_quotechar(w, s++);
+	left--;
+      }
+    }
+    sb->w = w;
+  }
+  lj_buf_putb(sb, '"');
+  return sb;
+}
+
+#if LJ_HASJIT
+SBuf * LJ_FASTCALL lj_strfmt_putquoted(SBuf *sb, GCstr *str)
+{
+  return strfmt_putquotedlen(sb, strdata(str), str->len);
+}
+#endif
+
+/* -- Formatted conversions to buffer ------------------------------------- */
+
+/* Add formatted char to buffer. */
+SBuf *lj_strfmt_putfchar(SBuf *sb, SFormat sf, int32_t c)
+{
+  MSize width = STRFMT_WIDTH(sf);
+  char *w = lj_buf_more(sb, width > 1 ? width : 1);
+  if ((sf & STRFMT_F_LEFT)) {
+    *w++ = (char)c;
+    if (width > 1) w = strfmt_fill(w, ' ', width - 1);
+  } else {
+    if (width > 1) w = strfmt_fill(w, ' ', width - 1);
+    *w++ = (char)c;
+  }
+  sb->w = w;
+  return sb;
+}
+
+/* Add formatted string to buffer. */
+static SBuf *strfmt_putfstrlen(SBuf *sb, SFormat sf, const char *s, MSize len)
+{
+  MSize width = STRFMT_WIDTH(sf);
+  char *w;
+  if (len > STRFMT_PREC(sf)) len = STRFMT_PREC(sf);
+  w = lj_buf_more(sb, width > len ? width : len);
+  if (LJ_LIKELY(width <= len)) {
+    w = strfmt_copy(w, s, len);
+  } else if ((sf & STRFMT_F_LEFT)) {
+    w = strfmt_copy(w, s, len);
+    w = strfmt_fill(w, ' ', width - len);
+  } else {
+    w = strfmt_fill(w, ' ', width - len);
+    w = strfmt_copy(w, s, len);
+  }
+  sb->w = w;
+  return sb;
+}
+
+#if LJ_HASJIT
+SBuf *lj_strfmt_putfstr(SBuf *sb, SFormat sf, GCstr *str)
+{
+  return strfmt_putfstrlen(sb, sf, strdata(str), str->len);
+}
+#endif
 
 /* Write exactly eight decimal digits of r < 100000000 in reverse at q-8. */
 static LJ_AINLINE char *strfmt_wdec8zrev(char *q, uint32_t r)
@@ -490,6 +545,62 @@ SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
   char *ws;
 #endif
   MSize prefix = 0, len, prec, pprec, width, need;
+
+  /* Plain %x/%X: emit the nibbles straight into the buffer. */
+  if ((sf & ~(SFormat)STRFMT_F_UPPER) == STRFMT_X) {
+    const char *hexdig = (sf & STRFMT_F_UPPER) ? "0123456789ABCDEF" :
+						   "0123456789abcdef";
+    uint32_t n = k == 0 ? 1 :
+      (k >> 32) ? ((lj_fls((uint32_t)(k >> 32)) >> 2) + 9) :
+		  ((lj_fls((uint32_t)k) >> 2) + 1);
+    char *p = lj_buf_more(sb, n) + n;
+    while (k >= 0x100) {
+      uint32_t b = (uint32_t)k & 0xff;
+      p -= 2;
+      p[0] = hexdig[b >> 4];
+      p[1] = hexdig[b & 15];
+      k >>= 8;
+    }
+    if (k >= 16) {
+      p -= 2;
+      p[0] = hexdig[k >> 4];
+      p[1] = hexdig[k & 15];
+    } else {
+      *--p = hexdig[k];
+    }
+    sb->w = p + n;
+    return sb;
+  }
+
+  /* Decimal with only width/zero-padding flags (e.g. %08d): skip the full
+  ** flag/prefix/precision machinery but keep sign and padding order exact.
+  */
+  if ((sf & ~(SFormat)(STRFMT_F_ZERO | (255u << STRFMT_SH_WIDTH))) ==
+      STRFMT_INT) {
+    MSize neg = 0;
+    if ((int64_t)k < 0) {
+      k = ~k+1u;
+      neg = 1;
+    }
+    if (LJ_LIKELY((k >> 32) == 0))
+      q = strfmt_wdec32rev(q, (uint32_t)k);
+    else
+      q = strfmt_wdec64rev(q, k);
+    len = (MSize)(buf + sizeof(buf) - q);
+    width = STRFMT_WIDTH(sf);
+    need = width > len+neg ? width : len+neg;
+    w = lj_buf_more(sb, need);
+    if (width > len+neg && !(sf & STRFMT_F_ZERO)) {
+      w = strfmt_fill(w, ' ', width - len - neg);
+      width = len+neg;
+    }
+    if (neg) *w++ = '-';
+    if (width > len+neg)
+      w = strfmt_fill(w, '0', width - len - neg);
+    w = strfmt_copy(w, q, len);
+    sb->w = w;
+    return sb;
+  }
 
   /* Figure out signed prefixes. */
   if (STRFMT_TYPE(sf) == STRFMT_INT) {
@@ -586,6 +697,16 @@ SBuf *lj_strfmt_putfnum_uint(SBuf *sb, SFormat sf, lua_Number n)
   return lj_strfmt_putfxint(sb, sf, lj_num2u64(n));
 }
 
+/* Emit a short literal run without a libc-sized call on the common path. */
+static LJ_AINLINE void strfmt_putlit(SBuf *sb, const char *s, MSize len)
+{
+  if (LJ_LIKELY(len <= 16 && len <= (MSize)(sb->e - sb->w))) {
+    sb->w = strfmt_copy(sb->w, s, len);
+  } else {
+    lj_buf_putmem(sb, s, len);
+  }
+}
+
 /* Format stack arguments to buffer. */
 int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
 {
@@ -596,7 +717,7 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
   lj_strfmt_init(&fs, strdata(fmt), fmt->len);
   while ((sf = lj_strfmt_parse(&fs)) != STRFMT_EOF) {
     if (sf == STRFMT_LIT) {
-      lj_buf_putmem(sb, fs.str, fs.len);
+      strfmt_putlit(sb, fs.str, fs.len);
     } else if (sf == STRFMT_ERR) {
       lj_err_callerv(L, LJ_ERR_STRFMT,
 		     strdata(lj_str_new(L, fs.str, fs.len)));
@@ -677,10 +798,16 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
 	  len = str->len;
 	  s = strdata(str);
 	}
-	if ((sf & STRFMT_T_QUOTED))
+	if (LJ_LIKELY(sf == STRFMT_S)) {  /* No formatting. */
+	  if (LJ_LIKELY(len <= 16 && len <= (MSize)(sb->e - sb->w)))
+	    sb->w = strfmt_copy(sb->w, s, len);
+	  else
+	    lj_buf_putmem(sb, s, len);
+	} else if ((sf & STRFMT_T_QUOTED)) {
 	  strfmt_putquotedlen(sb, s, len);  /* No formatting. */
-	else
+	} else {
 	  strfmt_putfstrlen(sb, sf, s, len);
+	}
 	break;
 	}
       case STRFMT_CHAR:
