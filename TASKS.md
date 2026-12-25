@@ -9,10 +9,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph120-129: dense/default sorts, batched `%q`, class pair/capture/scan leaves, generation-cached `gmatch`/`gsub`, `string.format` parse/conversion paths, GC sweep/allocator trims (`796e063`..`d455403`; `TASKS_OLD.md`, `BENCH_LOG.md`)
 - [x] Ph130: dense all-double default `table.sort()` direct `.n` pivot/swaps (`5a9284c`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph131: byte-pair hex table and `%#` direct width/zero/left `%x`/`%X` (`18a5c6b`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph132: cached deterministic three-capture class-run `string.find()` leaf (`2e120c6`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph133: source-sliced identifier/keyword lexing and direct keyword classification (`e8af8fe`; `BENCH_LOG.md`, `SHOWCASE.md`)
 ## Queue (post-phase-129 discovery profiling; details in `BENCH_LOG.md`)
 - [ ] Trim the JIT coroutine resume/yield/wrap continuation path in `src/vm_x64.dasc` (and `src/lib_base.c` if needed): specialize the resume/wrap/yield handoff and `cont_stitch`/`cont_dispatch` result copies without changing stack moves, errors, hooks or wrap error propagation; `coroutine` macro leaders `lj_vm_exit_interp` 25.57%, `lj_ff_coroutine_resume` 17.05%, `lj_cont_stitch` 13.64%, `lj_cont_dispatch` 11.36%.
-- [ ] Streamline lexer/parser hot loops in `src/lj_lex.c`/`src/lj_parse.c`: source-slice contiguous identifier/keyword scans in `lex_scan()` instead of per-char `lex_savenext`/`sb` copies, and trim `expr_discharge()`/`fs_fixup_k()` branches; `parse` macro leaders `lex_scan` 8.78%, `expr_discharge` 5.85%, `fs_finish` 5.85%, `lj_lex_next` 3.90%.
-- [ ] Add a cached deterministic fixed-delimiter/multi-capture `string.find()` leaf in `src/lib_string.c` (literal runs around up to three simple class/class+ captures, e.g. the JSON field pattern) that bypasses `MatchState`/`pattern_prefix()`/recursive `match()` and falls back on ambiguous/unsupported shapes; JSON macro `match` 14.01%, `str_find_aux` 4.46%.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
