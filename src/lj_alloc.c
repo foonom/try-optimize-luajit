@@ -1441,58 +1441,64 @@ static LJ_NOINLINE void free_forward_large(mstate fm, mchunkptr p, size_t psize,
   tchunkptr par = tn->parent;
   bindex_t OI = tn->index;
   int leaf = tn->bk == tn && tn->child[0] == 0 && tn->child[1] == 0;
+  int samebin = OI == NTREEBINS-1 ||
+		psize < minsize_for_tree_index(OI+1);
   bindex_t I;
-  compute_tree_index(psize, I);
   /* A leaf with parent == H is the unique bin root; duplicate-list nodes
   ** have bk != tn and are excluded by leaf.  parent == 0 only occurs in a
   ** duplicate list, so no parent-null check is needed below. */
-  if (LJ_LIKELY(OI == I && leaf)) {
-    tbinptr *H = treebin_at(fm, I);
-    if (par == (tchunkptr)H) {
-      tchunkptr tp = (tchunkptr)p;
-      set_size_and_pinuse_of_free_chunk(p, psize);
-      *H = tp;
-      tp->index = I;
-      tp->parent = (tchunkptr)H;
-      tp->child[0] = tp->child[1] = 0;
-      tp->fd = tp->bk = tp;
-      if (--fm->release_checks == 0)
-	release_unused_segments(fm);
-      return;
-    } else if (LJ_LIKELY(par != 0)) {
-      tchunkptr P = par;
-      unsigned d = 0;
-      int ok = 1;
-      while (P != (tchunkptr)H) {
-	if (LJ_UNLIKELY(chunksize(P) == psize)) {
-	  ok = 0;
-	  break;
-	}
-	d++;
-	P = P->parent;
-	if (LJ_UNLIKELY(P == 0)) {
-	  ok = 0;
-	  break;
-	}
-      }
-      if (LJ_LIKELY(ok && d < SIZE_T_BITSIZE &&
-	    ((((psize ^ nsize) << leftshift_for_tree_index(I)) >>
-	      (SIZE_T_BITSIZE - d)) == 0))) {
+  if (LJ_LIKELY(samebin)) {
+    I = OI;
+    if (LJ_LIKELY(leaf)) {
+      tbinptr *H = treebin_at(fm, I);
+      if (par == (tchunkptr)H) {
 	tchunkptr tp = (tchunkptr)p;
 	set_size_and_pinuse_of_free_chunk(p, psize);
-	if (par->child[0] == tn)
-	  par->child[0] = tp;
-	else
-	  par->child[1] = tp;
+	*H = tp;
 	tp->index = I;
-	tp->parent = par;
+	tp->parent = (tchunkptr)H;
 	tp->child[0] = tp->child[1] = 0;
 	tp->fd = tp->bk = tp;
 	if (--fm->release_checks == 0)
 	  release_unused_segments(fm);
 	return;
+      } else if (LJ_LIKELY(par != 0)) {
+	tchunkptr P = par;
+	unsigned d = 0;
+	int ok = 1;
+	while (P != (tchunkptr)H) {
+	  if (LJ_UNLIKELY(chunksize(P) == psize)) {
+	    ok = 0;
+	    break;
+	  }
+	  d++;
+	  P = P->parent;
+	  if (LJ_UNLIKELY(P == 0)) {
+	    ok = 0;
+	    break;
+	  }
+	}
+	if (LJ_LIKELY(ok && d < SIZE_T_BITSIZE &&
+	      ((((psize ^ nsize) << leftshift_for_tree_index(I)) >>
+		(SIZE_T_BITSIZE - d)) == 0))) {
+	  tchunkptr tp = (tchunkptr)p;
+	  set_size_and_pinuse_of_free_chunk(p, psize);
+	  if (par->child[0] == tn)
+	    par->child[0] = tp;
+	  else
+	    par->child[1] = tp;
+	  tp->index = I;
+	  tp->parent = par;
+	  tp->child[0] = tp->child[1] = 0;
+	  tp->fd = tp->bk = tp;
+	  if (--fm->release_checks == 0)
+	    release_unused_segments(fm);
+	  return;
+	}
       }
     }
+  } else {
+    compute_tree_index(psize, I);
   }
   if (LJ_LIKELY(leaf))
     free_forward_leaf(fm, p, psize, tn, I);

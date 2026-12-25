@@ -532,11 +532,8 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
 				   uintptr_t u, int ow)
 {
   /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
-  GCRef q;
-  GCRef *p = &q;
-  GCobj *o;
-  setgcrefp(q, (u & ~(uintptr_t)1));
-  o = gcref(q);
+  GCobj *o = (GCobj *)(u & ~(uintptr_t)1);
+  GCRef *p = NULL;  /* Link after the last live node, or NULL before head. */
   while (o != NULL) {
     GCRef nextr = o->gch.nextgc;  /* Load next link before sweeping. */
     GCobj *next = gcref(nextr);
@@ -547,16 +544,15 @@ static LJ_AINLINE void gc_sweepstr(global_State *g, GCRef *chain,
       makewhite(g, o);  /* String is alive, change to the current white. */
       p = &o->gch.nextgc;
     } else {  /* Otherwise string is dead, free it. */
+      GCRef *dst = p ? p : chain;
+      uintptr_t low = p ? 0 : (u & 1);
       lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
 		 "sweep of unlive string");
-      setgcrefr(*p, nextr);
+      setgcrefp(*dst, ((uintptr_t)next | low));
       lj_str_recycle(g, gco2str(o));  /* Inline: keep chain sweep call-free. */
     }
     o = next;
   }
-  /* Skip writing a chain head back when no node in the chain died. */
-  if (LJ_UNLIKELY(gcrefu(q) != (u & ~(uintptr_t)1)))
-    setgcrefp(*chain, (gcrefu(q) | (u & 1)));
 }
 
 /* Check whether we can clear a key or a value slot from a table. */
