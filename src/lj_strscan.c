@@ -101,11 +101,28 @@ static void strscan_double(uint64_t x, TValue *o, int32_t ex2, int32_t neg)
   o->n = n;
 }
 
-/* Exact powers of ten representable as doubles (10^0 .. 10^15). */
-static const double strscan_pow10[16] = {
+/* Exact powers of ten representable as doubles (10^0 .. 10^18). */
+static const double strscan_pow10[19] = {
   1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
-  1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+  1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+  1e16, 1e17, 1e18
 };
+
+#if defined(__SIZEOF_INT128__)
+/* Exact powers of five up to 5^18 (fits into 42 bits). */
+static const uint64_t strscan_pow5[19] = {
+  U64x(00000000,00000001), U64x(00000000,00000005),
+  U64x(00000000,00000019), U64x(00000000,0000007d),
+  U64x(00000000,00000271), U64x(00000000,00000c35),
+  U64x(00000000,00003d09), U64x(00000000,0001312d),
+  U64x(00000000,0005f5e1), U64x(00000000,001dcd65),
+  U64x(00000000,009502f9), U64x(00000000,02e90edd),
+  U64x(00000000,0e8d4a51), U64x(00000000,48c27395),
+  U64x(00000001,6bcc41e9), U64x(00000007,1afd498d),
+  U64x(00000023,86f26fc1), U64x(000000b1,a2bc2ec5),
+  U64x(00000378,2dace9d9)
+};
+#endif
 
 /* Parse hexadecimal number. */
 static StrScanFmt strscan_hex(const uint8_t *p, TValue *o,
@@ -185,80 +202,22 @@ static StrScanFmt strscan_oct(const uint8_t *p, TValue *o,
   return fmt;
 }
 
-/* Parse decimal number. */
-static StrScanFmt strscan_dec(const uint8_t *p, TValue *o,
-			      StrScanFmt fmt, uint32_t opt,
-			      int32_t ex10, int32_t neg, uint32_t dig)
+/* Validate and accumulate four decimal digits. Returns ~0u on failure. */
+static LJ_AINLINE uint32_t strscan_dec4(const uint8_t *p)
 {
-  uint8_t xi[STRSCAN_DDIG], *xip = xi;
+  uint32_t d0 = (uint32_t)(p[0] - '0');
+  uint32_t d1 = (uint32_t)(p[1] - '0');
+  uint32_t d2 = (uint32_t)(p[2] - '0');
+  uint32_t d3 = (uint32_t)(p[3] - '0');
+  uint32_t bad = (d0 > 9) | (d1 > 9) | (d2 > 9) | (d3 > 9);
+  uint32_t v = ((d0 * 10u + d1) * 10u + d2) * 10u + d3;
+  return bad ? ~0u : v;
+}
 
-  if (dig) {
-    uint32_t i = dig;
-    if (i > STRSCAN_MAXDIG) {
-      ex10 += (int32_t)(i - STRSCAN_MAXDIG);
-      i = STRSCAN_MAXDIG;
-    }
-    /* Scan unaligned leading digit. */
-    if (((ex10^i) & 1))
-      *xip++ = ((*p != '.' ? *p : *++p) & 15), i--, p++;
-    /* Scan aligned double-digits. */
-    for ( ; i > 1; i -= 2) {
-      uint32_t d = 10 * ((*p != '.' ? *p : *++p) & 15); p++;
-      *xip++ = d + ((*p != '.' ? *p : *++p) & 15); p++;
-    }
-    /* Scan and realign trailing digit. */
-    if (i) *xip++ = 10 * ((*p != '.' ? *p : *++p) & 15), ex10--, dig++, p++;
-
-    /* Summarize rounding-effect of excess digits. */
-    if (dig > STRSCAN_MAXDIG) {
-      do {
-	if ((*p != '.' ? *p : *++p) != '0') { xip[-1] |= 1; break; }
-	p++;
-      } while (--dig > STRSCAN_MAXDIG);
-      dig = STRSCAN_MAXDIG;
-    } else {  /* Simplify exponent. */
-      while (ex10 > 0 && dig < 36) *xip++ = 0, ex10 -= 2, dig += 2;
-    }
-  } else {  /* Only got zeros. */
-    ex10 = 0;
-    xi[0] = 0;
-  }
-
-  /* Fast path for numbers in integer format (but handles e.g. 1e6, too). */
-  if (dig <= 20 && ex10 == 0) {
-    uint8_t *xis;
-    uint64_t x = xi[0];
-    double n;
-    for (xis = xi+1; xis < xip; xis++) x = x * 100 + *xis;
-    if (!(dig == 20 && (xi[0] > 18 || (int64_t)x >= 0))) {  /* No overflow? */
-      /* Format-specific handling. */
-      switch (fmt) {
-      case STRSCAN_INT:
-	if (!(opt & STRSCAN_OPT_TONUM) && x < 0x80000000u+neg) {
-	  o->i = neg ? (int32_t)(~x+1u) : (int32_t)x;
-	  return STRSCAN_INT;  /* Fast path for 32 bit integers. */
-	}
-	if (!(opt & STRSCAN_OPT_C)) { fmt = STRSCAN_NUM; goto plainnumber; }
-	/* fallthrough */
-      case STRSCAN_U32:
-	if ((x >> 32) != 0) return STRSCAN_ERROR;
-	o->i = neg ? (int32_t)(~x+1u) : (int32_t)x;
-	return STRSCAN_U32;
-      case STRSCAN_I64:
-      case STRSCAN_U64:
-	o->u64 = neg ? ~x+1u : x;
-	return fmt;
-      default:
-      plainnumber:  /* Fast path for plain numbers < 2^63. */
-	if ((int64_t)x < 0) break;
-	n = (double)(int64_t)x;
-	if (neg) n = -n;
-	o->n = n;
-	return fmt;
-      }
-    }
-  }
-
+/* Convert base-100 mantissa buffer to double or error. */
+static StrScanFmt LJ_NOINLINE strscan_dec_slow(uint8_t *xi, uint8_t *xip,
+	TValue *o, StrScanFmt fmt, uint32_t opt, int32_t ex10, int32_t neg)
+{
   /* Slow non-integer path. */
   if (fmt == STRSCAN_INT) {
     if ((opt & STRSCAN_OPT_C)) return STRSCAN_ERROR;
@@ -334,6 +293,126 @@ static StrScanFmt strscan_dec(const uint8_t *p, TValue *o,
   return fmt;
 }
 
+#if defined(__SIZEOF_INT128__)
+/* Exact plain-decimal conversion for a uint64 mantissa and frac count. */
+static StrScanFmt LJ_NOINLINE strscan_dec_u64(uint64_t x, uint32_t nfrac,
+					      TValue *o)
+{
+  double approx = (double)x / strscan_pow10[nfrac];
+  uint64_t bits, q, d;
+  uint32_t e;
+  int32_t ex, k;
+  unsigned __int128 n, p, rem;
+
+  memcpy(&bits, &approx, sizeof(bits));
+  e = (uint32_t)((bits >> 52) & 0x7ff);
+  ex = (int32_t)e - 1023;
+  k = 52 - ex - (int32_t)nfrac;
+  q = (bits & U64x(000fffff,ffffffff)) | U64x(00100000,00000000);
+  d = strscan_pow5[nfrac];
+  if (k >= 0) {
+    n = (unsigned __int128)x << k;
+  } else {
+    n = x;
+    d <<= -k;
+  }
+
+  /* Correct the rounded approximation to exact nearest-even. */
+  for ( ; ; ) {
+    p = (unsigned __int128)q * d;
+    if (p > n) { q--; continue; }
+    rem = n - p;
+    if (rem >= d) { q++; continue; }
+    if (rem + rem > d || (rem + rem == d && (q & 1))) q++;
+    break;
+  }
+  if (q >= U64x(00200000,00000000)) {
+    q >>= 1;
+    ex++;
+  }
+  bits = ((uint64_t)(ex + 1023) << 52) | (q & U64x(000fffff,ffffffff));
+  memcpy(&o->n, &bits, sizeof(bits));
+  return STRSCAN_NUM;
+}
+#endif
+
+/* Parse decimal number. */
+static StrScanFmt strscan_dec(const uint8_t *p, TValue *o,
+			      StrScanFmt fmt, uint32_t opt,
+			      int32_t ex10, int32_t neg, uint32_t dig)
+{
+  uint8_t xi[STRSCAN_DDIG], *xip = xi;
+
+  if (dig) {
+    uint32_t i = dig;
+    if (i > STRSCAN_MAXDIG) {
+      ex10 += (int32_t)(i - STRSCAN_MAXDIG);
+      i = STRSCAN_MAXDIG;
+    }
+    /* Scan unaligned leading digit. */
+    if (((ex10^i) & 1))
+      *xip++ = ((*p != '.' ? *p : *++p) & 15), i--, p++;
+    /* Scan aligned double-digits. */
+    for ( ; i > 1; i -= 2) {
+      uint32_t d = 10 * ((*p != '.' ? *p : *++p) & 15); p++;
+      *xip++ = d + ((*p != '.' ? *p : *++p) & 15); p++;
+    }
+    /* Scan and realign trailing digit. */
+    if (i) *xip++ = 10 * ((*p != '.' ? *p : *++p) & 15), ex10--, dig++, p++;
+
+    /* Summarize rounding-effect of excess digits. */
+    if (dig > STRSCAN_MAXDIG) {
+      do {
+	if ((*p != '.' ? *p : *++p) != '0') { xip[-1] |= 1; break; }
+	p++;
+      } while (--dig > STRSCAN_MAXDIG);
+      dig = STRSCAN_MAXDIG;
+    } else {  /* Simplify exponent. */
+      while (ex10 > 0 && dig < 36) *xip++ = 0, ex10 -= 2, dig += 2;
+    }
+  } else {  /* Only got zeros. */
+    ex10 = 0;
+    xi[0] = 0;
+  }
+
+  /* Fast path for numbers in integer format (but handles e.g. 1e6, too). */
+  if (dig <= 20 && ex10 == 0) {
+    uint8_t *xis;
+    uint64_t x = xi[0];
+    double n;
+    for (xis = xi+1; xis < xip; xis++) x = x * 100 + *xis;
+    if (!(dig == 20 && (xi[0] > 18 || (int64_t)x >= 0))) {  /* No overflow? */
+      /* Format-specific handling. */
+      switch (fmt) {
+      case STRSCAN_INT:
+	if (!(opt & STRSCAN_OPT_TONUM) && x < 0x80000000u+neg) {
+	  o->i = neg ? (int32_t)(~x+1u) : (int32_t)x;
+	  return STRSCAN_INT;  /* Fast path for 32 bit integers. */
+	}
+	if (!(opt & STRSCAN_OPT_C)) { fmt = STRSCAN_NUM; goto plainnumber; }
+	/* fallthrough */
+      case STRSCAN_U32:
+	if ((x >> 32) != 0) return STRSCAN_ERROR;
+	o->i = neg ? (int32_t)(~x+1u) : (int32_t)x;
+	return STRSCAN_U32;
+      case STRSCAN_I64:
+      case STRSCAN_U64:
+	o->u64 = neg ? ~x+1u : x;
+	return fmt;
+      default:
+      plainnumber:  /* Fast path for plain numbers < 2^63. */
+	if ((int64_t)x < 0) break;
+	n = (double)(int64_t)x;
+	if (neg) n = -n;
+	o->n = n;
+	return fmt;
+      }
+    }
+  }
+
+  return strscan_dec_slow(xi, xip, o, fmt, opt, ex10, neg);
+}
+
 /* Parse binary number. */
 static StrScanFmt strscan_bin(const uint8_t *p, TValue *o,
 			      StrScanFmt fmt, uint32_t opt,
@@ -384,7 +463,7 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
   int32_t neg = 0;
   const uint8_t *pe = p + len;
 
-  /* Fast path for plain short unsigned decimal integers (1..9 digits).
+  /* Fast path for plain unsigned decimal integers (1..9 digits).
   ** Leading zeros (octal/hex/binary/C forms), signs, dots, exponents,
   ** whitespace, suffixes and embedded NULs all fall through to the general
   ** scanner, which preserves their exact format and error semantics.
@@ -424,6 +503,8 @@ scan_dec_frac:
   ** and a single IEEE division rounds once, matching strscan_dec()'s exact
   ** conversion. Signs, leading zeros, exponents, suffixes, malformed inputs
   ** and every non-TONUM format fall through to the general scanner.
+  ** Plain integers of 10..17 digits are handled here as well, before any
+  ** fractional rescan, so decimals never pay for an integer probe.
   */
   if (LJ_LIKELY(len >= 3 && len <= 17 && opt == STRSCAN_OPT_TONUM)) {
     const uint8_t *q = p;
@@ -438,7 +519,11 @@ scan_dec_frac:
       ndig++;
       q++;
     }
-    if (LJ_UNLIKELY(q >= pe)) goto scan_fallback;
+    if (q >= pe) {
+      /* No decimal point: plain integer of at most 17 digits. */
+      o->n = (double)(int64_t)x;
+      return STRSCAN_NUM;
+    }
     q++;  /* Skip decimal point. */
     while (q < pe) {
       uint32_t d = (uint32_t)(*q - '0');
@@ -448,10 +533,114 @@ scan_dec_frac:
       nfrac++;
       q++;
     }
-    if (LJ_LIKELY(nfrac != 0 && ndig <= 16 &&
-		 x <= U64x(00200000,00000000))) {
-      o->n = (double)x / strscan_pow10[nfrac];
-      return STRSCAN_NUM;
+    if (nfrac != 0 && ndig <= 16) {
+      if (LJ_LIKELY(x <= U64x(00200000,00000000))) {
+	o->n = (double)x / strscan_pow10[nfrac];
+	return STRSCAN_NUM;
+      }
+#if defined(__SIZEOF_INT128__)
+      return strscan_dec_u64(x, nfrac, o);
+#endif
+    }
+    goto scan_fallback;
+  }
+#if defined(__SIZEOF_INT128__)
+  /* Fast path for plain longer decimals/integers of 17..19 digits (TONUM
+  ** only). Chunked validation/accumulation builds the exact uint64 mantissa;
+  ** strscan_dec_u64() corrects the approximate double to exact nearest-even.
+  */
+  if (LJ_LIKELY(len >= 18 && len <= 20 && opt == STRSCAN_OPT_TONUM)) {
+    const uint8_t *q = p;
+    uint64_t x = 0;
+    uint32_t ndig = 0, nfrac = 0;
+    uint32_t c = (uint32_t)(*q - '1');
+    if (LJ_UNLIKELY(c >= 9)) goto scan_fallback;
+    x = c + 1;
+    ndig = 1;
+    q++;
+    while (q + 3 < pe) {
+      uint32_t v = strscan_dec4(q);
+      if (LJ_UNLIKELY(v > 9999)) break;
+      x = x * 10000u + v;
+      ndig += 4;
+      q += 4;
+    }
+    while (q < pe && *q != '.') {
+      uint32_t d = (uint32_t)(*q - '0');
+      if (LJ_UNLIKELY(d > 9)) goto scan_fallback;
+      x = x * 10u + d;
+      ndig++;
+      q++;
+    }
+    if (q >= pe) {
+      if (LJ_UNLIKELY(ndig > 19)) goto scan_fallback;
+      if (x <= U64x(7fffffff,ffffffff)) {
+	o->n = (double)(int64_t)x;
+	return STRSCAN_NUM;
+      }
+      return strscan_dec_u64(x, 0, o);
+    }
+    q++;  /* Skip decimal point. */
+    while (q + 3 < pe) {
+      uint32_t v = strscan_dec4(q);
+      if (LJ_UNLIKELY(v > 9999)) break;
+      x = x * 10000u + v;
+      ndig += 4;
+      nfrac += 4;
+      q += 4;
+    }
+    while (q < pe) {
+      uint32_t d = (uint32_t)(*q - '0');
+      if (LJ_UNLIKELY(d > 9)) goto scan_fallback;
+      x = x * 10u + d;
+      ndig++;
+      nfrac++;
+      q++;
+    }
+    if (LJ_LIKELY(nfrac != 0 && ndig <= 19))
+      return strscan_dec_u64(x, nfrac, o);
+    goto scan_fallback;
+  }
+#endif
+  /* Fast integer path for plain 10..19-digit numbers (non-TONUM formats,
+  ** e.g. lexer/C parser) and any TONUM input that missed the blocks above.
+  */
+  if (LJ_LIKELY((uint32_t)(len - 10) < 10)) {
+    uint32_t c = (uint32_t)(*p - '1');
+    if (LJ_LIKELY(c < 9)) {
+      const uint8_t *q = p + 1;
+      uint64_t x = c + 1;
+      while (q + 3 < pe) {
+	uint32_t v = strscan_dec4(q);
+	if (LJ_UNLIKELY(v > 9999)) goto scan_fallback;
+	x = x * 10000u + v;
+	q += 4;
+      }
+      while (q + 1 < pe) {
+	uint32_t d1 = (uint32_t)(q[0] - '0');
+	uint32_t d2 = (uint32_t)(q[1] - '0');
+	if (LJ_UNLIKELY(d1 > 9 || d2 > 9)) goto scan_fallback;
+	x = x * 100u + d1 * 10u + d2;
+	q += 2;
+      }
+      if (q < pe) {
+	uint32_t d = (uint32_t)(*q - '0');
+	if (LJ_UNLIKELY(d >= 10)) goto scan_fallback;
+	x = x * 10u + d;
+      }
+      if (LJ_UNLIKELY(x > U64x(7fffffff,ffffffff))) goto scan_fallback;
+      /* Match strscan_dec()'s format handling for plain integers. */
+      if (!(opt & STRSCAN_OPT_TONUM) && x < 0x80000000u) {
+	o->i = (int32_t)x;
+	return STRSCAN_INT;
+      }
+      if (!(opt & STRSCAN_OPT_C)) {
+	o->n = (double)(int64_t)x;
+	return STRSCAN_NUM;
+      }
+      if ((x >> 32) != 0) return STRSCAN_ERROR;
+      o->i = (int32_t)x;
+      return STRSCAN_U32;
     }
   }
 scan_fallback:
