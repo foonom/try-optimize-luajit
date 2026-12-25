@@ -253,28 +253,57 @@ SBuf * LJ_FASTCALL lj_strfmt_putptr(SBuf *sb, const void *v)
   return sb;
 }
 
-/* Add quoted string to buffer. */
+/* Emit one byte of a quoted string at the local write pointer. */
+static LJ_AINLINE char *strfmt_quotechar(char *w, const char *s)
+{
+  uint32_t c = (uint32_t)(uint8_t)*s;
+  if (c == '"' || c == '\\' || c == '\n') {
+    *w++ = '\\';
+  } else if (lj_char_iscntrl(c)) {  /* This can only be 0-31 or 127. */
+    uint32_t d;
+    *w++ = '\\';
+    if (c >= 100 || lj_char_isdigit((uint8_t)s[1])) {
+      *w++ = (char)('0'+(c >= 100)); if (c >= 100) c -= 100;
+      d = (c * 205) >> 11; c -= d * 10; *w++ = (char)('0'+d);
+    } else if (c >= 10) {
+      d = (c * 205) >> 11; c -= d * 10; *w++ = (char)('0'+d);
+    }
+    c += '0';
+  }
+  *w++ = (char)c;
+  return w;
+}
+
+/* Add quoted string to buffer. Reserve the worst-case 4 bytes per input byte
+** plus both quotes for short strings, then emit through a local write pointer
+** with one capacity check instead of one per input byte. Longer strings use
+** bounded chunks; near LJ_MAX_BUF the chunk shrinks to one byte to keep the
+** original incremental growth/error boundary.
+*/
 static SBuf *strfmt_putquotedlen(SBuf *sb, const char *s, MSize len)
 {
+  const char *e = s + len;
+  char *w;
+  if (LJ_LIKELY(len <= 64 &&
+      sbuflen(sb) <= LJ_MAX_BUF - (len * 4u + 2u))) {
+    w = lj_buf_more(sb, len * 4u + 2u);
+    *w++ = '"';
+    while (s < e)
+      w = strfmt_quotechar(w, s++);
+    *w++ = '"';
+    sb->w = w;
+    return sb;
+  }
   lj_buf_putb(sb, '"');
-  while (len--) {
-    uint32_t c = (uint32_t)(uint8_t)*s++;
-    char *w = lj_buf_more(sb, 4);
-    if (c == '"' || c == '\\' || c == '\n') {
-      *w++ = '\\';
-    } else if (lj_char_iscntrl(c)) {  /* This can only be 0-31 or 127. */
-      uint32_t d;
-      *w++ = '\\';
-      if (c >= 100 || lj_char_isdigit((uint8_t)*s)) {
-	*w++ = (char)('0'+(c >= 100)); if (c >= 100) c -= 100;
-	goto tens;
-      } else if (c >= 10) {
-      tens:
-	d = (c * 205) >> 11; c -= d * 10; *w++ = (char)('0'+d);
-      }
-      c += '0';
-    }
-    *w++ = (char)c;
+  while (s < e) {
+    MSize n = (MSize)(e - s);
+    if (n > 64)
+      n = 64;
+    if (LJ_UNLIKELY(n > 1 && sbuflen(sb) > LJ_MAX_BUF - n * 4))
+      n = 1;
+    w = lj_buf_more(sb, n * 4);
+    while (n--)
+      w = strfmt_quotechar(w, s++);
     sb->w = w;
   }
   lj_buf_putb(sb, '"');
