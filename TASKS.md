@@ -12,9 +12,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph126: generation-cached revalidation + lean class-run capture shapes in `gmatch`/`gsub` (`5a62c9c`; `BENCH_LOG.md`)
 - [x] Ph127: `string.format` literal-run/flagless parse + conversion fast paths (`b4105e1`; `BENCH_LOG.md`)
 - [x] Ph128: lean GC string-sweep chain links + large forward-merge bin check (`6c1460b`; `BENCH_LOG.md`)
+- [x] Ph129: compiled-class single-range run probes + hoisted multi-range end checks (`d455403`; `BENCH_LOG.md`)
 
 ## Queue (post-phase-126 discovery profiling; details in `BENCH_LOG.md`)
-- [ ] `src/lib_string.c`: speed compiled-class short-run scans (`regex`/`text` `bclass_scalar_find:573/574`, `bclass_pair_find:818-821`, `bclass_scan_find:761/764/769`): add a direct range/bitmask fast path for common single-range ASCII classes so short gaps skip the 256-byte map indirection and scalar/word dispatch, retaining the map fallback for complex classes; add a class-scan regression.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
