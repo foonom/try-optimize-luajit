@@ -815,14 +815,50 @@ static LJ_AINLINE const char *bclass_scan_find(const PClassSlot *pc,
     BCLASS_PROBE_STEP(p, s, e, test); \
   } while (0)
 
+/* Probe a run that is known to have at least LJ_PCLASS_PREFIX bytes left, so
+** the per-byte end-of-string check can be hoisted out of the twelve probes.
+*/
+#define BCLASS_PROBE_STEP_N(p, s, test) \
+  do { \
+    if (!(test)) return (ptrdiff_t)((p) - (s)); \
+    (p)++; \
+  } while (0)
+#define BCLASS_PROBE12_N(test) \
+  do { \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+    BCLASS_PROBE_STEP_N(p, s, test); \
+  } while (0)
+
 static LJ_AINLINE ptrdiff_t bclass_scan_run(const PClassSlot *pc,
 					    const char *s, const char *e)
 {
-  if (LJ_UNLIKELY(pc->nranges != 0)) {
+  if (LJ_LIKELY(pc->nranges == 1)) {
+    uint32_t lo = pc->rlo[0];
+    uint32_t span = (uint32_t)(pc->rhi[0] - lo);
     const char *p = s;
-    BCLASS_PROBE12(bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE12(BCLASS_RANGE1(uchar(*p), lo, span));
     if (p < e)
       p = bclass_word_skip(pc, p, e);
+    return (ptrdiff_t)(p - s);
+  } else if (LJ_UNLIKELY(pc->nranges != 0)) {
+    const char *p = s;
+    if (LJ_LIKELY(e - s >= LJ_PCLASS_PREFIX)) {
+      BCLASS_PROBE12_N(bclass_ismatch(pc, uchar(*p)));
+      if (p < e)
+	p = bclass_word_skip(pc, p, e);
+      return (ptrdiff_t)(p - s);
+    }
+    while (p < e && bclass_ismatch(pc, uchar(*p))) p++;
     return (ptrdiff_t)(p - s);
   }
   return (ptrdiff_t)(bclass_scalar_skip(pc, s, e) - s);
