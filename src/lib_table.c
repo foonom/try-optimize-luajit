@@ -245,37 +245,170 @@ static LJ_AINLINE void sort_swap(lua_State *L, GCtab *t, TValue *array,
   }
 }
 
-/* Dense-array variants used once sort_classify() has proven 1..n all live
-** in the array part. No comparator hook can grow or hash the table, so the
-** array base pointer can be hoisted and the inarray()/hash fallbacks of the
-** generic helpers are dead on these paths.
+/* Dense-array helper for string swaps: both slots hold strings, so only a
+** black table receiving a white value needs the backward barrier.
 */
-static LJ_AINLINE void sort_get_dense(lua_State *L, GCtab *t, TValue *array,
-				      int32_t i, TValue *dst)
+static LJ_AINLINE void sort_barrier2(lua_State *L, GCtab *t,
+				     cTValue *a, cTValue *b)
 {
-  UNUSED(t);
-  copyTV(L, dst, &array[i]);
-}
-
-static LJ_AINLINE void sort_set_dense(lua_State *L, GCtab *t, TValue *array,
-				      int32_t i, cTValue *src)
-{
-  TValue *dst = &array[i];
-  copyTV(L, dst, src);
-  sort_barrier(L, t, dst);
-}
-
-static LJ_AINLINE void sort_swap_dense(lua_State *L, GCtab *t, TValue *array,
-				       int32_t i, int32_t j,
-				       cTValue *vi, cTValue *vj)
-{
-  TValue *di = &array[i];
-  TValue *dj = &array[j];
-  *di = *vj;
-  *dj = *vi;
   if (LJ_UNLIKELY(isblack(obj2gco(t)) &&
-		  (tviswhite(di) || tviswhite(dj))))
+		  (tviswhite(a) || tviswhite(b))))
     lj_gc_barrierback(G(L), t);
+}
+
+/* Dense all-string sort. sort_classify() has proven every slot 1..n lives in
+** the array part and holds a string. Direct swaps and a cached GCstr pointer
+** pivot avoid the scratch-TValue copies and repeated type dispatch.
+*/
+static void auxsort_str_dense(lua_State *L, GCtab *t, int32_t l, int32_t u)
+{
+  TValue *array = tvref(t->array);
+  while (l < u) {
+    int32_t i, j;
+    TValue tmp;
+    if (lj_str_cmp(strV(&array[u]), strV(&array[l])) < 0) {
+      tmp = array[l]; array[l] = array[u]; array[u] = tmp;
+      sort_barrier2(L, t, &array[l], &array[u]);
+    }
+    if (u-l == 1) break;
+    i = (l+u)/2;
+    if (lj_str_cmp(strV(&array[i]), strV(&array[l])) < 0) {
+      tmp = array[l]; array[l] = array[i]; array[i] = tmp;
+      sort_barrier2(L, t, &array[l], &array[i]);
+    } else if (lj_str_cmp(strV(&array[u]), strV(&array[i])) < 0) {
+      tmp = array[i]; array[i] = array[u]; array[u] = tmp;
+      sort_barrier2(L, t, &array[i], &array[u]);
+    }
+    if (u-l == 2) break;
+    {
+      TValue pivot = array[i];
+      GCstr *pstr = strV(&pivot);
+      array[i] = array[u-1];
+      array[u-1] = pivot;
+      sort_barrier2(L, t, &array[i], &array[u-1]);
+      i = l; j = u-1;
+      for (;;) {
+        while (lj_str_cmp(strV(&array[++i]), pstr) < 0) {
+          if (i >= u) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        while (lj_str_cmp(pstr, strV(&array[--j])) < 0) {
+          if (j <= l) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        if (j < i) break;
+        tmp = array[i]; array[i] = array[j]; array[j] = tmp;
+        sort_barrier2(L, t, &array[i], &array[j]);
+      }
+      array[u-1] = array[i];
+      array[i] = pivot;
+      sort_barrier2(L, t, &array[u-1], &array[i]);
+    }
+    if (i-l < u-i) {
+      j = l; i = i-1; l = i+2;
+    } else {
+      j = i+1; i = u; u = j-2;
+    }
+    auxsort_str_dense(L, t, j, i);
+  }
+}
+
+/* Dense all-number sort (mixed int/double values). Direct slot swaps and a
+** value pivot avoid copying every scanned element into a scratch TValue.
+** Numbers cannot be white GC objects, so no write barrier is needed.
+*/
+static LJ_AINLINE int sort_comp_num_slot(cTValue *a, cTValue *b)
+{
+  if (tvisint(a) && tvisint(b)) return intV(a) < intV(b);
+  return numberVnum(a) < numberVnum(b);
+}
+
+static void auxsort_num_dense(lua_State *L, TValue *array, int32_t l, int32_t u)
+{
+  while (l < u) {
+    int32_t i, j;
+    TValue tmp;
+    if (sort_comp_num_slot(&array[u], &array[l])) {
+      tmp = array[l]; array[l] = array[u]; array[u] = tmp;
+    }
+    if (u-l == 1) break;
+    i = (l+u)/2;
+    if (sort_comp_num_slot(&array[i], &array[l])) {
+      tmp = array[l]; array[l] = array[i]; array[i] = tmp;
+    } else if (sort_comp_num_slot(&array[u], &array[i])) {
+      tmp = array[i]; array[i] = array[u]; array[u] = tmp;
+    }
+    if (u-l == 2) break;
+    {
+      TValue pivot = array[i];
+      array[i] = array[u-1];
+      array[u-1] = pivot;
+      i = l; j = u-1;
+      for (;;) {
+        while (sort_comp_num_slot(&array[++i], &pivot)) {
+          if (i >= u) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        while (sort_comp_num_slot(&pivot, &array[--j])) {
+          if (j <= l) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        if (j < i) break;
+        tmp = array[i]; array[i] = array[j]; array[j] = tmp;
+      }
+      array[u-1] = array[i];
+      array[i] = pivot;
+    }
+    if (i-l < u-i) {
+      j = l; i = i-1; l = i+2;
+    } else {
+      j = i+1; i = u; u = j-2;
+    }
+    auxsort_num_dense(L, array, j, i);
+  }
+}
+
+/* Dense all-int sort. Every slot has the same LJ_TISNUM tag, so partition and
+** swap loops operate directly on the low int32 field with no TValue copies.
+*/
+static void auxsort_int_dense(lua_State *L, TValue *array, int32_t l, int32_t u)
+{
+  while (l < u) {
+    int32_t i, j, tmp;
+    if (array[u].i < array[l].i) {
+      tmp = array[l].i; array[l].i = array[u].i; array[u].i = tmp;
+    }
+    if (u-l == 1) break;
+    i = (l+u)/2;
+    if (array[i].i < array[l].i) {
+      tmp = array[l].i; array[l].i = array[i].i; array[i].i = tmp;
+    } else if (array[u].i < array[i].i) {
+      tmp = array[i].i; array[i].i = array[u].i; array[u].i = tmp;
+    }
+    if (u-l == 2) break;
+    {
+      int32_t pivot = array[i].i;
+      array[i].i = array[u-1].i;
+      array[u-1].i = pivot;
+      i = l; j = u-1;
+      for (;;) {
+        while (array[++i].i < pivot) {
+          if (i >= u) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        while (pivot < array[--j].i) {
+          if (j <= l) lj_err_caller(L, LJ_ERR_TABSORT);
+        }
+        if (j < i) break;
+        tmp = array[i].i;
+        array[i].i = array[j].i;
+        array[j].i = tmp;
+      }
+      array[u-1].i = array[i].i;
+      array[i].i = pivot;
+    }
+    if (i-l < u-i) {
+      j = l; i = i-1; l = i+2;
+    } else {
+      j = i+1; i = u; u = j-2;
+    }
+    auxsort_int_dense(L, array, j, i);
+  }
 }
 
 /* Explicit Lua comparator call. Keep the call frame at base[5..8] and avoid
@@ -403,18 +536,12 @@ static void NAME(lua_State *L, GCtab *t, int32_t l, int32_t u) \
 #define AUXSORT_FUNC(NAME, COMP) \
   AUXSORT_FUNC_H(NAME, COMP, sort_get, sort_set, sort_swap, \
 		 , tvref(t->array))
-#define AUXSORT_DENSE_FUNC(NAME, COMP) \
-  AUXSORT_FUNC_H(NAME, COMP, sort_get_dense, sort_set_dense, sort_swap_dense, \
-		 TValue *array = tvref(t->array);, array)
 
 AUXSORT_FUNC(auxsort_lua, sort_comp_lua)
 AUXSORT_FUNC(auxsort_def, sort_comp_def)
 AUXSORT_FUNC(auxsort_str, sort_comp_str)
 AUXSORT_FUNC(auxsort_num, sort_comp_num)
-AUXSORT_DENSE_FUNC(auxsort_str_dense, sort_comp_str)
-AUXSORT_DENSE_FUNC(auxsort_num_dense, sort_comp_num)
 
-#undef AUXSORT_DENSE_FUNC
 #undef AUXSORT_FUNC
 #undef AUXSORT_FUNC_H
 
@@ -535,19 +662,20 @@ LJLIB_LUA(table_sort_lua) /*
 */
 /* Classify raw t[1..n] slots (array/hash): low bits 1 = all strings, 2 = all
 ** numbers, 0 = mixed, nil/hole or other values; SORT_DENSE is set while every
-** slot 1..n lives in the array part.
+** slot 1..n lives in the array part, SORT_INTNUM while every number is int.
 */
 #define SORT_DENSE	4
+#define SORT_INTNUM	8
 static int sort_classify(GCtab *t, int32_t n)
 {
   int32_t i;
-  int kind = 0, dense = SORT_DENSE;
+  int kind = 0, flags = SORT_DENSE | SORT_INTNUM;
   for (i = 1; i <= n; i++) {
     cTValue *v;
     if (LJ_LIKELY(inarray(t, i))) {
       v = arrayslot(t, i);
     } else {
-      dense = 0;
+      flags &= ~SORT_DENSE;
       v = lj_tab_getinth(t, i);
       if (!v) return 0;
     }
@@ -557,11 +685,12 @@ static int sort_classify(GCtab *t, int32_t n)
     } else if (tvisnumber(v)) {
       if (kind == 1) return 0;
       kind = 2;
+      if (!tvisint(v)) flags &= ~SORT_INTNUM;
     } else {
       return 0;
     }
   }
-  return kind | dense;
+  return kind | flags;
 }
 
 LJLIB_PUSH(lastcl)
@@ -580,13 +709,18 @@ LJLIB_CF(table_sort)
   if (tvisnil(L->base+1)) {
     int kind = gcref(t->metatable) == NULL ? sort_classify(t, n) : 0;
     int dense = kind & SORT_DENSE;
-    kind &= ~SORT_DENSE;
+    int ints = kind & SORT_INTNUM;
+    kind &= 3;
     if (kind == 1) {
       if (dense) auxsort_str_dense(L, t, 1, n);
       else auxsort_str(L, t, 1, n);
     } else if (kind == 2) {
-      if (dense) auxsort_num_dense(L, t, 1, n);
-      else auxsort_num(L, t, 1, n);
+      if (dense) {
+        if (ints) auxsort_int_dense(L, tvref(t->array), 1, n);
+        else auxsort_num_dense(L, tvref(t->array), 1, n);
+      } else {
+        auxsort_num(L, t, 1, n);
+      }
     } else {
       auxsort_def(L, t, 1, n);
     }
