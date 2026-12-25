@@ -602,6 +602,49 @@ SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
     return sb;
   }
 
+  /* %x/%X with width/zero/left flags: emit the nibbles directly into the
+  ** buffer, with padding written around the digit run. %# and precision
+  ** still take the general path below.
+  */
+  if ((sf & ~(SFormat)(STRFMT_F_UPPER|STRFMT_F_LEFT|STRFMT_F_ZERO|
+		       (255u << STRFMT_SH_WIDTH))) == STRFMT_X) {
+    const char *hexdig = (sf & STRFMT_F_UPPER) ? "0123456789ABCDEF" :
+						   "0123456789abcdef";
+    uint32_t n = k == 0 ? 1 :
+      (k >> 32) ? ((lj_fls((uint32_t)(k >> 32)) >> 2) + 9) :
+		  ((lj_fls((uint32_t)k) >> 2) + 1);
+    width = STRFMT_WIDTH(sf);
+    need = width > n ? width : n;
+    w = lj_buf_more(sb, need);
+    q = w;
+    if (width > n) {
+      if ((sf & STRFMT_F_LEFT)) {
+	strfmt_fill(w + n, ' ', width - n);
+      } else {
+	q = strfmt_fill(w, (sf & STRFMT_F_ZERO) ? '0' : ' ', width - n);
+      }
+    }
+    {
+      char *p = q + n;
+      while (k >= 0x100) {
+	uint32_t b = (uint32_t)k & 0xff;
+	p -= 2;
+	p[0] = hexdig[b >> 4];
+	p[1] = hexdig[b & 15];
+	k >>= 8;
+      }
+      if (k >= 16) {
+	p -= 2;
+	p[0] = hexdig[k >> 4];
+	p[1] = hexdig[k & 15];
+      } else {
+	*--p = hexdig[k];
+      }
+    }
+    sb->w = w + need;
+    return sb;
+  }
+
   /* Figure out signed prefixes. */
   if (STRFMT_TYPE(sf) == STRFMT_INT) {
     if ((int64_t)k < 0) {
