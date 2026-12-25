@@ -768,8 +768,10 @@ typedef struct GPatSlot {
 ** leaf: literal run, up to two `(class-run)' captures separated and followed
 ** by literal runs. Keyed by the interned pattern string object and cleared at
 ** the start of the GC string sweep before any string can be recycled. Each
-** class descriptor is cached with its install tag and revalidated on every
-** yield, so callbacks or other patterns cannot leave a stale accept map.
+** class descriptor is cached with its install tag, and the slot records the
+** class-slot install generation at its last full validation, so callbacks or
+** other patterns cannot leave a stale accept map while unchanged generations
+** skip the per-item tag walk.
 */
 #define LJ_GCAP_BITS		4
 #define LJ_GCAP_N		(1 << LJ_GCAP_BITS)
@@ -794,6 +796,7 @@ typedef struct GCapSlot {
   const char *lit[3];	/* Literal runs before/between/after captures. */
   uint32_t litlen[3];	/* Literal run lengths. */
   GCapTrace cap[2];	/* Parsed captures. */
+  uint32_t gen;		/* pclass_gen at last successful revalidation. */
   uint8_t ncap;		/* Number of captures (0..2). */
   uint8_t kind;		/* 0: unsupported, 1: simple capture pattern. */
 } GCapSlot;

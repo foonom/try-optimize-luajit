@@ -2685,6 +2685,17 @@ static LJ_NOINLINE void gcap_load(lua_State *L, GCstr *pat, GCapSlot *cs)
     }
   }
   tmp.kind = 1;
+  if (tmp.ncap == 2 && tmp.litlen[0] == 0 && tmp.litlen[1] == 1 &&
+      tmp.litlen[2] == 0 && tmp.cap[0].nitem == 1 &&
+      tmp.cap[0].item[0].q == '+' && tmp.cap[1].nitem == 1 &&
+      tmp.cap[1].item[0].q == '+')
+    tmp.kind = 2;  /* Two `class+' captures split by a one-byte literal. */
+  else if (tmp.ncap == 1 && tmp.litlen[0] == 0 && tmp.litlen[1] == 0 &&
+           tmp.cap[0].nitem == 1 && tmp.cap[0].item[0].q == '+')
+    tmp.kind = 3;  /* One bare `class+' capture. */
+  else if (tmp.ncap == 1 && tmp.litlen[0] == 1 && tmp.litlen[1] == 0 &&
+           tmp.cap[0].nitem == 1 && tmp.cap[0].item[0].q == '+')
+    tmp.kind = 4;  /* One `class+' capture preceded by a one-byte literal. */
 done:
   *cs = tmp;
 }
@@ -2723,6 +2734,9 @@ static LJ_AINLINE const char *gcap_find_lit(const char *lit, uint32_t ll,
 ** consistent even when several items share a slot. */
 static LJ_AINLINE void gcap_revalidate(lua_State *L, GCapSlot *cs)
 {
+  global_State *g = G(L);
+  if (LJ_LIKELY(cs->gen == g->pclass_gen))
+    return;
   for (;;) {
     int ci, j, changed = 0;
     for (ci = 0; ci < (int)cs->ncap; ci++) {
@@ -2737,8 +2751,10 @@ static LJ_AINLINE void gcap_revalidate(lua_State *L, GCapSlot *cs)
         }
       }
     }
-    if (!changed)
+    if (!changed) {
+      cs->gen = g->pclass_gen;
       return;
+    }
   }
 }
 
@@ -2752,6 +2768,71 @@ static LJ_AINLINE const char *gcap_find_match(GCapSlot *cs, const char *s,
                                               const char **endp)
 {
   const char *q;
+  if (cs->kind == 2) {
+    /* Lean path for `(class+)=... (class+)' with a one-byte separator. */
+    const GCapItem *it0 = &cs->cap[0].item[0];
+    const GCapItem *it1 = &cs->cap[1].item[0];
+    char sep = cs->lit[1][0];
+    for (;;) {
+      const char *cur, *c1, *e1;
+      q = bclass_scan_find(it0->pc, s, end);
+      if (q == NULL)
+        return NULL;
+      cur = q + 1;
+      cur += bclass_scan_run(it0->pc, cur, end);
+      if (LJ_UNLIKELY(cur >= end || *cur != sep)) {
+        s = q + 1;
+        continue;
+      }
+      c1 = cur + 1;
+      if (LJ_UNLIKELY(c1 >= end ||
+                      !bclass_ismatch(it1->pc, (uint8_t)*c1))) {
+        s = q + 1;
+        continue;
+      }
+      e1 = c1 + 1;
+      e1 += bclass_scan_run(it1->pc, e1, end);
+      capstart[0] = q;
+      capend[0] = cur;
+      capstart[1] = c1;
+      capend[1] = e1;
+      *endp = e1;
+      return q;
+    }
+  }
+  if (cs->kind == 3) {
+    const GCapItem *it = &cs->cap[0].item[0];
+    const char *cur;
+    q = bclass_scan_find(it->pc, s, end);
+    if (q == NULL)
+      return NULL;
+    cur = q + 1;
+    cur += bclass_scan_run(it->pc, cur, end);
+    capstart[0] = q;
+    capend[0] = cur;
+    *endp = cur;
+    return q;
+  }
+  if (cs->kind == 4) {
+    const GCapItem *it = &cs->cap[0].item[0];
+    uint8_t lead = (uint8_t)cs->lit[0][0];
+    for (;;) {
+      const char *cur;
+      q = (const char *)memchr(s, lead, (size_t)(end - s));
+      if (q == NULL)
+        return NULL;
+      cur = q + 1;
+      if (LJ_LIKELY(cur < end && bclass_ismatch(it->pc, (uint8_t)*cur))) {
+        cur++;
+        cur += bclass_scan_run(it->pc, cur, end);
+        capstart[0] = q + 1;
+        capend[0] = cur;
+        *endp = cur;
+        return q;
+      }
+      s = q + 1;
+    }
+  }
   for (;;) {
     const char *cur;
     int ci, initial = 0;
