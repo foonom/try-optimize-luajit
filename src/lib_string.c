@@ -564,22 +564,42 @@ static LJ_AINLINE PClassSlot *bclass_lookup_leaf(lua_State *L, const char *p,
 ** too many ranges use the exact byte-wise predicates.
 */
 #define LJ_PCLASS_PREFIX	12
-/* Exact scalar class scans through the accept table, so short runs and
-** classes with too many ranges stay as cheap as the plain per-byte loops.
+/* Test a byte against a single-range class (`%d', `%l', `[a-z]', ...) with a
+** direct inclusive range check. This avoids the 256-byte accept-map load on
+** the common short-gap scans; complex classes keep the exact map predicate.
+*/
+#define BCLASS_RANGE1(c, lo, span) \
+  ((uint32_t)((uint8_t)(c) - (uint32_t)(lo)) <= (uint32_t)(span))
+
+/* Exact scalar class scans: single-range classes compare the byte range
+** directly, while classes with no compact range summary or multiple ranges
+** fall back to the accept table.
 */
 static LJ_AINLINE const char *bclass_scalar_find(const PClassSlot *pc,
 						 const char *s, const char *e)
 {
-  const uint8_t *map = pc->map;
-  while (s < e && !map[uchar(*s)]) s++;
+  if (LJ_LIKELY(pc->nranges == 1)) {
+    uint32_t lo = pc->rlo[0];
+    uint32_t span = (uint32_t)(pc->rhi[0] - lo);
+    while (s < e && !BCLASS_RANGE1(*s, lo, span)) s++;
+  } else {
+    const uint8_t *map = pc->map;
+    while (s < e && !map[uchar(*s)]) s++;
+  }
   return s;
 }
 
 static LJ_AINLINE const char *bclass_scalar_skip(const PClassSlot *pc,
 						 const char *s, const char *e)
 {
-  const uint8_t *map = pc->map;
-  while (s < e && map[uchar(*s)]) s++;
+  if (LJ_LIKELY(pc->nranges == 1)) {
+    uint32_t lo = pc->rlo[0];
+    uint32_t span = (uint32_t)(pc->rhi[0] - lo);
+    while (s < e && BCLASS_RANGE1(*s, lo, span)) s++;
+  } else {
+    const uint8_t *map = pc->map;
+    while (s < e && map[uchar(*s)]) s++;
+  }
   return s;
 }
 
@@ -779,24 +799,28 @@ static LJ_AINLINE const char *bclass_scan_find(const PClassSlot *pc,
     if ((p) >= (e) || !(test)) return (ptrdiff_t)((p) - (s)); \
     (p)++; \
   } while (0)
+#define BCLASS_PROBE12(test) \
+  do { \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+    BCLASS_PROBE_STEP(p, s, e, test); \
+  } while (0)
 
 static LJ_AINLINE ptrdiff_t bclass_scan_run(const PClassSlot *pc,
 					    const char *s, const char *e)
 {
   if (LJ_UNLIKELY(pc->nranges != 0)) {
     const char *p = s;
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
-    BCLASS_PROBE_STEP(p, s, e, bclass_ismatch(pc, uchar(*p)));
+    BCLASS_PROBE12(bclass_ismatch(pc, uchar(*p)));
     if (p < e)
       p = bclass_word_skip(pc, p, e);
     return (ptrdiff_t)(p - s);
