@@ -11,9 +11,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph121: batched quoted-string escape emission in `strfmt_putquotedlen()` (`35ba8e2`; `BENCH_LOG.md`)
 - [x] Ph122: adjacent single-byte class-pair dispatch in pattern matching (`22ca5d7`; `BENCH_LOG.md`)
 - [x] Ph123: chunked decimal accumulation and exact long-decimal scan in `lj_strscan_scan()` (`4a17d8f`; `BENCH_LOG.md`)
+- [x] Ph124: lean compiled-class capture leaves in `gmatch()`/`gsub()` (`d3cb8a1`; `BENCH_LOG.md`)
 
-## Queue (post-phase-119 discovery; profiling in `BENCH_LOG.md`)
-- [ ] **Lean compiled-class repeat/capture-close leaf** in `bclass_expand()` (`src/lib_string.c:1204-1224`), `expand_capture_close()` (`1340-1402`) and `gmatch` leaves (`2387+`/`2435+`): `parse`/`text` candidate profiles show `bclass_expand` 14.0-14.3%, `expand_capture_close` 7.0-7.1% and `gmatch_aux` 4.3-8.8%; specialize the common class-run + capture-tail shape without duplicating phase-117 helpers or phase-118 sweep batches, validating descriptor tags on eviction/callback paths.
+## Queue (post-phase-124; needs dedicated discovery turn, profiling in `BENCH_LOG.md`)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
