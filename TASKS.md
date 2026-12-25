@@ -10,9 +10,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph120: dense-array direct-slot default `table.sort()` (`796e063`; `BENCH_LOG.md`)
 - [x] Ph121: batched quoted-string escape emission in `strfmt_putquotedlen()` (`35ba8e2`; `BENCH_LOG.md`)
 - [x] Ph122: adjacent single-byte class-pair dispatch in pattern matching (`22ca5d7`; `BENCH_LOG.md`)
+- [x] Ph123: chunked decimal accumulation and exact long-decimal scan in `lj_strscan_scan()` (`4a17d8f`; `BENCH_LOG.md`)
 
 ## Queue (post-phase-119 discovery; profiling in `BENCH_LOG.md`)
-- [ ] **Chunked decimal accumulation in `lj_strscan_scan()`** (`src/lj_strscan.c:381-611`, generic `strscan_dec()` dispatch at `601`): `parse` candidate `lj_strscan_scan` 28.57% (line samples `446/434/436/611/383`) and `json` 4.69%; extend the 1..9-digit integer and short fractional fast paths with 4/8-digit chunk accumulation/validation for 10-19-digit plain integers and longer plain decimals, preserving leading-zero/octal/hex/suffix/overflow and exact rounding semantics.
 - [ ] **Lean compiled-class repeat/capture-close leaf** in `bclass_expand()` (`src/lib_string.c:1204-1224`), `expand_capture_close()` (`1340-1402`) and `gmatch` leaves (`2387+`/`2435+`): `parse`/`text` candidate profiles show `bclass_expand` 14.0-14.3%, `expand_capture_close` 7.0-7.1% and `gmatch_aux` 4.3-8.8%; specialize the common class-run + capture-tail shape without duplicating phase-117 helpers or phase-118 sweep batches, validating descriptor tags on eviction/callback paths.
 
 ## Avoid (already done or measured/rejected)
