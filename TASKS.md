@@ -8,12 +8,12 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph106-110: inline int/nil helpers, short pattern classes, direct `TGETS`, paired-digit strscan, DSE call barrier (`6ef4bfa`..`bbda27b`; `TASKS_OLD.md`)
 - [x] Ph111-119: insert shift, short-frac strscan, closure alloc, gsub class leaf, two-operand concat, all-number sort, paired dense append/len, pattern close-tail/class aliases, 256-chain sweep batches, lean short-string intern/alloc (`a893008`..`a4b1133`; `TASKS_OLD.md`)
 - [x] Ph120-124: dense default sort, batched `%q`, adjacent class pairs, chunked decimal scan, compiled-class capture leaves (`796e063`..`d3cb8a1`; `TASKS_OLD.md`)
+- [x] Ph125: dense direct-slot defaults for `table.sort()` (`ef32335`; `BENCH_LOG.md`)
+- [x] Ph126: generation-cached revalidation + lean class-run capture shapes in `gmatch`/`gsub` (`5a62c9c`; `BENCH_LOG.md`)
 
-## Queue (post-phase-124 discovery profiling; details in `BENCH_LOG.md`)
-- [ ] `src/lib_table.c`: specialize dense all-number/all-string default `table.sort()` partition/swap loops (`auxsort_num_dense`/`auxsort_str_dense`: 59.3%+6.5% of `tables`; hot `lib_table.c:415` + `copyTV`) to use direct array slots/typed locals instead of per-step scratch-`TValue` copies; keep barriers/error bounds and add a dense-sort regression.
+## Queue (post-phase-126 discovery profiling; details in `BENCH_LOG.md`)
 - [ ] `src/lj_strfmt.c`: cut `string.format` parse/dispatch overhead in `lj_strfmt_putarg()`/`lj_strfmt_parse()` (4.4%+4.4% of `fmt`; hot `597/618/683` and `35/41/93`) by scanning literal runs to the next `%` and adding a lean no-flag `%d`/`%s`/`%q` path; preserve `%q`, flags/width/precision and error semantics; add a format regression.
 - [ ] `src/lj_gc.c` + `src/lj_alloc.c`: trim GC/allocator churn (`fmt` `gc_onestep` 20.7% and `gc_sweepstr:538/540/543/544`; `gc` `gc_onestep` 13.7%/`gc_sweep` 6.3%; `alloc` `free_forward_large` 6.2%/`free_backward` 6.2%): streamline mostly-alive `gc_sweepstr()` chain walking and `free_forward_large()`/`free_backward()` merge bookkeeping (`lj_alloc.c:1439/1445/1501/1548`), preserving recycle order, 256-chain batches, treebin invariants and GC pacing; add a stress regression.
-- [ ] `src/lib_string.c`: reduce per-yield overhead in `string_gmatch_capture_aux()`/`gcap_find_match()` (`parse` 41.2% on the leaf; hot `2867-2902`; `gcap_revalidate` `2727-2732`; `gcap_find_match` `2758/2769/2776`): cache/revalidate the descriptor by cache generation instead of retagging every item each yield, and hoist invariant literal/capture metadata out of the scan; keep callback/eviction/GC revalidation exact; add a capture-iterator regression.
 - [ ] `src/lib_string.c`: speed compiled-class short-run scans (`regex`/`text` `bclass_scalar_find:573/574`, `bclass_pair_find:818-821`, `bclass_scan_find:761/764/769`): add a direct range/bitmask fast path for common single-range ASCII classes so short gaps skip the 256-byte map indirection and scalar/word dispatch, retaining the map fallback for complex classes; add a class-scan regression.
 
 ## Avoid (already done or measured/rejected)
