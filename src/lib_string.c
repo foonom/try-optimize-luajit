@@ -803,6 +803,25 @@ static LJ_AINLINE ptrdiff_t bclass_scan_run(const PClassSlot *pc,
   return (ptrdiff_t)(bclass_scalar_skip(pc, s, e) - s);
 }
 
+/* Find the next position at or after s where two adjacent compiled classes
+** both match two consecutive source bytes (s and s+1). Used by the pair
+** gsub/gmatch leaves; the second byte is only tested once the first class
+** matches, and a failed pair advances to the byte after that first match.
+*/
+static LJ_AINLINE const char *bclass_pair_find(const PClassSlot *pc1,
+					       const PClassSlot *pc2,
+					       const char *s, const char *e)
+{
+  for (;;) {
+    const char *q = bclass_scan_find(pc1, s, e);
+    if (q == NULL || q + 1 >= e)
+      return NULL;
+    if (LJ_LIKELY(bclass_ismatch(pc2, uchar(q[1]))))
+      return q;
+    s = q + 1;
+  }
+}
+
 /* Plain per-byte scan of a bracket class. Still used for single-byte tests
 ** (match, min_expand, %f frontiers) and for classes too long to cache.
 */
@@ -1481,6 +1500,7 @@ static LJ_NOINLINE void pattern_prefix_load(MatchState *ms, GCstr *pat,
 static const char *match(MatchState *ms, const char *s, const char *p,
 			 int depth)
 {
+  PClassSlot *rpc;
   if (++depth > LJ_MAX_XLEVEL)
     lj_err_caller(ms->L, LJ_ERR_STRPATX);
   init: /* using goto's to optimize tail recursion */
@@ -1557,7 +1577,7 @@ dispatch:
 	    break;
 	  default:
 	    if (s < ms->src_end && bclass_ismatch(pc, uchar(*s))) {
-	      s++; p=ep; goto init;
+	      s++; p=ep; rpc=pc; goto class_run;
 	    }
 	    s = NULL;
 	    break;
@@ -1608,7 +1628,7 @@ dispatch:
 	break;
       default:
 	if (s < ms->src_end && bclass_ismatch(pc, uchar(*s))) {
-	  s++; p=ep; goto init;
+	  s++; p=ep; rpc=pc; goto class_run;
 	}
 	s = NULL;
 	break;
@@ -1668,6 +1688,51 @@ dispatch:
     }
     break;
     }
+  }
+  return s;
+class_run:
+  /* Consume a run of adjacent unquantified single-byte class atoms in one
+  ** tight loop. The previous descriptor is reused when the next item has
+  ** the same source bytes, avoiding repeated dispatch and alias lookups. */
+  for (;;) {
+    PClassSlot *npc;
+    const char *ep;
+    if (*p == L_ESC) {
+      int c = uchar(p[1]);
+      if (LJ_UNLIKELY(c == '\0' || c == 'b' || c == 'f' ||
+		      lj_char_isdigit(c)))
+	goto init;  /* Special item: let dispatch handle it. */
+      ep = p + 2;
+      if (LJ_UNLIKELY(*ep == '?' || *ep == '*' || *ep == '+' || *ep == '-'))
+	goto init;
+      if (LJ_LIKELY(rpc != NULL && rpc->len == 2 &&
+		    rpc->src[0] == L_ESC && rpc->src[1] == (uint8_t)c)) {
+	npc = rpc;
+      } else {
+	npc = bclass_slot(ms, p);
+	if (LJ_UNLIKELY(npc == NULL))
+	  goto init;
+      }
+    } else if (*p == '[') {
+      npc = bclass_slot(ms, p);
+      if (LJ_UNLIKELY(npc == NULL))
+	goto init;
+      ep = p + npc->len;
+      if (LJ_UNLIKELY(*ep == '?' || *ep == '*' || *ep == '+' || *ep == '-'))
+	goto init;
+    } else {
+      goto init;
+    }
+    if (LJ_UNLIKELY(s >= ms->src_end) ||
+	!bclass_ismatch(npc, uchar(*s))) {
+      s = NULL;
+      break;
+    }
+    /* Memoize the item at its own pattern position. Storing the advanced
+    ** position would make a following, different class reuse this map. */
+    ms->pc_memo = npc;
+    ms->p_memo = p;
+    s++; p = ep; rpc = npc;
   }
   return s;
 }
@@ -2008,12 +2073,15 @@ static int apat_item(const char *p, const char *pe, const char **epp,
   return 0;
 }
 
-/* Parse an anchored pattern into one or two compiled class items. Shapes:
+/* Parse a cached class-pattern shape into one or two compiled class items.
+** Anchored shapes:
 **   ^item                  one unquantified class
 **   ^item[?*+]             one quantified class
 **   ^item1 item2[?*+]      two classes, first unquantified
-** A negative result (kind 0) is cached as well, so unsupported anchored
-** patterns only pay one cache lookup on later calls.
+** Unanchored pair shape (kind 3):
+**   item1 item2            two adjacent unquantified class items
+** A negative result (kind 0) is cached as well, so unsupported patterns only
+** pay one cache lookup on later calls.
 */
 static LJ_NOINLINE APatSlot *apat_load(lua_State *L, GCstr *pat,
 				       APatSlot *ap)
@@ -2021,9 +2089,8 @@ static LJ_NOINLINE APatSlot *apat_load(lua_State *L, GCstr *pat,
   APatSlot tmp;
   const char *p = strdata(pat);
   const char *pe = p + pat->len;
-  const char *p1 = p + 1;
   const char *e1, *e2;
-  MSize l1, l2;
+  MSize l1 = 0, l2 = 0;
   tmp.pat = pat;
   tmp.p1 = tmp.p2 = NULL;
   tmp.pc1 = tmp.pc2 = NULL;
@@ -2031,40 +2098,51 @@ static LJ_NOINLINE APatSlot *apat_load(lua_State *L, GCstr *pat,
   tmp.len1 = tmp.len2 = 0;
   tmp.kind = 0;
   tmp.q1 = tmp.q2 = 0;
-  if (p < pe && *p == '^' && apat_item(p1, pe, &e1, &l1)) {
-    if (e1 == pe) {
-      tmp.kind = 1;
-      tmp.q1 = 0;
-    } else if (e1 + 1 == pe &&
-	       (*e1 == '?' || *e1 == '*' || *e1 == '+')) {
-      tmp.kind = 1;
-      tmp.q1 = (uint8_t)*e1;
-    } else if (apat_item(e1, pe, &e2, &l2)) {
-      if (e2 == pe) {
-	tmp.kind = 2;
-	tmp.q2 = 0;
-      } else if (e2 + 1 == pe &&
-		 (*e2 == '?' || *e2 == '*' || *e2 == '+')) {
-	tmp.kind = 2;
-	tmp.q2 = (uint8_t)*e2;
+  if (p < pe && *p == '^') {
+    const char *p1 = p + 1;
+    if (apat_item(p1, pe, &e1, &l1)) {
+      if (e1 == pe) {
+	tmp.kind = 1;
+	tmp.q1 = 0;
+      } else if (e1 + 1 == pe &&
+		 (*e1 == '?' || *e1 == '*' || *e1 == '+')) {
+	tmp.kind = 1;
+	tmp.q1 = (uint8_t)*e1;
+      } else if (apat_item(e1, pe, &e2, &l2)) {
+	if (e2 == pe) {
+	  tmp.kind = 2;
+	  tmp.q2 = 0;
+	} else if (e2 + 1 == pe &&
+		   (*e2 == '?' || *e2 == '*' || *e2 == '+')) {
+	  tmp.kind = 2;
+	  tmp.q2 = (uint8_t)*e2;
+	}
       }
-      if (tmp.kind == 2) {
-	tmp.p2 = e1;
-	tmp.len2 = (uint8_t)l2;
+      if (tmp.kind != 0) {
+	tmp.p1 = p1;
+	tmp.len1 = (uint8_t)l1;
+	if (tmp.kind == 2) {
+	  tmp.p2 = e1;
+	  tmp.len2 = (uint8_t)l2;
+	}
       }
     }
-    if (tmp.kind != 0) {
-      PClassSlot *pc;
-      tmp.p1 = p1;
-      tmp.len1 = (uint8_t)l1;
-      pc = bclass_lookup_leaf(L, p1, l1);
-      tmp.pc1 = pc;
-      tmp.tag1 = pc->tag;
-      if (tmp.kind == 2) {
-	pc = bclass_lookup_leaf(L, tmp.p2, l2);
-	tmp.pc2 = pc;
-	tmp.tag2 = pc->tag;
-      }
+  } else if (apat_item(p, pe, &e1, &l1) &&
+	     apat_item(e1, pe, &e2, &l2) && e2 == pe) {
+    tmp.kind = 3;
+    tmp.p1 = p;
+    tmp.len1 = (uint8_t)l1;
+    tmp.p2 = e1;
+    tmp.len2 = (uint8_t)l2;
+  }
+  if (tmp.kind != 0) {
+    PClassSlot *pc = bclass_lookup_leaf(L, tmp.p1, tmp.len1);
+    tmp.pc1 = pc;
+    tmp.tag1 = pc->tag;
+    if (tmp.kind >= 2) {
+      pc = bclass_lookup_leaf(L, tmp.p2, tmp.len2);
+      tmp.pc2 = pc;
+      tmp.tag2 = pc->tag;
     }
   }
   /* Commit only after both descriptors resolve, so an out-of-memory error
@@ -2292,7 +2370,7 @@ LJLIB_CF(string_find)		LJLIB_REC(.)
 	return str_find_fixed(L, s, p);
       {
 	int ck = lj_str_class_kind(p);
-	if (LJ_UNLIKELY(ck != 0))
+	if (LJ_UNLIKELY(ck == 1 || ck == 2))
 	  return str_find_class_entry(L, s, p, ck == 2);
       }
     }
@@ -2366,6 +2444,41 @@ LJLIB_CF(string_match)
   return str_find_aux(L, 0);
 }
 
+/* Fetch the cached pair descriptors for a kind-3 pattern from APatSlot,
+** validating both install tags because callbacks or other patterns can evict
+** a class slot between uses. Returns NULL if the pattern is not a pair shape.
+*/
+static LJ_AINLINE APatSlot *apat_pair_slot(lua_State *L, GCstr *pat)
+{
+  global_State *g = G(L);
+  APatSlot *ap = &g->apat[lj_apat_hash(pat) & LJ_APAT_MASK];
+  PClassSlot *pc1, *pc2;
+  uint32_t t1, t2;
+  if (LJ_UNLIKELY(ap->pat != pat))
+    apat_load(L, pat, ap);
+  if (LJ_UNLIKELY(ap->kind != 3))
+    return NULL;
+  pc1 = ap->pc1;
+  t1 = ap->tag1;
+  pc2 = ap->pc2;
+  t2 = ap->tag2;
+  while (LJ_UNLIKELY(pc1->tag != t1 || pc2->tag != t2)) {
+    if (LJ_UNLIKELY(pc1->tag != t1)) {
+      pc1 = bclass_lookup_leaf(L, ap->p1, ap->len1);
+      t1 = pc1->tag;
+      ap->pc1 = pc1;
+      ap->tag1 = t1;
+    }
+    if (LJ_UNLIKELY(pc2->tag != t2)) {
+      pc2 = bclass_lookup_leaf(L, ap->p2, ap->len2);
+      t2 = pc2->tag;
+      ap->pc2 = pc2;
+      ap->tag2 = t2;
+    }
+  }
+  return ap;
+}
+
 /* Resolve the compiled leading class descriptor for a kind-2 pattern
 ** (`class+') into the pattern-keyed GPatSlot cache. A long bracket class
 ** stores a NULL descriptor and the iterator uses the scalar byte test.
@@ -2432,6 +2545,39 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_class_aux)
   return 1;
 }
 
+static int lj_cf_string_gmatch_aux(lua_State *L);
+
+/* Lean iterator leaf for two adjacent unquantified single-byte class items
+** (`%a%a', `[a-z][a-z]', ...). The pattern classifier accepted only cacheable
+** class atoms with no captures, anchors, quantifiers or tail, so each yield
+** searches a matched pair directly and returns the two matched bytes without
+** entering match() or building a MatchState.
+*/
+LJLIB_NOREG LJLIB_CF(string_gmatch_class_pair_aux)
+{
+  GCstr *pat = strV(lj_lib_upvalue(L, 2));
+  GCstr *str = strV(lj_lib_upvalue(L, 1));
+  TValue *tvpos = lj_lib_upvalue(L, 3);
+  const char *src = strdata(str);
+  const char *end = src + str->len;
+  const char *s = src + tvpos->u32.lo;
+  APatSlot *ap = apat_pair_slot(L, pat);
+  const char *q;
+  if (LJ_UNLIKELY(ap == NULL))
+    return lj_cf_string_gmatch_aux(L);
+  q = bclass_pair_find(ap->pc1, ap->pc2, s, end);
+  if (q == NULL)
+    return 0;
+  tvpos->u32.lo = (uint32_t)(q + 2 - src);
+  if (LJ_UNLIKELY((L->top - L->base + 1) > LUAI_MAXCSTACK ||
+      (mref(L->maxstack, TValue) - L->top) <= 1))
+    luaL_checkstack(L, 1, "too many captures");
+  lj_gc_check(L);
+  setstrV(L, L->top, lj_str_new(L, q, 2));
+  L->top++;
+  return 1;
+}
+
 LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
 {
   GCstr *pat = strV(lj_lib_upvalue(L, 2));
@@ -2471,11 +2617,17 @@ LJLIB_CF(string_gmatch)
   p = lj_lib_checkstr(L, 2);
   L->top = L->base+3;
   (L->top-1)->u64 = 0;
-  if (lj_str_class_kind(p) == 2)
-    lj_lib_pushcc(L, lj_cf_string_gmatch_class_aux,
-		  FF_string_gmatch_class_aux, 3);
-  else
-    lj_lib_pushcc(L, lj_cf_string_gmatch_aux, FF_string_gmatch_aux, 3);
+  {
+    int ck = lj_str_class_kind(p);
+    if (ck == 2)
+      lj_lib_pushcc(L, lj_cf_string_gmatch_class_aux,
+		    FF_string_gmatch_class_aux, 3);
+    else if (ck == 3)
+      lj_lib_pushcc(L, lj_cf_string_gmatch_class_pair_aux,
+		    FF_string_gmatch_class_pair_aux, 3);
+    else
+      lj_lib_pushcc(L, lj_cf_string_gmatch_aux, FF_string_gmatch_aux, 3);
+  }
   return 1;
 }
 
@@ -2771,6 +2923,52 @@ static LJ_AINLINE void add_class_value(lua_State *L, luaL_Buffer *b,
   luaL_addvalue(b);  /* add result to accumulator */
 }
 
+/* Append one replacement for a two-byte class-pair match. */
+static LJ_AINLINE void add_pair_value(lua_State *L, luaL_Buffer *b,
+				      const char *s, GSubRepl r)
+{
+  if (r.s != NULL) {
+    size_t i, l = r.l;
+    const char *news = r.s;
+    for (i = 0; i < l; i++) {
+      if (news[i] != L_ESC) {
+	luaL_addchar(b, news[i]);
+      } else {
+	i++;  /* skip ESC */
+	if (!lj_char_isdigit(uchar(news[i]))) {
+	  luaL_addchar(b, news[i]);
+	} else if (news[i] == '0' || news[i] == '1') {
+	  luaL_addlstring(b, s, 2);  /* %0 or %1 = whole two-byte match. */
+	} else {
+	  lj_err_caller(L, LJ_ERR_STRCAPI);
+	}
+      }
+    }
+    return;
+  }
+  switch (lua_type(L, 3)) {
+  case LUA_TFUNCTION: {
+    lua_pushvalue(L, 3);
+    lua_pushlstring(L, s, 2);
+    lua_call(L, 1, 1);
+    break;
+    }
+  case LUA_TTABLE:
+    lua_pushlstring(L, s, 2);
+    lua_gettable(L, 3);
+    break;
+  default:
+    break;
+  }
+  if (!lua_toboolean(L, -1)) {  /* nil or false? */
+    lua_pop(L, 1);
+    lua_pushlstring(L, s, 2);  /* keep original text */
+  } else if (!lua_isstring(L, -1)) {
+    lj_err_callerv(L, LJ_ERR_STRGSRV, luaL_typename(L, -1));
+  }
+  luaL_addvalue(b);  /* add result to accumulator */
+}
+
 /* Copy a short gap/template into the gsub output buffer without a libc call.
 ** Overlapping loads/stores stay inside the source and destination segments.
 */
@@ -2856,6 +3054,61 @@ static LJ_AINLINE int gsub_class_push(lua_State *L, GCstr *out, int n)
   incr_top(L);
   lj_gc_check(L);
   return 2;
+}
+
+/* Classify a replacement template for a two-byte class-pair match. Digits
+** `%0'/`%1' expand to both matched bytes, so they contribute two output
+** bytes; other escapes contribute one. */
+static LJ_AINLINE int gsub_pair_parse(const char *news, size_t nl,
+				      size_t *elenp, int *has_escp)
+{
+  size_t i, elen = 0;
+  int has_esc = 0;
+  for (i = 0; i < nl; i++) {
+    if (LJ_UNLIKELY(news[i] == L_ESC)) {
+      has_esc = 1;
+      if (++i >= nl)
+	return 0;
+      if (lj_char_isdigit(uchar(news[i])) &&
+	  news[i] != '0' && news[i] != '1')
+	return 0;
+      elen += lj_char_isdigit(uchar(news[i])) ? 2 : 1;
+    } else {
+      elen++;
+    }
+  }
+  *elenp = elen;
+  *has_escp = has_esc;
+  return 1;
+}
+
+static LJ_AINLINE char *gsub_pair_emit_esc(char *w, const char *news,
+					   size_t nl, const char *hit)
+{
+  size_t i;
+  for (i = 0; i < nl; i++) {
+    char c = news[i];
+    if (c != L_ESC) {
+      *w++ = c;
+    } else {
+      c = news[++i];
+      if (lj_char_isdigit(uchar(c))) {
+	*w++ = hit[0];
+	*w++ = hit[1];
+      } else {
+	*w++ = c;
+      }
+    }
+  }
+  return w;
+}
+
+static LJ_AINLINE char *gsub_pair_emit(char *w, const char *news, size_t nl,
+				       int has_esc, const char *hit)
+{
+  if (!has_esc)
+    return gsub_copystr(w, news, (MSize)nl);
+  return gsub_pair_emit_esc(w, news, nl, hit);
 }
 
 /* gsub() for a single character-class pattern: each match is one byte, so
@@ -3079,6 +3332,198 @@ static LJ_NOINLINE int string_gsub_class_str(lua_State *L, GCstr *s,
   }
 }
 
+static LJ_NOINLINE int string_gsub_core(lua_State *L);
+
+/* Lean gsub loop for two adjacent single-byte class items and string/number
+** replacements. Each match consumes two bytes and the replacement template
+** is validated once so the result is interned once without luaL_Buffer. */
+static LJ_NOINLINE int string_gsub_class_pair_str(lua_State *L, GCstr *s,
+						   PClassSlot *pc1,
+						   PClassSlot *pc2, int max_s,
+						   const char *news, size_t nl)
+{
+  const char *src = strdata(s);
+  const char *end = src + s->len;
+  const char *q = src;
+  const char *hit = bclass_pair_find(pc1, pc2, src, end);
+  const char *first = hit;
+  size_t elen;
+  int has_esc;
+  int n = 0;
+  char stackbuf[256];
+
+  if (LJ_UNLIKELY(hit == NULL))
+    return gsub_class_push(L, s, 0);
+
+  /* A lone %0/%1 replacement reproduces the two matched bytes unchanged. */
+  if (nl == 2 && news[0] == L_ESC &&
+      (news[1] == '0' || news[1] == '1')) {
+    for (;;) {
+      n++;
+      if (n >= max_s) break;
+      hit = bclass_pair_find(pc1, pc2, hit + 2, end);
+      if (hit == NULL) break;
+    }
+    return gsub_class_push(L, s, n);
+  }
+
+  if (LJ_UNLIKELY(!gsub_pair_parse(news, nl, &elen, &has_esc)))
+    return string_gsub_core(L);
+
+  {
+    size_t cntmax = s->len / 2;
+    uint64_t maxlen;
+    char *out, *w;
+    int rem;
+    if ((size_t)max_s < cntmax)
+      cntmax = (size_t)max_s;
+    maxlen = (uint64_t)s->len;
+    if (elen > 2)
+      maxlen += (uint64_t)cntmax * (uint64_t)(elen - 2);
+    if (LJ_LIKELY(maxlen <= sizeof(stackbuf))) {
+      /* Common short subject/short replacement: worst-case output fits the
+      ** stack buffer, so avoid the counting pass and write in one pass. */
+      w = stackbuf;
+      hit = first;
+      for (;;) {
+	if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+	w = gsub_pair_emit(w, news, nl, has_esc, hit);
+	n++;
+	q = hit + 2;
+	if (n >= max_s) break;
+	hit = bclass_pair_find(pc1, pc2, q, end);
+	if (hit == NULL) break;
+      }
+      if (q < end)
+	w = gsub_copystr(w, q, (MSize)(end - q));
+      return gsub_class_push(L, lj_str_new(L, stackbuf,
+					  (size_t)(w - stackbuf)), n);
+    }
+    for (;;) {
+      n++;
+      if (n >= max_s) break;
+      hit = bclass_pair_find(pc1, pc2, hit + 2, end);
+      if (hit == NULL) break;
+    }
+    {
+      uint64_t olen = (uint64_t)s->len + (uint64_t)n * (uint64_t)elen -
+		      (uint64_t)n * 2;
+      if (LJ_UNLIKELY(olen >= LJ_MAX_STR))
+	lj_err_msg(L, LJ_ERR_STROV);
+      out = olen <= sizeof(stackbuf) ? stackbuf :
+	    lj_buf_tmp(L, (MSize)olen);
+    }
+    w = out;
+    q = src;
+    hit = first;
+    for (rem = n; rem > 0; rem--) {
+      if (hit > q) w = gsub_copystr(w, q, (MSize)(hit - q));
+      w = gsub_pair_emit(w, news, nl, has_esc, hit);
+      q = hit + 2;
+      if (rem > 1)
+	hit = bclass_pair_find(pc1, pc2, q, end);
+    }
+    if (q < end)
+      w = gsub_copystr(w, q, (MSize)(end - q));
+    return gsub_class_push(L, lj_str_new(L, out, (size_t)(w - out)), n);
+  }
+}
+
+/* Dynamic replacement gsub for a two-byte class-pair pattern. */
+static LJ_NOINLINE int string_gsub_class_pair(lua_State *L, const char *src,
+					      size_t srcl, const char *p1,
+					      MSize len1, const char *p2,
+					      MSize len2, PClassSlot *pc1,
+					      uint32_t ptag1, PClassSlot *pc2,
+					      uint32_t ptag2, int max_s,
+					      GSubRepl repl)
+{
+  const char *e = src + srcl;
+  const char *s = src;
+  luaL_Buffer b;
+  int n = 0;
+  luaL_buffinit(L, &b);
+  while (n < max_s) {
+    const char *q;
+    if (LJ_UNLIKELY(pc1->tag != ptag1 || pc2->tag != ptag2)) {
+      /* Function/table replacements can run patterns that evict cached
+      ** descriptors; re-resolve both by pattern position before scanning. */
+      while (pc1->tag != ptag1 || pc2->tag != ptag2) {
+	if (pc1->tag != ptag1) {
+	  pc1 = bclass_lookup_leaf(L, p1, len1);
+	  ptag1 = pc1->tag;
+	}
+	if (pc2->tag != ptag2) {
+	  pc2 = bclass_lookup_leaf(L, p2, len2);
+	  ptag2 = pc2->tag;
+	}
+      }
+    }
+    q = bclass_pair_find(pc1, pc2, s, e);
+    if (q == NULL)
+      break;
+    if (q > s) {
+      luaL_addlstring(&b, s, (size_t)(q - s));
+      s = q;
+    }
+    n++;
+    add_pair_value(L, &b, s, repl);
+    s += 2;
+  }
+  luaL_addlstring(&b, s, (size_t)(e - s));
+  luaL_pushresult(&b);
+  lua_pushinteger(L, n);
+  return 2;
+}
+
+/* Fast entry for gsub() with a two-adjacent-class pattern and string
+** arguments. */
+static LJ_NOINLINE int string_gsub_class_pair_entry(lua_State *L, GCstr *s,
+						    APatSlot *ap)
+{
+  const char *src = strdata(s);
+  size_t srcl = s->len;
+  TValue *ro = L->base + 2;
+  TValue *mo = L->base + 3;
+  PClassSlot *pc1, *pc2;
+  int max_s;
+  GSubRepl repl;
+  if (LJ_UNLIKELY(ro >= L->top))
+    lj_err_arg(L, 3, LJ_ERR_NOSFT);
+  if (mo >= L->top || tvisnil(mo)) {
+    max_s = (int)(srcl + 1);
+  } else if (tvisint(mo)) {
+    max_s = intV(mo);
+  } else if (tvisnum(mo)) {
+    max_s = (int)(lua_Integer)lj_num2int_type(numV(mo), lua_Integer);
+  } else {
+    max_s = luaL_optint(L, 4, (int)(srcl + 1));
+  }
+  if (LJ_LIKELY(tvisstr(ro))) {
+    GCstr *rs = strV(ro);
+    repl.s = strdata(rs);
+    repl.l = rs->len;
+  } else if (tvisnumber(ro)) {
+    repl.s = lua_tolstring(L, 3, &repl.l);
+  } else if (tvisfunc(ro) || tvistab(ro)) {
+    repl.s = NULL;
+    repl.l = 0;
+  } else {
+    lj_err_arg(L, 3, LJ_ERR_NOSFT);
+    return 0;  /* unreachable */
+  }
+  if (max_s <= 0 || srcl < 2)
+    return gsub_class_push(L, s, 0);
+  pc1 = ap->pc1;
+  pc2 = ap->pc2;
+  if (repl.s != NULL)
+    return string_gsub_class_pair_str(L, s, pc1, pc2, max_s,
+				      repl.s, repl.l);
+  return string_gsub_class_pair(L, src, srcl, ap->p1, ap->len1,
+				ap->p2, ap->len2, pc1, ap->tag1,
+				pc2, ap->tag2, max_s, repl);
+}
+
 /* Fast entry for gsub() with a single character-class pattern and string
 ** arguments. Mirrors the argument handling of string_gsub_core(), then runs
 ** the class leaf directly without touching the normal core's hot path.
@@ -3194,9 +3639,16 @@ LJLIB_CF(string_gsub)
   if (LJ_LIKELY(o+1 < L->top && tvisstr(o) && tvisstr(o+1))) {
     GCstr *pstr = strV(o+1);
     const char *p = strdata(pstr);
-    if (lj_str_is_singleclass(pstr) &&
-	pstr->len <= LJ_PCLASS_MAXSRC)
-      return string_gsub_class_entry(L, strV(o), p, pstr->len);
+    {
+      int ck = lj_str_class_kind(pstr);
+      if (ck == 1 && pstr->len <= LJ_PCLASS_MAXSRC)
+	return string_gsub_class_entry(L, strV(o), p, pstr->len);
+      if (ck == 3) {
+	APatSlot *ap = apat_pair_slot(L, pstr);
+	if (LJ_LIKELY(ap != NULL))
+	  return string_gsub_class_pair_entry(L, strV(o), ap);
+      }
+    }
     if (strV(o)->len >= LJ_LIT_SRC_MIN) {
       if (*p != '^') {
 	ptrdiff_t n = pattern_lit_run(p);

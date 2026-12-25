@@ -37,10 +37,10 @@ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
 ** hash-algorithm test masks it off and every reassignment preserves it.
 ** Bits 2-3 cache the immutable lj_str_haspattern() result: KNOWN says the
 ** scan already ran, YES records that a pattern character was found.
-** Bits 4-6 cache whether the whole string is one single-class pattern item
-** (`%c' or `[...]') or that item followed by one `+': CLASS_KNOWN says the
-** parse already ran, CLASS_YES records the single-class leaf, and CLASS_PLUS
-** records the quantified greedy-run leaf. Both leaves have no captures,
+** Bits 4-6 cache the whole-string class pattern shape: CLASS_KNOWN says the
+** parse already ran; YES selects the single-class leaf, PLUS the quantified
+** greedy-run leaf, and YES|PLUS together identify two adjacent unquantified
+** single-byte class items (the class-pair leaf). All leaves have no captures,
 ** anchors or tail.
 */
 #define STR_ARENA		0x80
@@ -62,15 +62,18 @@ static LJ_AINLINE int lj_str_haspattern(GCstr *s)
   return lj_str_haspattern_slow(s);
 }
 
-/* Classify a string as a whole single-class pattern item: 0 = not one,
-** 1 = exactly one class item, 2 = one class item followed by `+'. The
-** result is immutable for an interned string, so it is cached in hashalg.
+/* Classify a whole-string class pattern: 0 = not one, 1 = exactly one class
+** item, 2 = one class item followed by `+', 3 = two adjacent unquantified
+** cacheable class items. The result is immutable for an interned string, so
+** it is cached in hashalg.
 */
 static LJ_AINLINE int lj_str_class_kind(GCstr *s)
 {
   uint8_t alg = s->hashalg;
-  if (LJ_LIKELY(alg & STR_CLASS_KNOWN))
-    return (alg & STR_CLASS_YES) ? 1 : (alg & STR_CLASS_PLUS) ? 2 : 0;
+  if (LJ_LIKELY(alg & STR_CLASS_KNOWN)) {
+    int yes = alg & STR_CLASS_YES, plus = alg & STR_CLASS_PLUS;
+    return yes ? (plus ? 3 : 1) : (plus ? 2 : 0);
+  }
   return lj_str_class_kind_slow(s);
 }
 

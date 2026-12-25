@@ -100,49 +100,67 @@ int lj_str_haspattern_slow(GCstr *s)
   return 0;  /* No pattern matching chars found. */
 }
 
+/* Parse one cacheable class item (`%class' or `[class]') at p, returning the
+** item end or NULL for a non-class / malformed / special item. Never raises;
+** the normal matcher reports syntax errors unchanged.
+*/
+static LJ_AINLINE const char *str_class_item_end(const char *p,
+						 const char *pe)
+{
+  if (p >= pe)
+    return NULL;
+  if (*p == '%') {
+    int c;
+    if (p + 1 >= pe)
+      return NULL;
+    c = (unsigned char)p[1];
+    if (c == '\0' || c == 'b' || c == 'f' || (c >= '0' && c <= '9'))
+      return NULL;
+    return p + 2;
+  } else if (*p == '[') {
+    const char *q = p + 1;
+    if (q < pe && *q == '^') q++;
+    for (;;) {
+      if (q >= pe || *q == '\0')
+	return NULL;
+      if (*q++ == '%' && q < pe && *q != '\0')
+	q++;  /* Skip escaped class byte. */
+      if (q >= pe || *q == ']')
+	break;
+    }
+    return (q < pe && *q == ']') ? q + 1 : NULL;
+  }
+  return NULL;
+}
+
 /* Cold path: parse the whole pattern once and cache whether it is exactly
 ** one class item (`%class' or `[class]'), optionally followed by one `+',
-** with no capture, anchor or tail. Malformed forms are rejected here without
-** raising; the normal matcher reports their syntax errors unchanged.
+** or two adjacent unquantified cacheable class items, with no capture,
+** anchor or tail. Malformed forms are rejected here without raising; the
+** normal matcher reports their syntax errors unchanged.
 */
 int lj_str_class_kind_slow(GCstr *s)
 {
   const char *p = strdata(s), *pe = p + s->len;
-  const char *q = NULL;
+  const char *q = str_class_item_end(p, pe);
   int kind = 0;
-  if (s->len >= 2) {
-    if (*p == '%') {
-      int c = (unsigned char)p[1];
-      if (c != '\0' && c != 'b' && c != 'f' && (c < '0' || c > '9'))
-	q = p + 2;
-    } else if (*p == '[') {
-      q = p + 1;
-      if (*q == '^') q++;
-      for (;;) {
-	if (q >= pe || *q == '\0') {
-	  q = NULL;
-	  break;
-	}
-	if (*q++ == '%' && q < pe && *q != '\0')
-	  q++;  /* Skip escaped class byte. */
-	if (q >= pe || *q == ']')
-	  break;
-      }
-      if (q != NULL)
-	q = (q < pe && *q == ']') ? q + 1 : NULL;
-    }
-    if (q != NULL) {
-      if (q == pe)
-	kind = 1;
-      else if (q + 1 == pe && *q == '+')
-	kind = 2;
+  if (q != NULL) {
+    if (q == pe)
+      kind = 1;
+    else if (q + 1 == pe && *q == '+')
+      kind = 2;
+    else if (*q == '%' || *q == '[') {
+      const char *q2 = str_class_item_end(q, pe);
+      if (q2 == pe && (MSize)(q - p) <= LJ_PCLASS_MAXSRC &&
+	  (MSize)(q2 - q) <= LJ_PCLASS_MAXSRC)
+	kind = 3;
     }
   }
   s->hashalg = (uint8_t)((s->hashalg &
 			 (uint8_t)~(STR_CLASS_YES|STR_CLASS_PLUS)) |
 			 STR_CLASS_KNOWN |
-			 (kind == 1 ? STR_CLASS_YES : 0) |
-			 (kind == 2 ? STR_CLASS_PLUS : 0));
+			 ((kind == 1 || kind == 3) ? STR_CLASS_YES : 0) |
+			 ((kind == 2 || kind == 3) ? STR_CLASS_PLUS : 0));
   return kind;
 }
 
