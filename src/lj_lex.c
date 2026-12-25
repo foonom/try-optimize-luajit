@@ -342,6 +342,67 @@ static int lex_linedir(LexState *ls)
 
 /* -- Main lexical scanner ------------------------------------------------ */
 
+/* Classify an identifier slice as a reserved word. Zero if not reserved. */
+static LJ_AINLINE LexToken lex_keyword(const char *s, size_t len)
+{
+  switch (len) {
+  case 2:
+    if (s[0] == 'd' && s[1] == 'o') return TK_do;
+    if (s[0] == 'i' && s[1] == 'f') return TK_if;
+    if (s[0] == 'i' && s[1] == 'n') return TK_in;
+    if (s[0] == 'o' && s[1] == 'r') return TK_or;
+    break;
+  case 3:
+    if (s[0] == 'a' && s[1] == 'n' && s[2] == 'd') return TK_and;
+    if (s[0] == 'e' && s[1] == 'n' && s[2] == 'd') return TK_end;
+    if (s[0] == 'f' && s[1] == 'o' && s[2] == 'r') return TK_for;
+    if (s[0] == 'n' && s[1] == 'i' && s[2] == 'l') return TK_nil;
+    if (s[0] == 'n' && s[1] == 'o' && s[2] == 't') return TK_not;
+    break;
+  case 4:
+    if (s[0] == 'e' && s[1] == 'l' && s[2] == 's' && s[3] == 'e')
+      return TK_else;
+    if (s[0] == 'g' && s[1] == 'o' && s[2] == 't' && s[3] == 'o')
+      return TK_goto;
+    if (s[0] == 't' && s[1] == 'h' && s[2] == 'e' && s[3] == 'n')
+      return TK_then;
+    if (s[0] == 't' && s[1] == 'r' && s[2] == 'u' && s[3] == 'e')
+      return TK_true;
+    break;
+  case 5:
+    if (s[0] == 'b' && s[1] == 'r' && s[2] == 'e' && s[3] == 'a' &&
+	s[4] == 'k') return TK_break;
+    if (s[0] == 'c' && s[1] == 'o' && s[2] == 'n' && s[3] == 's' &&
+	s[4] == 't') return TK_const;
+    if (s[0] == 'f' && s[1] == 'a' && s[2] == 'l' && s[3] == 's' &&
+	s[4] == 'e') return TK_false;
+    if (s[0] == 'l' && s[1] == 'o' && s[2] == 'c' && s[3] == 'a' &&
+	s[4] == 'l') return TK_local;
+    if (s[0] == 'u' && s[1] == 'n' && s[2] == 't' && s[3] == 'i' &&
+	s[4] == 'l') return TK_until;
+    if (s[0] == 'w' && s[1] == 'h' && s[2] == 'i' && s[3] == 'l' &&
+	s[4] == 'e') return TK_while;
+    break;
+  case 6:
+    if (s[0] == 'e' && s[1] == 'l' && s[2] == 's' && s[3] == 'e' &&
+	s[4] == 'i' && s[5] == 'f') return TK_elseif;
+    if (s[0] == 'r' && s[1] == 'e' && s[2] == 'p' && s[3] == 'e' &&
+	s[4] == 'a' && s[5] == 't') return TK_repeat;
+    if (s[0] == 'r' && s[1] == 'e' && s[2] == 't' && s[3] == 'u' &&
+	s[4] == 'r' && s[5] == 'n') return TK_return;
+    break;
+  case 8:
+    if (s[0] == 'c' && s[1] == 'o' && s[2] == 'n' && s[3] == 't' &&
+	s[4] == 'i' && s[5] == 'n' && s[6] == 'u' && s[7] == 'e')
+      return TK_continue;
+    if (s[0] == 'f' && s[1] == 'u' && s[2] == 'n' && s[3] == 'c' &&
+	s[4] == 't' && s[5] == 'i' && s[6] == 'o' && s[7] == 'n')
+      return TK_function;
+    break;
+  }
+  return 0;
+}
+
 /* Get next lexical token. */
 static LexToken lex_scan(LexState *ls, TValue *tv)
 {
@@ -354,14 +415,36 @@ static LexToken lex_scan(LexState *ls, TValue *tv)
 	return TK_number;
       }
       /* Identifier or reserved word. */
-      do {
-	lex_savenext(ls);
-      } while (lj_char_isident(ls->c));
-      s = lj_parse_keepstr(ls, ls->sb.b, sbuflen(&ls->sb));
-      setstrV(ls->L, tv, s);
-      if (s->reserved > 0)  /* Reserved word? */
-	return TK_OFS + s->reserved;
-      return TK_name;
+      {
+	const char *str, *p = ls->p, *pe = ls->pe;
+	size_t len;
+	LexToken kw;
+	while (p < pe && lj_char_isident((uint8_t)*p)) p++;
+	if (LJ_LIKELY(p < pe)) {  /* Whole identifier in the current buffer? */
+	  str = ls->p - 1;
+	  len = (size_t)(p - str);
+	  ls->c = (LexChar)(uint8_t)*p;
+	  ls->p = p + 1;
+	} else {
+	  do {
+	    lex_savenext(ls);
+	  } while (lj_char_isident(ls->c));
+	  str = ls->sb.b;
+	  len = sbuflen(&ls->sb);
+	}
+	kw = lex_keyword(str, len);
+	if (kw) {
+	  /* Soft keywords may be used as names and need the string value. */
+	  if (kw == TK_const || kw == TK_continue || kw == TK_goto) {
+	    s = lj_parse_keepstr(ls, str, len);
+	    setstrV(ls->L, tv, s);
+	  }
+	  return kw;
+	}
+	s = lj_parse_keepstr(ls, str, len);
+	setstrV(ls->L, tv, s);
+	return TK_name;
+      }
     }
     switch (ls->c) {
     case '\n':
@@ -587,7 +670,9 @@ void lj_lex_error(LexState *ls, LexToken tok, ErrMsg em, ...)
   va_list argp;
   if (tok == 0) {
     tokstr = NULL;
-  } else if (tok == TK_name || tok == TK_string || tok == TK_number) {
+  } else if (tok == TK_name) {
+    tokstr = strdata(strV(&ls->tokval));
+  } else if (tok == TK_string || tok == TK_number) {
     lex_save(ls, '\0');
     tokstr = ls->sb.b;
   } else {
