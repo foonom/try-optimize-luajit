@@ -486,6 +486,7 @@ static LJ_AINLINE void gc_ppfx_clear(global_State *g)
   for (i = 0; i < LJ_PPFX_N; i++) g->ppfx[i].pat = NULL;
   for (i = 0; i < LJ_APAT_N; i++) g->apat[i].pat = NULL;
   for (i = 0; i < LJ_GPAT_N; i++) g->gpat[i].pat = NULL;
+  for (i = 0; i < LJ_GCAP_N; i++) g->gcap[i].pat = NULL;
   for (i = 0; i < LJ_PCLASS_N; i++) g->pclass_alias[i].p = NULL;
 }
 

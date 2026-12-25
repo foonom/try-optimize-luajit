@@ -864,6 +864,7 @@ static TRef rec_call_specialize(jit_State *J, GCfunc *fn, TRef tr)
     case FF_string_gmatch_aux:
     case FF_string_gmatch_class_aux:
     case FF_string_gmatch_class_pair_aux:
+    case FF_string_gmatch_capture_aux:
       /* NYI: io_file_iter doesn't have an ffid, yet. */
       {  /* Specialize to the ffid. */
 	TRef trid = emitir(IRT(IR_FLOAD, IRT_U8), tr, IRFL_FUNC_FFID);

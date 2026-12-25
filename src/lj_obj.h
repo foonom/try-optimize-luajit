@@ -764,6 +764,40 @@ typedef struct GPatSlot {
   uint32_t ptag;	/* PClassSlot install tag at resolution. */
 } GPatSlot;
 
+/* Cache of parsed simple class-run capture patterns for the gmatch capture
+** leaf: literal run, up to two `(class-run)' captures separated and followed
+** by literal runs. Keyed by the interned pattern string object and cleared at
+** the start of the GC string sweep before any string can be recycled. Each
+** class descriptor is cached with its install tag and revalidated on every
+** yield, so callbacks or other patterns cannot leave a stale accept map.
+*/
+#define LJ_GCAP_BITS		4
+#define LJ_GCAP_N		(1 << LJ_GCAP_BITS)
+#define LJ_GCAP_MASK		(LJ_GCAP_N - 1)
+#define lj_gcap_hash(pat)	lj_ppfx_hash(pat)
+
+typedef struct GCapItem {
+  PClassSlot *pc;	/* Compiled class descriptor. */
+  const char *p;	/* Class item source bytes inside the pattern. */
+  uint32_t tag;		/* PClassSlot install tag at resolution. */
+  uint16_t len;		/* Class item source length. */
+  uint8_t q;		/* Quantifier: 0, '?', '*' or '+'. */
+} GCapItem;
+
+typedef struct GCapTrace {
+  GCapItem item[2];	/* One or two class items in the capture. */
+  uint8_t nitem;	/* Number of class items (1 or 2). */
+} GCapTrace;
+
+typedef struct GCapSlot {
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  const char *lit[3];	/* Literal runs before/between/after captures. */
+  uint32_t litlen[3];	/* Literal run lengths. */
+  GCapTrace cap[2];	/* Parsed captures. */
+  uint8_t ncap;		/* Number of captures (0..2). */
+  uint8_t kind;		/* 0: unsupported, 1: simple capture pattern. */
+} GCapSlot;
+
 /* Global state, shared by all threads of a Lua universe. */
 /* Per-size-class short-string free list and bump chunk pointers. Keeping the
 ** three pointers adjacent lets the allocator address one class with a single
@@ -816,6 +850,7 @@ typedef struct global_State {
   PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
   APatSlot apat[LJ_APAT_N];  /* Parsed anchored pattern leaves. */
   GPatSlot gpat[LJ_GPAT_N];  /* gmatch single-class descriptor cache. */
+  GCapSlot gcap[LJ_GCAP_N];  /* gmatch simple class-capture cache. */
   StrHitSlot strhit[LJ_STRHIT_N];  /* Packed intern hit cache. */
 } global_State;
 

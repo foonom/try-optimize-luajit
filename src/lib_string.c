@@ -432,6 +432,7 @@ static LJ_NOINLINE uint32_t pclass_gen_wrap(global_State *g)
   for (k = 0; k < LJ_PPFX_N; k++) g->ppfx[k].pat = NULL;
   for (k = 0; k < LJ_APAT_N; k++) g->apat[k].pat = NULL;
   for (k = 0; k < LJ_GPAT_N; k++) g->gpat[k].pat = NULL;
+  for (k = 0; k < LJ_GCAP_N; k++) g->gcap[k].pat = NULL;
   g->pclass_gen = 1;
   return 1;
 }
@@ -2578,6 +2579,298 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_class_pair_aux)
   return 1;
 }
 
+
+/* Parse a literal run of a simple capture pattern. Returns 0 when the next
+** pattern item is special or a literal is quantified (the general matcher
+** handles those, including syntax errors). */
+static int gcap_lit_run(const char **pp, const char *pe,
+                        const char **lp, uint32_t *lenp)
+{
+  const char *p = *pp, *q = p;
+  while (q < pe) {
+    uint8_t b = (uint8_t)*q;
+    if (!(str_lit_bits[b] & 1))
+      break;
+    if (q + 1 < pe && (str_lit_bits[(uint8_t)q[1]] & 2))
+      return 0;
+    q++;
+  }
+  *lp = p;
+  *lenp = (uint32_t)(q - p);
+  *pp = q;
+  return 1;
+}
+
+/* Parse and resolve a simple class-run capture pattern:
+**   literal-run? (class-item[?*+]? class-item[?*+]?)? ...
+** up to two captures separated and followed by literal runs. A variable run
+** followed by a literal must be disjoint from that literal's first byte, so
+** greedy matching is deterministic and needs no backtracking. Malformed,
+** special, non-greedy and ambiguous shapes are cached as unsupported. */
+static LJ_NOINLINE void gcap_load(lua_State *L, GCstr *pat, GCapSlot *cs)
+{
+  GCapSlot tmp;
+  const char *p = strdata(pat), *pe = p + pat->len;
+  memset(&tmp, 0, sizeof(tmp));
+  tmp.pat = pat;
+  if (!gcap_lit_run(&p, pe, &tmp.lit[0], &tmp.litlen[0]))
+    goto done;
+  while (p < pe && *p == '(') {
+    GCapTrace *ct;
+    if (tmp.ncap >= 2)
+      goto done;
+    if (tmp.ncap == 1 && tmp.litlen[1] == 0)
+      goto done;
+    ct = &tmp.cap[tmp.ncap];
+    p++;  /* Skip '(' */
+    ct->nitem = 0;
+    while (p < pe && *p != ')') {
+      const char *e;
+      MSize len;
+      GCapItem *it;
+      if (ct->nitem >= 2)
+        goto done;
+      if (!apat_item(p, pe, &e, &len))
+        goto done;
+      it = &ct->item[ct->nitem];
+      it->p = p;
+      it->len = (uint16_t)len;
+      it->q = 0;
+      it->pc = NULL;
+      it->tag = 0;
+      p = e;
+      if (p < pe && (*p == '?' || *p == '*' || *p == '+')) {
+        it->q = (uint8_t)*p++;
+      } else if (p < pe && *p == '-') {
+        goto done;  /* Non-greedy repeat: use the general matcher. */
+      }
+      ct->nitem++;
+    }
+    if (ct->nitem == 0 || p >= pe || *p != ')')
+      goto done;
+    p++;
+    if (ct->nitem == 2 && ct->item[0].q != 0)
+      goto done;  /* Ambiguous adjacent variable items. */
+    tmp.ncap++;
+    if (!gcap_lit_run(&p, pe, &tmp.lit[tmp.ncap], &tmp.litlen[tmp.ncap]))
+      goto done;
+  }
+  if (p != pe || tmp.ncap == 0)
+    goto done;
+  if (tmp.litlen[0] == 0) {
+    GCapTrace *c0 = &tmp.cap[0];
+    if (c0->nitem == 1 &&
+        (c0->item[0].q == '*' || c0->item[0].q == '?'))
+      goto done;  /* Empty-capable start cannot use the class find scan. */
+  }
+  {
+    int ci, j;
+    for (ci = 0; ci < (int)tmp.ncap; ci++) {
+      GCapTrace *ct = &tmp.cap[ci];
+      for (j = 0; j < (int)ct->nitem; j++) {
+        GCapItem *it = &ct->item[j];
+        PClassSlot *pc = bclass_lookup_leaf(L, it->p, it->len);
+        if (LJ_UNLIKELY(pc == NULL))
+          goto done;
+        it->pc = pc;
+        it->tag = pc->tag;
+      }
+      {
+        GCapItem *last = &ct->item[ct->nitem-1];
+        uint32_t ll = tmp.litlen[ci+1];
+        if (ll > 0 && (last->q == '?' || last->q == '*' || last->q == '+') &&
+            bclass_ismatch(last->pc, (uint8_t)tmp.lit[ci+1][0]))
+          goto done;
+      }
+    }
+  }
+  tmp.kind = 1;
+done:
+  *cs = tmp;
+}
+
+static LJ_AINLINE GCapSlot *gcap_slot(lua_State *L, GCstr *pat)
+{
+  global_State *g = G(L);
+  GCapSlot *cs = &g->gcap[lj_gcap_hash(pat) & LJ_GCAP_MASK];
+  if (LJ_UNLIKELY(cs->pat != pat))
+    gcap_load(L, pat, cs);
+  return cs;
+}
+
+/* Find a literal run in the rest of the subject for the capture leaf. */
+static LJ_AINLINE const char *gcap_find_lit(const char *lit, uint32_t ll,
+                                            const char *s, const char *end)
+{
+  if (LJ_UNLIKELY((size_t)(end - s) < (size_t)ll))
+    return NULL;
+  if (ll == 1)
+    return (const char *)memchr(s, (uint8_t)lit[0], (size_t)(end - s));
+  for (;;) {
+    const char *found = (const char *)memchr(s, (uint8_t)lit[0],
+                                             (size_t)(end - s));
+    if (found == NULL || (size_t)(end - found) < (size_t)ll)
+      return NULL;
+    if (memcmp(found + 1, lit + 1, (size_t)(ll - 1)) == 0)
+      return found;
+    s = found + 1;
+  }
+}
+
+/* Lean iterator leaf for simple class-run capture patterns: one or two
+** `(class-run)' captures with literal runs before, between and after. The
+** cached descriptors are tag-validated on every yield and re-resolved when a
+** callback or another pattern evicts a class slot; unsupported shapes and
+** any late parse miss fall back to string_gmatch_aux(). */
+LJLIB_NOREG LJLIB_CF(string_gmatch_capture_aux)
+{
+  GCstr *pat = strV(lj_lib_upvalue(L, 2));
+  GCstr *str = strV(lj_lib_upvalue(L, 1));
+  TValue *tvpos = lj_lib_upvalue(L, 3);
+  const char *src = strdata(str);
+  const char *end = src + str->len;
+  const char *s = src + tvpos->u32.lo;
+  GCapSlot *cs = gcap_slot(L, pat);
+  const char *q;
+  if (LJ_UNLIKELY(cs->kind == 0))
+    return lj_cf_string_gmatch_aux(L);
+  for (;;) {  /* Revalidate until all descriptors are valid at once. */
+    int ci, j, changed = 0;
+    for (ci = 0; ci < (int)cs->ncap; ci++) {
+      GCapTrace *ct = &cs->cap[ci];
+      for (j = 0; j < (int)ct->nitem; j++) {
+        GCapItem *it = &ct->item[j];
+        if (LJ_UNLIKELY(it->pc->tag != it->tag)) {
+          PClassSlot *pc = bclass_lookup_leaf(L, it->p, it->len);
+          it->pc = pc;
+          it->tag = pc->tag;
+          changed = 1;
+        }
+      }
+    }
+    if (!changed)
+      break;
+  }
+  for (;;) {
+    const char *cur, *capstart[2], *capend[2];
+    int ci, initial = 0;
+    if (cs->litlen[0] > 0) {
+      q = gcap_find_lit(cs->lit[0], cs->litlen[0], s, end);
+      if (q == NULL)
+        return 0;
+      cur = q + cs->litlen[0];
+    } else {
+      GCapTrace *c0 = &cs->cap[0];
+      q = bclass_scan_find(c0->item[0].pc, s, end);
+      if (q == NULL)
+        return 0;
+      cur = q;
+      initial = 1;
+    }
+    for (ci = 0; ci < (int)cs->ncap; ci++) {
+      GCapTrace *ct = &cs->cap[ci];
+      const char *cstart = cur;
+      GCapItem *it;
+      uint8_t qv;
+      if (initial && ci == 0) {
+        initial = 0;
+        if (ct->nitem == 2) {
+          cur++;  /* First item matched by the candidate scan. */
+          it = &ct->item[1];
+          qv = it->q;
+          if (qv == '*') {
+            cur += bclass_scan_run(it->pc, cur, end);
+          } else if (qv == '+') {
+            if (LJ_UNLIKELY(cur >= end ||
+                            !bclass_ismatch(it->pc, (uint8_t)*cur)))
+              goto fail;
+            cur++;
+            cur += bclass_scan_run(it->pc, cur, end);
+          } else if (qv == '?') {
+            if (cur < end && bclass_ismatch(it->pc, (uint8_t)*cur))
+              cur++;
+          } else {
+            if (LJ_UNLIKELY(cur >= end ||
+                            !bclass_ismatch(it->pc, (uint8_t)*cur)))
+              goto fail;
+            cur++;
+          }
+          goto cap_done;
+        }
+        it = &ct->item[0];
+        if (it->q == '+') {
+          cur++;
+          cur += bclass_scan_run(it->pc, cur, end);
+        } else {
+          cur++;
+        }
+        goto cap_done;
+      }
+      if (ct->nitem == 2) {
+        it = &ct->item[0];
+        if (LJ_UNLIKELY(cur >= end || !bclass_ismatch(it->pc, (uint8_t)*cur)))
+          goto fail;
+        cur++;
+        it = &ct->item[1];
+      } else {
+        it = &ct->item[0];
+      }
+      qv = it->q;
+      if (qv == '*') {
+        cur += bclass_scan_run(it->pc, cur, end);
+      } else if (qv == '+') {
+        if (LJ_UNLIKELY(cur >= end || !bclass_ismatch(it->pc, (uint8_t)*cur)))
+          goto fail;
+        cur++;
+        cur += bclass_scan_run(it->pc, cur, end);
+      } else if (qv == '?') {
+        if (cur < end && bclass_ismatch(it->pc, (uint8_t)*cur))
+          cur++;
+      } else {
+        if (LJ_UNLIKELY(cur >= end || !bclass_ismatch(it->pc, (uint8_t)*cur)))
+          goto fail;
+        cur++;
+      }
+    cap_done:
+      capstart[ci] = cstart;
+      capend[ci] = cur;
+      {
+        uint32_t ll = cs->litlen[ci+1];
+        if (ll > 0) {
+          if (LJ_UNLIKELY((size_t)(end - cur) < ll ||
+                          memcmp(cur, cs->lit[ci+1], ll) != 0))
+            goto fail;
+          cur += ll;
+        }
+      }
+    }
+    {
+      int ncap = (int)cs->ncap;
+      uint32_t pos = (uint32_t)(cur - src);
+      int i;
+      if (cur == q)
+        pos++;  /* Ensure progress for empty matches. */
+      tvpos->u32.lo = pos;
+      if (LJ_UNLIKELY(ncap > LUAI_MAXCSTACK ||
+          (L->top - L->base + ncap) > LUAI_MAXCSTACK ||
+          (mref(L->maxstack, TValue) - L->top) <= ncap))
+        luaL_checkstack(L, ncap, "too many captures");
+      lj_gc_check(L);
+      for (i = 0; i < ncap; i++) {
+        GCstr *cstr = lj_str_new(L, capstart[i],
+                                 (size_t)(capend[i] - capstart[i]));
+        setstrV(L, L->top, cstr);
+        L->top++;
+      }
+      return ncap;
+    }
+  fail:
+    s = q + 1;
+    if (s > end)
+      return 0;
+  }
+}
+
 LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
 {
   GCstr *pat = strV(lj_lib_upvalue(L, 2));
@@ -2625,6 +2918,9 @@ LJLIB_CF(string_gmatch)
     else if (ck == 3)
       lj_lib_pushcc(L, lj_cf_string_gmatch_class_pair_aux,
 		    FF_string_gmatch_class_pair_aux, 3);
+    else if (gcap_slot(L, p)->kind != 0)
+      lj_lib_pushcc(L, lj_cf_string_gmatch_capture_aux,
+		    FF_string_gmatch_capture_aux, 3);
     else
       lj_lib_pushcc(L, lj_cf_string_gmatch_aux, FF_string_gmatch_aux, 3);
   }
