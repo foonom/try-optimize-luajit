@@ -2717,24 +2717,13 @@ static LJ_AINLINE const char *gcap_find_lit(const char *lit, uint32_t ll,
   }
 }
 
-/* Lean iterator leaf for simple class-run capture patterns: one or two
-** `(class-run)' captures with literal runs before, between and after. The
-** cached descriptors are tag-validated on every yield and re-resolved when a
-** callback or another pattern evicts a class slot; unsupported shapes and
-** any late parse miss fall back to string_gmatch_aux(). */
-LJLIB_NOREG LJLIB_CF(string_gmatch_capture_aux)
+/* Revalidate every cached class descriptor on the capture cache entry.
+** A callback or another pattern can evict a descriptor; resolving by the
+** item's own pattern position keeps the cached source bytes and install tags
+** consistent even when several items share a slot. */
+static LJ_AINLINE void gcap_revalidate(lua_State *L, GCapSlot *cs)
 {
-  GCstr *pat = strV(lj_lib_upvalue(L, 2));
-  GCstr *str = strV(lj_lib_upvalue(L, 1));
-  TValue *tvpos = lj_lib_upvalue(L, 3);
-  const char *src = strdata(str);
-  const char *end = src + str->len;
-  const char *s = src + tvpos->u32.lo;
-  GCapSlot *cs = gcap_slot(L, pat);
-  const char *q;
-  if (LJ_UNLIKELY(cs->kind == 0))
-    return lj_cf_string_gmatch_aux(L);
-  for (;;) {  /* Revalidate until all descriptors are valid at once. */
+  for (;;) {
     int ci, j, changed = 0;
     for (ci = 0; ci < (int)cs->ncap; ci++) {
       GCapTrace *ct = &cs->cap[ci];
@@ -2749,21 +2738,33 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_capture_aux)
       }
     }
     if (!changed)
-      break;
+      return;
   }
+}
+
+/* Scan the next simple capture match at or after s. Returns its start and
+** fills the capture bounds and match end; NULL when no further match exists.
+** Literal runs use memchr() and class runs use the compiled accept map. */
+static LJ_AINLINE const char *gcap_find_match(GCapSlot *cs, const char *s,
+                                              const char *end,
+                                              const char *capstart[2],
+                                              const char *capend[2],
+                                              const char **endp)
+{
+  const char *q;
   for (;;) {
-    const char *cur, *capstart[2], *capend[2];
+    const char *cur;
     int ci, initial = 0;
     if (cs->litlen[0] > 0) {
       q = gcap_find_lit(cs->lit[0], cs->litlen[0], s, end);
       if (q == NULL)
-        return 0;
+        return NULL;
       cur = q + cs->litlen[0];
     } else {
       GCapTrace *c0 = &cs->cap[0];
       q = bclass_scan_find(c0->item[0].pc, s, end);
       if (q == NULL)
-        return 0;
+        return NULL;
       cur = q;
       initial = 1;
     }
@@ -2837,37 +2838,66 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_capture_aux)
       {
         uint32_t ll = cs->litlen[ci+1];
         if (ll > 0) {
-          if (LJ_UNLIKELY((size_t)(end - cur) < ll ||
-                          memcmp(cur, cs->lit[ci+1], ll) != 0))
+          if (LJ_LIKELY(ll == 1)) {
+            if (LJ_UNLIKELY(cur >= end || *cur != cs->lit[ci+1][0]))
+              goto fail;
+          } else if (LJ_UNLIKELY((size_t)(end - cur) < ll ||
+                                 memcmp(cur, cs->lit[ci+1], ll) != 0)) {
             goto fail;
+          }
           cur += ll;
         }
       }
     }
-    {
-      int ncap = (int)cs->ncap;
-      uint32_t pos = (uint32_t)(cur - src);
-      int i;
-      if (cur == q)
-        pos++;  /* Ensure progress for empty matches. */
-      tvpos->u32.lo = pos;
-      if (LJ_UNLIKELY(ncap > LUAI_MAXCSTACK ||
-          (L->top - L->base + ncap) > LUAI_MAXCSTACK ||
-          (mref(L->maxstack, TValue) - L->top) <= ncap))
-        luaL_checkstack(L, ncap, "too many captures");
-      lj_gc_check(L);
-      for (i = 0; i < ncap; i++) {
-        GCstr *cstr = lj_str_new(L, capstart[i],
-                                 (size_t)(capend[i] - capstart[i]));
-        setstrV(L, L->top, cstr);
-        L->top++;
-      }
-      return ncap;
-    }
+    *endp = cur;
+    return q;
   fail:
     s = q + 1;
     if (s > end)
-      return 0;
+      return NULL;
+  }
+}
+
+/* Lean iterator leaf for simple class-run capture patterns: one or two
+** `(class-run)' captures with literal runs before, between and after. The
+** cached descriptors are tag-validated on every yield and re-resolved when a
+** callback or another pattern evicts a class slot; unsupported shapes and
+** any late parse miss fall back to string_gmatch_aux(). */
+LJLIB_NOREG LJLIB_CF(string_gmatch_capture_aux)
+{
+  GCstr *pat = strV(lj_lib_upvalue(L, 2));
+  GCstr *str = strV(lj_lib_upvalue(L, 1));
+  TValue *tvpos = lj_lib_upvalue(L, 3);
+  const char *src = strdata(str);
+  const char *end = src + str->len;
+  const char *s = src + tvpos->u32.lo;
+  GCapSlot *cs = gcap_slot(L, pat);
+  const char *capstart[2], *capend[2], *q, *cur;
+  if (LJ_UNLIKELY(cs->kind == 0))
+    return lj_cf_string_gmatch_aux(L);
+  gcap_revalidate(L, cs);
+  q = gcap_find_match(cs, s, end, capstart, capend, &cur);
+  if (q == NULL)
+    return 0;
+  {
+    int ncap = (int)cs->ncap;
+    uint32_t pos = (uint32_t)(cur - src);
+    int i;
+    if (cur == q)
+      pos++;  /* Ensure progress for empty matches. */
+    tvpos->u32.lo = pos;
+    if (LJ_UNLIKELY(ncap > LUAI_MAXCSTACK ||
+        (L->top - L->base + ncap) > LUAI_MAXCSTACK ||
+        (mref(L->maxstack, TValue) - L->top) <= ncap))
+      luaL_checkstack(L, ncap, "too many captures");
+    lj_gc_check(L);
+    for (i = 0; i < ncap; i++) {
+      GCstr *cstr = lj_str_new(L, capstart[i],
+                               (size_t)(capend[i] - capstart[i]));
+      setstrV(L, L->top, cstr);
+      L->top++;
+    }
+    return ncap;
   }
 }
 
@@ -3820,6 +3850,81 @@ static LJ_NOINLINE int string_gsub_class_pair_entry(lua_State *L, GCstr *s,
 				pc2, ap->tag2, max_s, repl);
 }
 
+/* Fast entry for gsub() with a simple class-run capture pattern and a
+** string/number replacement. The compiled class-run capture cache resolves
+** the match bounds and literal tails without entering match(); descriptors
+** are revalidated on every match so GC finalizers or callbacks cannot leave a
+** stale accept map. Patterns that do not fit the cache use string_gsub_core().
+*/
+static LJ_NOINLINE int string_gsub_capture_entry(lua_State *L, GCstr *s,
+						 GCstr *pat)
+{
+  const char *src = strdata(s);
+  size_t srcl = s->len;
+  const char *end = src + srcl;
+  const char *cur = src;
+  TValue *ro = L->base + 2;
+  TValue *mo = L->base + 3;
+  int max_s, n = 0, i;
+  GSubRepl repl;
+  MatchState ms;
+  luaL_Buffer b;
+  const char *capstart[2], *capend[2], *q, *e;
+  GCapSlot *cs;
+  if (mo >= L->top || tvisnil(mo)) {
+    max_s = (int)(srcl + 1);
+  } else if (tvisint(mo)) {
+    max_s = intV(mo);
+  } else if (tvisnum(mo)) {
+    max_s = (int)(lua_Integer)lj_num2int_type(numV(mo), lua_Integer);
+  } else {
+    max_s = luaL_optint(L, 4, (int)(srcl + 1));
+  }
+  if (tvisstr(ro)) {
+    GCstr *rs = strV(ro);
+    repl.s = strdata(rs);
+    repl.l = rs->len;
+  } else {
+    repl.s = lua_tolstring(L, 3, &repl.l);
+  }
+  if (max_s <= 0 || srcl == 0)
+    return gsub_class_push(L, s, 0);
+  ms.L = L;
+  ms.pc_memo = NULL;
+  ms.p_memo = NULL;
+  ms.pending = -1;
+  ms.src_init = src;
+  ms.src_end = end;
+  luaL_buffinit(L, &b);
+  for (;;) {
+    /* Reacquire after argument coercion or buffer growth: a GC sweep can
+    ** clear the cache key and a finalizer may reuse the pattern slot. */
+    cs = gcap_slot(L, pat);
+    gcap_revalidate(L, cs);
+    q = gcap_find_match(cs, cur, end, capstart, capend, &e);
+    if (q == NULL)
+      break;
+    if (q > cur) {
+      luaL_addlstring(&b, cur, (size_t)(q - cur));
+      cur = q;
+    }
+    ms.level = (int)cs->ncap;
+    for (i = 0; i < (int)cs->ncap; i++) {
+      ms.capture[i].init = capstart[i];
+      ms.capture[i].len = capend[i] - capstart[i];
+    }
+    add_s(&ms, &b, cur, e, repl);
+    n++;
+    cur = e;
+    if (n >= max_s)
+      break;
+  }
+  luaL_addlstring(&b, cur, (size_t)(end - cur));
+  luaL_pushresult(&b);
+  lua_pushinteger(L, n);
+  return 2;
+}
+
 /* Fast entry for gsub() with a single character-class pattern and string
 ** arguments. Mirrors the argument handling of string_gsub_core(), then runs
 ** the class leaf directly without touching the normal core's hot path.
@@ -3943,6 +4048,12 @@ LJLIB_CF(string_gsub)
 	APatSlot *ap = apat_pair_slot(L, pstr);
 	if (LJ_LIKELY(ap != NULL))
 	  return string_gsub_class_pair_entry(L, strV(o), ap);
+      }
+      if (*p != '^' && o+2 < L->top &&
+	  (tvisstr(o+2) || tvisnumber(o+2))) {
+	GCapSlot *cs = gcap_slot(L, pstr);
+	if (LJ_LIKELY(cs->kind != 0))
+	  return string_gsub_capture_entry(L, strV(o), pstr);
       }
     }
     if (strV(o)->len >= LJ_LIT_SRC_MIN) {
