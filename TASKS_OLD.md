@@ -274,3 +274,10 @@ notes are in the matching `BENCH_LOG.md` phase/task section.
 - [x] Ph122 Adjacent single-byte class-pair dispatch in pattern matching (`22ca5d7`)
 - [x] Ph123 Chunked decimal accumulation and exact long-decimal scan in `lj_strscan_scan()` (`4a17d8f`)
 - [x] Ph124 Lean compiled-class capture leaves in `gmatch()`/`gsub()` (`d3cb8a1`)
+
+## Archived `src/` optimization index (Ph125-Ph129)
+- [x] Ph125 Dense direct-slot defaults for `table.sort()` (`ef32335`)
+- [x] Ph126 Generation-cached revalidation + lean class-run capture shapes (`5a62c9c`)
+- [x] Ph127 `string.format` literal-run/flagless parse + conversion fast paths (`b4105e1`)
+- [x] Ph128 Lean GC string-sweep chain links + large forward-merge bin check (`6c1460b`)
+- [x] Ph129 Compiled-class single-range run probes + hoisted multi-range end checks (`d455403`)
