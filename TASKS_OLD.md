@@ -267,3 +267,10 @@ notes are in the matching `BENCH_LOG.md` phase/task section.
 - [x] Ph118 Single-call 256-chain string-sweep batches (`e2bef7d`)
 - [x] Ph119 Lean short-string intern misses and pooled allocation (`a4b1133`)
 - [x] Two-operand string/number concat fast path in `lj_meta_cat()` (`fe0df96`; swept into loop-state commit)
+
+## Archived `src/` optimization index (Ph120-Ph124)
+- [x] Ph120 Dense-array direct-slot default `table.sort()` (`796e063`)
+- [x] Ph121 Batched quoted-string escape emission in `strfmt_putquotedlen()` (`35ba8e2`)
+- [x] Ph122 Adjacent single-byte class-pair dispatch in pattern matching (`22ca5d7`)
+- [x] Ph123 Chunked decimal accumulation and exact long-decimal scan in `lj_strscan_scan()` (`4a17d8f`)
+- [x] Ph124 Lean compiled-class capture leaves in `gmatch()`/`gsub()` (`d3cb8a1`)
