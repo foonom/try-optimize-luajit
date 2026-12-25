@@ -10,9 +10,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph120-124: dense default sort, batched `%q`, adjacent class pairs, chunked decimal scan, compiled-class capture leaves (`796e063`..`d3cb8a1`; `TASKS_OLD.md`)
 - [x] Ph125: dense direct-slot defaults for `table.sort()` (`ef32335`; `BENCH_LOG.md`)
 - [x] Ph126: generation-cached revalidation + lean class-run capture shapes in `gmatch`/`gsub` (`5a62c9c`; `BENCH_LOG.md`)
+- [x] Ph127: `string.format` literal-run/flagless parse + conversion fast paths (`b4105e1`; `BENCH_LOG.md`)
 
 ## Queue (post-phase-126 discovery profiling; details in `BENCH_LOG.md`)
-- [ ] `src/lj_strfmt.c`: cut `string.format` parse/dispatch overhead in `lj_strfmt_putarg()`/`lj_strfmt_parse()` (4.4%+4.4% of `fmt`; hot `597/618/683` and `35/41/93`) by scanning literal runs to the next `%` and adding a lean no-flag `%d`/`%s`/`%q` path; preserve `%q`, flags/width/precision and error semantics; add a format regression.
 - [ ] `src/lj_gc.c` + `src/lj_alloc.c`: trim GC/allocator churn (`fmt` `gc_onestep` 20.7% and `gc_sweepstr:538/540/543/544`; `gc` `gc_onestep` 13.7%/`gc_sweep` 6.3%; `alloc` `free_forward_large` 6.2%/`free_backward` 6.2%): streamline mostly-alive `gc_sweepstr()` chain walking and `free_forward_large()`/`free_backward()` merge bookkeeping (`lj_alloc.c:1439/1445/1501/1548`), preserving recycle order, 256-chain batches, treebin invariants and GC pacing; add a stress regression.
 - [ ] `src/lib_string.c`: speed compiled-class short-run scans (`regex`/`text` `bclass_scalar_find:573/574`, `bclass_pair_find:818-821`, `bclass_scan_find:761/764/769`): add a direct range/bitmask fast path for common single-range ASCII classes so short gaps skip the 256-byte map indirection and scalar/word dispatch, retaining the map fallback for complex classes; add a class-scan regression.
 
