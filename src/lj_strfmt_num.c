@@ -669,11 +669,95 @@ static LJ_NOINLINE char *strfmt_g14(SBuf *sb, lua_Number n, char *p)
   return NULL;
 }
 
+/* Fast path for plain %.Nf (0 <= N <= 9) when the scaled value is an exact
+** int32_t. Values on the decimal grid (such as half-integers under %.1f/%.2f)
+** are written directly instead of running the generic extended-precision
+** pipeline. Negative zero stays on the generic path so "-0.00" is preserved,
+** and out-of-range / non-finite values fail the exact round-trip test.
+*/
+static LJ_NOINLINE char *strfmt_fixed(SBuf *sb, lua_Number n, int32_t prec)
+{
+  static const uint32_t pow10[] = {
+    1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u,
+    100000000u, 1000000000u
+  };
+  TValue t;
+  lua_Number scaled;
+  uint32_t scale, u, ip, f;
+  int32_t k;
+  char *p;
+  t.n = n;
+  if (prec == 2) {
+    scaled = n * 100.0;
+    k = lj_num2int(scaled);
+    if ((lua_Number)k != scaled || (k == 0 && (t.u32.hi & 0x80000000)))
+      return NULL;
+    u = (uint32_t)k;
+    if (k < 0) u = 0u - u;
+    ip = u / 100;
+    f = u - ip * 100;
+    p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 4);
+    if (k < 0) *p++ = '-';
+    p = lj_strfmt_wint(p, (int32_t)ip);
+    *p++ = '.';
+    memcpy(p, lj_strfmt_digits2 + f * 2, 2);
+    return p + 2;
+  } else if (prec == 1) {
+    scaled = n * 10.0;
+    k = lj_num2int(scaled);
+    if ((lua_Number)k != scaled || (k == 0 && (t.u32.hi & 0x80000000)))
+      return NULL;
+    u = (uint32_t)k;
+    if (k < 0) u = 0u - u;
+    ip = u / 10;
+    f = u - ip * 10;
+    p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 3);
+    if (k < 0) *p++ = '-';
+    p = lj_strfmt_wint(p, (int32_t)ip);
+    *p++ = '.';
+    *p++ = (char)('0' + f);
+    return p;
+  }
+  scale = pow10[prec];
+  scaled = n * (lua_Number)scale;
+  k = lj_num2int(scaled);
+  if ((lua_Number)k != scaled || (k == 0 && (t.u32.hi & 0x80000000)))
+    return NULL;
+  u = (uint32_t)k;
+  if (k < 0) u = 0u - u;
+  ip = u / scale;
+  if (ip > 0x7fffffffu)  /* INT32_MIN under %.0f. */
+    return NULL;
+  f = u - ip * scale;
+  p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 11);
+  if (k < 0) *p++ = '-';
+  p = lj_strfmt_wint(p, (int32_t)ip);
+  if (prec) {
+    int32_t i = prec;
+    char *q;
+    *p++ = '.';
+    q = p + prec;
+    while (i--) {
+      uint32_t q10 = f / 10;
+      *--q = (char)('0' + (f - q10 * 10));
+      f = q10;
+    }
+    p += prec;
+  }
+  return p;
+}
+
 /* Add formatted floating-point number to buffer. */
 SBuf *lj_strfmt_putfnum(SBuf *sb, SFormat sf, lua_Number n)
 {
   char *p = NULL;
-  if (sf == STRFMT_G14) p = strfmt_g14(sb, n, NULL);
+  if (sf == STRFMT_G14) {
+    p = strfmt_g14(sb, n, NULL);
+  } else if ((sf & ~(255u << STRFMT_SH_PREC)) == STRFMT_F) {
+    int32_t prec = (int32_t)STRFMT_PREC(sf);
+    if ((uint32_t)prec <= 9u)
+      p = strfmt_fixed(sb, n, prec);
+  }
   sb->w = p ? p : lj_strfmt_wfnum(sb, sf, n, NULL);
   return sb;
 }
