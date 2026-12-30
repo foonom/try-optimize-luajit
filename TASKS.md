@@ -15,6 +15,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph135: lower constant-base `2 ^ int`/`math.pow(2, int)` to `IR_LDEXP` (`7bbe78a`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph136: fused explicit `next(t,k)` key lookup/traversal (`9bc33b6`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph137: fuse 2..4 argument `string.char()` into one direct string intern call (`b08c89e`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph138: direct plain `%.Nf` decimal-grid formatting fast path (`464a634`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
 - [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
