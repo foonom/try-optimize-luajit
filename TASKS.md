@@ -11,9 +11,9 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph131: byte-pair hex table and `%#` direct width/zero/left `%x`/`%X` (`18a5c6b`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph132: cached deterministic three-capture class-run `string.find()` leaf (`2e120c6`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph133: source-sliced identifier/keyword lexing and direct keyword classification (`e8af8fe`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph134: lean JIT coroutine resume/yield/wrap continuation paths (`ee55856`; `BENCH_LOG.md`, `SHOWCASE.md`)
 ## Queue (post-phase-129 discovery profiling; details in `BENCH_LOG.md`)
 - [ ] Create a relevant, accurate, and presentable README.md or update it.
-- [ ] Trim the JIT coroutine resume/yield/wrap continuation path in `src/vm_x64.dasc` (and `src/lib_base.c` if needed): specialize the resume/wrap/yield handoff and `cont_stitch`/`cont_dispatch` result copies without changing stack moves, errors, hooks or wrap error propagation; `coroutine` macro leaders `lj_vm_exit_interp` 25.57%, `lj_ff_coroutine_resume` 17.05%, `lj_cont_stitch` 13.64%, `lj_cont_dispatch` 11.36%.
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
