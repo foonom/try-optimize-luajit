@@ -490,6 +490,14 @@ doemit:
 */
 static AliasRet aa_uref(IRIns *refa, IRIns *refb)
 {
+  /* A generic pointer store (e.g. sync of a frame slot before UCLO) is not
+  ** encoded as a UREFO/UREFC. Treat it conservatively against every upvalue
+  ** access (unless it is the very same pointer reference). */
+  if (refa == refb)
+    return ALIAS_MUST;
+  if ((refa->o != IR_UREFO && refa->o != IR_UREFC) ||
+      (refb->o != IR_UREFO && refb->o != IR_UREFC))
+    return ALIAS_MAY;
   if (refa->op1 == refb->op1) {  /* Same function. */
     if (refa->op2 == refb->op2)
       return ALIAS_MUST;  /* Same function, same upvalue idx. */
@@ -566,9 +574,13 @@ TRef LJ_FASTCALL lj_opt_dse_ustore(jit_State *J)
       /* Different value: try to eliminate the redundant store. */
       if (ref > J->chain[IR_LOOP]) {  /* Quick check to avoid crossing LOOP. */
 	IRIns *ir;
-	/* Check for any intervening guards (includes conflicting loads). */
+	/* Check for any intervening guards (includes conflicting loads) or
+	** calls that may observe memory (e.g. lj_func_closeuv reading a
+	** frame slot synced by a recorded UCLO).
+	*/
 	for (ir = IR(J->cur.nins-1); ir > store; ir--)
-	  if (irt_isguard(ir->t))
+	  if (irt_isguard(ir->t) || ir->o == IR_CALLS ||
+	      ir->o == IR_CALLXS || ir->o == IR_CALLA)
 	    goto doemit;  /* No elimination possible. */
 	/* Remove redundant store from chain and replace with NOP. */
 	*refp = store->prev;

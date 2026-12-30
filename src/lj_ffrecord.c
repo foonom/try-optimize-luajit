@@ -1283,15 +1283,9 @@ static void LJ_FASTCALL recff_buffer_method_set(jit_State *J, RecordFFData *rd)
   TRef trbuf = recff_sbufx_write(J, ud);
   TRef tr = J->base[1];
   if (tref_isstr(tr)) {
-    TRef trp = emitir(IRT(IR_STRREF, IRT_PGC), tr, lj_ir_kint(J, 0));
-    TRef len = emitir(IRTI(IR_FLOAD), tr, IRFL_STR_LEN);
-    IRIns *irp = IR(tref_ref(trp));
-    /* trp must point into the anchored obj, even after folding. */
-    if (irp->o == IR_STRREF)
-      tr = irp->op1;
-    else if (!tref_isk(tr))
-      trp = emitir(IRT(IR_ADD, IRT_PGC), tr, lj_ir_kintpgc(J, sizeof(GCstr)));
-    lj_ir_call(J, IRCALL_lj_bufx_set, trbuf, trp, len, tr);
+    /* The helper derives the data pointer and length from the anchored string,
+    ** so the trace only passes the buffer and the string reference. */
+    lj_ir_call(J, IRCALL_lj_bufx_setstr, trbuf, tr);
 #if LJ_HASFFI
   } else if (tref_iscdata(tr)) {
     TRef trp = lj_crecord_topcvoid(J, tr, &rd->argv[1]);

@@ -14,6 +14,10 @@
 #include "lj_err.h"
 #include "lj_tab.h"
 
+#if LJ_GC64 && (LJ_TARGET_X64 || LJ_TARGET_X86)
+#include <emmintrin.h>
+#endif
+
 /* -- Object hashing ------------------------------------------------------ */
 
 /* Hash an arbitrary key and return its anchor position in the hash table. */
@@ -32,6 +36,38 @@ static Node *hashkey(const GCtab *t, cTValue *key)
 }
 
 /* -- Table creation and destruction -------------------------------------- */
+
+/* Table colocation encoding in GCtab.colo:
+**   bits 0..4: colocated array capacity in elements (0..LJ_MAX_COLOSIZE)
+**   bits 5..6: inline hash-node hbits (0 = none, 1..3 = 2/4/8 nodes)
+**   bit 7:     array was separated from the table block (colo < 0)
+** The table block holds [GCtab][array part][inline hash nodes], so small
+** array-only, hash-only and mixed tables need a single allocator call.
+*/
+#define TAB_COLO_ACAP(c)	((uint32_t)(uint8_t)(c) & 0x1f)
+#define TAB_COLO_NBITS(c)	(((uint32_t)(uint8_t)(c) >> 5) & 3)
+#define TAB_COLO_SEP(c)		(((uint32_t)(uint8_t)(c) & 0x80) != 0)
+#define TAB_COLO_HASARRAY(c)	(TAB_COLO_ACAP(c) != 0 && !TAB_COLO_SEP(c))
+
+static LJ_AINLINE GCSize tab_nodebytes(uint32_t nbits)
+{
+  return nbits ? ((GCSize)1 << nbits) * (GCSize)sizeof(Node) : 0;
+}
+
+static LJ_AINLINE GCSize tab_colosize(int8_t colo)
+{
+  return (GCSize)sizetabcolo(TAB_COLO_ACAP(colo)) +
+	 tab_nodebytes(TAB_COLO_NBITS(colo));
+}
+
+static LJ_AINLINE Node *tab_inlinenode(GCtab *t)
+{
+  uint32_t nbits = TAB_COLO_NBITS(t->colo);
+  if (nbits == 0)
+    return NULL;
+  return (Node *)((char *)t + sizeof(GCtab) +
+		  TAB_COLO_ACAP(t->colo) * sizeof(TValue));
+}
 
 /* Create new hash part for table. */
 static LJ_AINLINE void newhpart(lua_State *L, GCtab *t, uint32_t hbits)
@@ -77,8 +113,55 @@ static LJ_AINLINE void clearapart(GCtab *t)
     setnilV(&array[i]);
 }
 
-/* Create a new table. Note: the slots are not initialized (yet). */
-static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
+/* Create a table with a colocated array and/or inline hash part. */
+static LJ_NOINLINE GCtab *newtab_small(lua_State *L, uint32_t asize,
+				       uint32_t hbits)
+{
+  global_State *g = G(L);
+  GCtab *t;
+  Node *nilnode;
+  uint32_t hsize = 1u << hbits;
+  GCSize tsz = (GCSize)sizetabcolo(asize) + tab_nodebytes(hbits);
+  lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
+  t = (GCtab *)g->allocf(g->allocd, NULL, 0, tsz);
+  if (LJ_UNLIKELY(t == NULL))
+    lj_err_mem(L);
+  lj_assertG(checkptrGC(t),
+	     "allocated memory address %p outside required range", t);
+  t->gct = ~LJ_TTAB;
+  t->nomm = (uint8_t)~0;
+  t->colo = (int8_t)(asize | (hbits << 5));
+  if (asize)
+    setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
+  else
+    setmref(t->array, NULL);
+  setgcrefnull(t->metatable);
+  t->asize = asize;
+  t->lenhint = 0;
+  if (hbits) {
+    Node *node = (Node *)((char *)t + sizeof(GCtab) +
+			  asize * sizeof(TValue));
+    t->hmask = hsize-1;
+    setmref(t->node, node);
+    setfreetop(t, node, &node[hsize]);
+  } else {
+    nilnode = &g->nilnode;
+    t->hmask = 0;
+    setmref(t->node, nilnode);
+#if LJ_GC64
+    setmref(t->freetop, nilnode);
+#endif
+  }
+  g->gc.total += tsz;
+  setgcrefr(t->nextgc, g->gc.root);
+  setgcref(g->gc.root, obj2gco(t));
+  newwhite(g, t);
+  return t;
+}
+
+/* Create a table with a separate hash and/or array part. */
+static LJ_NOINLINE GCtab *newtab_regular(lua_State *L, uint32_t asize,
+					 uint32_t hbits)
 {
   GCtab *t;
   /* First try to colocate the array part. */
@@ -93,6 +176,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     setgcrefnull(t->metatable);
     t->asize = asize;
     t->hmask = 0;
+    t->lenhint = 0;
     nilnode = &G(L)->nilnode;
     setmref(t->node, nilnode);
 #if LJ_GC64
@@ -108,6 +192,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     setgcrefnull(t->metatable);
     t->asize = 0;  /* In case the array allocation fails. */
     t->hmask = 0;
+    t->lenhint = 0;
     nilnode = &G(L)->nilnode;
     setmref(t->node, nilnode);
 #if LJ_GC64
@@ -138,7 +223,11 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
 */
 GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits)
 {
-  GCtab *t = newtab(L, asize, hbits);
+  GCtab *t;
+  if (LJ_LIKELY(asize <= LJ_MAX_COLOSIZE && hbits <= 3))
+    t = newtab_small(L, asize, hbits);
+  else
+    t = newtab_regular(L, asize, hbits);
   clearapart(t);
   if (t->hmask > 0) clearhpart(t);
   return t;
@@ -153,7 +242,12 @@ GCtab *lj_tab_new_ah(lua_State *L, uint32_t a, uint32_t h)
 #if LJ_HASJIT
 GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize)
 {
-  GCtab *t = newtab(L, ahsize & 0xffffff, ahsize >> 24);
+  uint32_t asize = ahsize & 0xffffff, hbits = ahsize >> 24;
+  GCtab *t;
+  if (LJ_LIKELY(asize <= LJ_MAX_COLOSIZE && hbits <= 3))
+    t = newtab_small(L, asize, hbits);
+  else
+    t = newtab_regular(L, asize, hbits);
   clearapart(t);
   if (t->hmask > 0) clearhpart(t);
   return t;
@@ -165,7 +259,11 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
 {
   GCtab *t;
   uint32_t asize, hmask;
-  t = newtab(L, kt->asize, kt->hmask > 0 ? lj_fls(kt->hmask)+1 : 0);
+  uint32_t hbits = kt->hmask > 0 ? lj_fls(kt->hmask)+1 : 0;
+  if (LJ_LIKELY(kt->asize <= LJ_MAX_COLOSIZE && kt->hmask <= 7))
+    t = newtab_small(L, kt->asize, hbits);
+  else
+    t = newtab_regular(L, kt->asize, hbits);
   lj_assertL(kt->asize == t->asize && kt->hmask == t->hmask,
 	     "mismatched size of table and template");
   t->nomm = 0;  /* Keys with metamethod names may be present. */
@@ -183,20 +281,20 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
   }
   hmask = kt->hmask;
   if (hmask > 0) {
-    uint32_t i;
     Node *node = noderef(t->node);
     Node *knode = noderef(kt->node);
     ptrdiff_t d = (char *)node - (char *)knode;
+    Node *n = node, *kn = knode, *kend = knode + hmask;
     setfreetop(t, node, (Node *)((char *)getfreetop(kt, knode) + d));
-    for (i = 0; i <= hmask; i++) {
-      Node *kn = &knode[i];
-      Node *n = &node[i];
+    /* Bulk-copy the hash nodes with pointer increments. */
+    do {
       Node *next = nextnode(kn);
       /* Don't use copyTV here, since it asserts on a copy of a dead key. */
       n->val = kn->val; n->key = kn->key;
       if (tvistab(&n->val)) setnilV(&n->val); /* Replace nil value marker. */
       setmref(n->next, next == NULL? next : (Node *)((char *)next + d));
-    }
+      n++; kn++;
+    } while (kn <= kend);
   }
   return t;
 }
@@ -212,20 +310,41 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
   }
 }
 
-/* Free a table. */
+/* Free a table with inline hash nodes (part of the table block). */
+static LJ_NOINLINE void tab_free_inline(global_State *g, GCtab *t)
+{
+  uint32_t colo = (uint8_t)t->colo;
+  uint32_t hmask = t->hmask;
+  if (hmask > 0) {
+    Node *node = noderef(t->node);
+    if (node != tab_inlinenode(t))
+      lj_mem_freevec(g, node, hmask+1, Node);
+  }
+  if (t->asize > 0 && !TAB_COLO_HASARRAY(colo))
+    lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
+  lj_mem_free(g, t, tab_colosize((int8_t)colo));
+}
+
+/* Free a table. Inline arrays/hash nodes are freed together with the table
+** block; separated arrays and external parts are freed individually. */
 void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
 {
+  uint32_t colo = (uint8_t)t->colo;
+  if (LJ_UNLIKELY((colo & 0x60) != 0)) {
+    tab_free_inline(g, t);
+    return;
+  }
   if (t->hmask > 0)
     lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
-  if (t->asize > 0 && LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
+  if (t->asize > 0 && ((colo & 0x80) != 0 || (colo & 0x1f) == 0))
     lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
-  if (LJ_MAX_COLOSIZE != 0 && t->colo)
-    lj_mem_free(g, t, sizetabcolo((uint32_t)t->colo & 0x7f));
-  else
-    lj_mem_freet(g, t);
+  lj_mem_free(g, t, (GCSize)sizetabcolo(colo & 0x1f));
 }
 
 /* -- Table resizing ------------------------------------------------------ */
+
+static TValue *tab_setinth_slow(lua_State *L, GCtab *t, int32_t key);
+static TValue *tab_set_slow(lua_State *L, GCtab *t, cTValue *key);
 
 /* Resize a table to fit the new array/hash part sizes. */
 void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
@@ -238,11 +357,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     uint32_t i;
     if (asize > LJ_MAX_ASIZE)
       lj_err_msg(L, LJ_ERR_TABOV);
-    if (LJ_MAX_COLOSIZE != 0 && t->colo > 0) {
+    if (LJ_MAX_COLOSIZE != 0 && TAB_COLO_HASARRAY(t->colo)) {
       /* A colocated array must be separated and copied. */
       TValue *oarray = tvref(t->array);
       array = lj_mem_newvec(L, asize, TValue);
-      t->colo = (int8_t)(t->colo | 0x80);  /* Mark as separated (colo < 0). */
+      t->colo = (int8_t)((uint8_t)t->colo | 0x80);  /* Mark as separated. */
       for (i = 0; i < oldasize; i++)
 	copyTV(L, &array[i], &oarray[i]);
     } else {
@@ -272,9 +391,9 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     t->asize = asize;  /* Note: This 'shrinks' even colocated arrays. */
     for (i = asize; i < oldasize; i++)  /* Reinsert old array values. */
       if (!tvisnil(&array[i]))
-	copyTV(L, lj_tab_setinth(L, t, (int32_t)i), &array[i]);
-    /* Physically shrink only separated arrays. */
-    if (LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
+	copyTV(L, tab_setinth_slow(L, t, (int32_t)i), &array[i]);
+    /* Physically shrink only non-colocated arrays. */
+    if (LJ_MAX_COLOSIZE != 0 && !TAB_COLO_HASARRAY(t->colo))
       setmref(t->array, lj_mem_realloc(L, array,
 	      oldasize*sizeof(TValue), asize*sizeof(TValue)));
   }
@@ -284,10 +403,11 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
     for (i = 0; i <= oldhmask; i++) {
       Node *n = &oldnode[i];
       if (!tvisnil(&n->val))
-	copyTV(L, lj_tab_set(L, t, &n->key), &n->val);
+	copyTV(L, tab_set_slow(L, t, &n->key), &n->val);
     }
     g = G(L);
-    lj_mem_freevec(g, oldnode, oldhmask+1, Node);
+    if (oldnode != tab_inlinenode(t))
+      lj_mem_freevec(g, oldnode, oldhmask+1, Node);
   }
 }
 
@@ -354,7 +474,7 @@ static uint32_t bestasize(uint32_t bins[], uint32_t *narray)
   return na;
 }
 
-static void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
+static LJ_NOINLINE void rehashtab(lua_State *L, GCtab *t, cTValue *ek)
 {
   uint32_t bins[LJ_MAX_ABITS];
   uint32_t total, asize, na, i;
@@ -390,12 +510,7 @@ cTValue * LJ_FASTCALL lj_tab_getinth(GCtab *t, int32_t key)
 
 cTValue *lj_tab_getstr(GCtab *t, const GCstr *key)
 {
-  Node *n = hashstr(t, key);
-  do {
-    if (tvisstr(&n->key) && strV(&n->key) == key)
-      return &n->val;
-  } while ((n = nextnode(n)));
-  return NULL;
+  return lj_tab_getstr_fast(t, key);
 }
 
 cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
@@ -432,73 +547,75 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
 
 /* -- Table setters ------------------------------------------------------- */
 
-/* Insert new key. Use Brent's variation to optimize the chain length. */
-TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
+/* Insert new key into the main hash node already found by the caller. Use
+** Brent's variation to optimize the chain length. The main node n was
+** located with hashkey()/hashstr()/hashnum() before the caller probed the
+** chain for an existing key, so a miss does not hash the key a second time.
+*/
+static LJ_NOINLINE TValue *lj_tab_newkey_slow(lua_State *L, GCtab *t,
+					       cTValue *key, Node *n)
 {
-  Node *n = hashkey(t, key);
-  if (!tvisnil(&n->val) || t->hmask == 0) {
-    Node *nodebase = noderef(t->node);
-    Node *collide, *freenode = getfreetop(t, nodebase);
-    lj_assertL(freenode >= nodebase && freenode <= nodebase+t->hmask+1,
-	       "bad freenode");
-    do {
-      if (freenode == nodebase) {  /* No free node found? */
-	rehashtab(L, t, key);  /* Rehash table. */
-	return lj_tab_set(L, t, key);  /* Retry key insertion. */
-      }
-    } while (!tvisnil(&(--freenode)->key));
-    setfreetop(t, nodebase, freenode);
-    lj_assertL(freenode != &G(L)->nilnode, "store to fallback hash");
-    collide = hashkey(t, &n->key);
-    if (collide != n) {  /* Colliding node not the main node? */
-      while (noderef(collide->next) != n)  /* Find predecessor. */
-	collide = nextnode(collide);
-      setmref(collide->next, freenode);  /* Relink chain. */
-      /* Copy colliding node into free node and free main node. */
-      freenode->val = n->val;
-      freenode->key = n->key;
-      freenode->next = n->next;
-      setmref(n->next, NULL);
-      setnilV(&n->val);
-      /* Rechain pseudo-resurrected string keys with colliding hashes. */
-      while (nextnode(freenode)) {
-	Node *nn = nextnode(freenode);
-	if (!tvisnil(&nn->val) && hashkey(t, &nn->key) == n) {
-	  freenode->next = nn->next;
-	  nn->next = n->next;
-	  setmref(n->next, nn);
-	  /*
-	  ** Rechaining a resurrected string key creates a new dilemma:
-	  ** Another string key may have originally been resurrected via
-	  ** _any_ of the previous nodes as a chain anchor. Including
-	  ** a node that had to be moved, which makes them unreachable.
-	  ** It's not feasible to check for all previous nodes, so rechain
-	  ** any string key that's currently in a non-main positions.
-	  */
-	  while ((nn = nextnode(freenode))) {
-	    if (!tvisnil(&nn->val)) {
-	      Node *mn = hashkey(t, &nn->key);
-	      if (mn != freenode && mn != nn) {
-		freenode->next = nn->next;
-		nn->next = mn->next;
-		setmref(mn->next, nn);
-	      } else {
-		freenode = nn;
-	      }
+  Node *nodebase = noderef(t->node);
+  Node *collide, *freenode = getfreetop(t, nodebase);
+  lj_assertL(freenode >= nodebase && freenode <= nodebase+t->hmask+1,
+	     "bad freenode");
+  do {
+    if (freenode == nodebase) {  /* No free node found? */
+      rehashtab(L, t, key);  /* Rehash table. */
+      return lj_tab_set(L, t, key);  /* Retry key insertion. */
+    }
+  } while (!tvisnil(&(--freenode)->key));
+  setfreetop(t, nodebase, freenode);
+  lj_assertL(freenode != &G(L)->nilnode, "store to fallback hash");
+  collide = hashkey(t, &n->key);
+  if (collide != n) {  /* Colliding node not the main node? */
+    while (noderef(collide->next) != n)  /* Find predecessor. */
+      collide = nextnode(collide);
+    setmref(collide->next, freenode);  /* Relink chain. */
+    /* Copy colliding node into free node and free main node. */
+    freenode->val = n->val;
+    freenode->key = n->key;
+    freenode->next = n->next;
+    setmref(n->next, NULL);
+    setnilV(&n->val);
+    /* Rechain pseudo-resurrected string keys with colliding hashes. */
+    while (nextnode(freenode)) {
+      Node *nn = nextnode(freenode);
+      if (!tvisnil(&nn->val) && hashkey(t, &nn->key) == n) {
+	freenode->next = nn->next;
+	nn->next = n->next;
+	setmref(n->next, nn);
+	/*
+	** Rechaining a resurrected string key creates a new dilemma:
+	** Another string key may have originally been resurrected via
+	** _any_ of the previous nodes as a chain anchor. Including
+	** a node that had to be moved, which makes them unreachable.
+	** It's not feasible to check for all previous nodes, so rechain
+	** any string key that's currently in a non-main positions.
+	*/
+	while ((nn = nextnode(freenode))) {
+	  if (!tvisnil(&nn->val)) {
+	    Node *mn = hashkey(t, &nn->key);
+	    if (mn != freenode && mn != nn) {
+	      freenode->next = nn->next;
+	      nn->next = mn->next;
+	      setmref(mn->next, nn);
 	    } else {
 	      freenode = nn;
 	    }
+	  } else {
+	    freenode = nn;
 	  }
-	  break;
-	} else {
-	  freenode = nn;
 	}
+	break;
+      } else {
+	freenode = nn;
       }
-    } else {  /* Otherwise use free node. */
-      setmrefr(freenode->next, n->next);  /* Insert into chain. */
-      setmref(n->next, freenode);
-      n = freenode;
     }
+  } else {  /* Otherwise use free node. */
+    setmrefr(freenode->next, n->next);  /* Insert into chain. */
+    setmref(n->next, freenode);
+    n = freenode;
   }
   n->key.u64 = key->u64;
   if (LJ_UNLIKELY(tvismzero(&n->key)))
@@ -508,29 +625,274 @@ TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
   return &n->val;
 }
 
-TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
+static LJ_AINLINE TValue *lj_tab_newkey_node(lua_State *L, GCtab *t,
+					     cTValue *key, Node *n)
+{
+  if (LJ_UNLIKELY(!tvisnil(&n->val) || t->hmask == 0))
+    return lj_tab_newkey_slow(L, t, key, n);
+  n->key.u64 = key->u64;
+  if (LJ_UNLIKELY(tvismzero(&n->key)))
+    n->key.u64 = 0;
+  lj_gc_anybarriert(L, t);
+  lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+  return &n->val;
+}
+
+#if LJ_GC64 && (LJ_TARGET_X64 || LJ_TARGET_X86)
+/* Count non-nil TValues in a 2-bit-pair mask (both 32-bit lanes == -1 is
+** the 64-bit all-ones nil encoding). Two TValues per byte, four per mask. */
+static const uint8_t tab_nonnil4[256] = {
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  4, 4, 4, 3, 4, 4, 4, 3, 4, 4, 4, 3, 3, 3, 3, 2,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1,
+  2, 2, 2, 1, 2, 2, 2, 1, 2, 2, 2, 1, 1, 1, 1, 0
+};
+#endif
+
+/* Count non-nil array slots up to the density threshold. GC64 nil is all
+** ones, so SSE2 lane tests process eight TValues per chunk (with a 4-wide tail)
+** and stop as soon as the threshold is met. A zero mask means every lane is
+** non-nil, which avoids the lookup-table count for dense chunks.
+*/
+static LJ_AINLINE uint32_t tab_count_dense(const TValue *a, uint32_t asize,
+					   uint32_t need)
+{
+  uint32_t i = 0, cnt = 0;
+#if LJ_GC64 && (LJ_TARGET_X64 || LJ_TARGET_X86)
+  const __m128i ones = _mm_set1_epi32(-1);
+  if (need >= 8) {
+    while (i + 8 <= asize) {
+      __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
+      __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 2));
+      __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 4));
+      __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 6));
+      __m128i e0 = _mm_cmpeq_epi32(v0, ones);
+      __m128i e1 = _mm_cmpeq_epi32(v1, ones);
+      __m128i e2 = _mm_cmpeq_epi32(v2, ones);
+      __m128i e3 = _mm_cmpeq_epi32(v3, ones);
+      __m128i p0 = _mm_packs_epi32(e0, e1);
+      __m128i p1 = _mm_packs_epi32(e2, e3);
+      uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_packs_epi16(p0, p1));
+      if (LJ_LIKELY(m == 0)) {
+	cnt += 8;
+      } else {
+	cnt += tab_nonnil4[m & 0xff] + tab_nonnil4[m >> 8];
+      }
+      if (cnt >= need)
+	return cnt;
+      i += 8;
+    }
+  }
+  while (i + 4 <= asize) {
+    __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
+    __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(a + i + 2));
+    uint32_t m0 = (uint32_t)_mm_movemask_ps(
+      _mm_castsi128_ps(_mm_cmpeq_epi32(v0, ones)));
+    uint32_t m1 = (uint32_t)_mm_movemask_ps(
+      _mm_castsi128_ps(_mm_cmpeq_epi32(v1, ones)));
+    cnt += tab_nonnil4[m0 | (m1 << 4)];
+    if (cnt >= need)
+      return cnt;
+    i += 4;
+  }
+  for (; i < asize && cnt < need; i++)
+    cnt += !tvisnil(&a[i]);
+#elif LJ_GC64
+  const uint64_t nil = ~(uint64_t)0;
+  const uint64_t *w = (const uint64_t *)(const void *)a;
+  while (i + 4 <= asize) {
+    cnt += (w[i] != nil) + (w[i+1] != nil) +
+	   (w[i+2] != nil) + (w[i+3] != nil);
+    if (cnt >= need)
+      return cnt;
+    i += 4;
+  }
+  for (; i < asize && cnt < need; i++)
+    cnt += (w[i] != nil);
+#else
+  for (; i < asize && cnt < need; i++)
+    if (!tvisnil(&a[i]))
+      cnt++;
+#endif
+  return cnt;
+}
+
+/* Grow an array-only table for a sequential integer append. This mirrors
+** the bestasize() result of rehashtab() for the accepted cases: the table
+** has no hash part and either is empty (keys 0..2 select asize 3) or appends
+** key == asize with enough existing array entries that bestasize() keeps all
+** entries and grows to (2 << fls(asize-1)) + 1. Other sparse/hash cases
+** return NULL and use the regular rehash fallback.
+*/
+static LJ_NOINLINE TValue *tab_setint_grow(lua_State *L, GCtab *t,
+					   uint32_t key)
+{
+  uint32_t asize = t->asize;
+  uint32_t nasize;
+  TValue *array, *oarray;
+#if !LJ_GC64
+  uint32_t i;
+#endif
+  if (asize == 0) {
+    nasize = 3;
+  } else if (key == asize) {
+    if (asize == 1) {
+      nasize = 3;
+    } else {
+      uint32_t q = lj_fls(asize - 1);
+      uint32_t need = q ? (1u << (q - 1)) : 0;
+      if (need) {
+	TValue *a = tvref(t->array);
+	if (tab_count_dense(a, asize, need) < need)
+	  return NULL;
+      }
+      nasize = (2u << q) + 1;
+    }
+  } else {
+    return NULL;
+  }
+  if (nasize > LJ_MAX_ASIZE)
+    lj_err_msg(L, LJ_ERR_TABOV);
+  oarray = tvref(t->array);
+  if (LJ_MAX_COLOSIZE != 0 && TAB_COLO_HASARRAY(t->colo)) {
+    array = lj_mem_newvec(L, nasize, TValue);
+    t->colo = (int8_t)((uint8_t)t->colo | 0x80);  /* Mark as separated. */
+#if LJ_GC64
+    memcpy(array, oarray, (size_t)asize * sizeof(TValue));
+#else
+    for (i = 0; i < asize; i++)
+      copyTV(L, &array[i], &oarray[i]);
+#endif
+  } else {
+    array = (TValue *)lj_mem_realloc(L, oarray,
+			asize*sizeof(TValue), nasize*sizeof(TValue));
+  }
+  setmref(t->array, array);
+  t->asize = nasize;
+#if LJ_GC64
+  memset(&array[asize], 0xff, (size_t)(nasize - asize) * sizeof(TValue));
+#else
+  for (i = asize; i < nasize; i++)
+    setnilV(&array[i]);
+#endif
+  return &array[key];
+}
+
+static LJ_AINLINE int tab_key2int(cTValue *key, uint32_t *kp)
+{
+  int32_t k;
+  if (tvisint(key)) {
+    k = intV(key);
+  } else if (tvisnum(key)) {
+    int64_t i64;
+    if (!lj_num2int_cond(numV(key), i64, k, (uint32_t)i64 < LJ_MAX_ASIZE))
+      return 0;
+  } else {
+    return 0;
+  }
+  if (k < 0)
+    return 0;
+  *kp = (uint32_t)k;
+  return 1;
+}
+
+TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
+{
+  if (LJ_UNLIKELY(t->hmask == 0)) {
+    uint32_t k;
+    if (tab_key2int(key, &k)) {
+      uint32_t asize = t->asize;
+      if (k == asize || (asize == 0 && k <= 2)) {
+	TValue *tv = tab_setint_grow(L, t, k);
+	if (tv)
+	  return tv;
+      }
+    }
+  }
+  return lj_tab_newkey_node(L, t, key, hashkey(t, key));
+}
+
+static TValue *tab_setinth_slow(lua_State *L, GCtab *t, int32_t key)
 {
   TValue k;
-  Node *n;
+  Node *n, *p;
   k.n = (lua_Number)key;
-  n = hashnum(t, &k);
+  n = p = hashnum(t, &k);
   do {
-    if (tvisnum(&n->key) && n->key.n == k.n)
-      return &n->val;
-  } while ((n = nextnode(n)));
-  return lj_tab_newkey(L, t, &k);
+    if (tvisnum(&p->key) && p->key.n == k.n)
+      return &p->val;
+  } while ((p = nextnode(p)));
+  return lj_tab_newkey_node(L, t, &k, n);
+}
+
+TValue *lj_tab_setinth(lua_State *L, GCtab *t, int32_t key)
+{
+  if (LJ_UNLIKELY(t->hmask == 0) && key >= 0) {
+    uint32_t k = (uint32_t)key;
+    uint32_t asize = t->asize;
+    if (k == asize || (asize == 0 && k <= 2)) {
+      TValue *tv = tab_setint_grow(L, t, k);
+      if (tv)
+	return tv;
+    }
+  }
+  return tab_setinth_slow(L, t, key);
 }
 
 TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
 {
   TValue k;
   Node *n = hashstr(t, key);
+  Node *p = n;
   do {
-    if (tvisstr(&n->key) && strV(&n->key) == key)
-      return &n->val;
-  } while ((n = nextnode(n)));
+    if (tvisstr(&p->key) && strV(&p->key) == key)
+      return &p->val;
+  } while ((p = nextnode(p)));
   setstrV(L, &k, key);
-  return lj_tab_newkey(L, t, &k);
+  return lj_tab_newkey_node(L, t, &k, n);
+}
+
+static TValue *tab_set_slow(lua_State *L, GCtab *t, cTValue *key)
+{
+  Node *n;
+  t->nomm = 0;  /* Invalidate negative metamethod cache. */
+  if (tvisstr(key)) {
+    return lj_tab_setstr(L, t, strV(key));
+  } else if (tvisint(key)) {
+    int32_t k = intV(key);
+    return inarray(t, k) ? arrayslot(t, k) : tab_setinth_slow(L, t, k);
+  } else if (tvisnum(key)) {
+    int64_t i64;
+    int32_t k;
+    if (lj_num2int_check(numV(key), i64, k))
+      return inarray(t, k) ? arrayslot(t, k) : tab_setinth_slow(L, t, k);
+    if (tvisnan(key))
+      lj_err_msg(L, LJ_ERR_NANIDX);
+    /* Else use the generic lookup. */
+  } else if (tvisnil(key)) {
+    lj_err_msg(L, LJ_ERR_NILIDX);
+  }
+  n = hashkey(t, key);
+  {
+    Node *p = n;
+    do {
+      if (lj_obj_equal(&p->key, key))
+	return &p->val;
+    } while ((p = nextnode(p)));
+  }
+  return lj_tab_newkey_node(L, t, key, n);
 }
 
 TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
@@ -553,11 +915,14 @@ TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
     lj_err_msg(L, LJ_ERR_NILIDX);
   }
   n = hashkey(t, key);
-  do {
-    if (lj_obj_equal(&n->key, key))
-      return &n->val;
-  } while ((n = nextnode(n)));
-  return lj_tab_newkey(L, t, key);
+  {
+    Node *p = n;
+    do {
+      if (lj_obj_equal(&p->key, key))
+	return &p->val;
+    } while ((p = nextnode(p)));
+  }
+  return lj_tab_newkey_node(L, t, key, n);
 }
 
 /* -- Table traversal ----------------------------------------------------- */
@@ -654,8 +1019,51 @@ LJ_NOINLINE static MSize tab_len_slow(GCtab *t, size_t hi)
 /* Compute table length. Fast path. */
 MSize LJ_FASTCALL lj_tab_len(GCtab *t)
 {
-  size_t hi = (size_t)t->asize;
+  size_t asize = (size_t)t->asize;
+  size_t hi = asize;
+  size_t hint = (size_t)t->lenhint;
   if (hi) hi--;
+  /* Tables usually change by one element at the border between two length
+  ** queries (t[#t+1] = v or t[#t] = nil). Validate the cached border and its
+  ** immediate neighbours from one set of slot loads before falling back to a
+  ** binary search. A hit always yields a real border, even if the table
+  ** changed in the meantime. A non-nil cached border can only shift forward
+  ** (hint-1 cannot be a border when t[hint] is non-nil), and a nil slot only
+  ** needs the predecessor to validate the backward shift.
+  */
+  if (LJ_LIKELY(hint < asize)) {
+    cTValue *a = arrayslot(t, hint);
+    if (!tvisnil(a)) {
+      if (LJ_LIKELY(hint < hi)) {
+	if (tvisnil(a+1))
+	  return (MSize)hint;
+	if (hint+1 < hi) {
+	  if (tvisnil(a+2)) {
+	    t->lenhint = (MSize)(hint+1);
+	    return (MSize)(hint+1);
+	  }
+	} else if (t->hmask == 0) {
+	  t->lenhint = (MSize)(hint+1);
+	  return (MSize)(hint+1);
+	}
+      } else if (t->hmask == 0) {
+	return (MSize)hint;
+      }
+    } else if (hint > 0 && !tvisnil(a-1)) {
+      t->lenhint = (MSize)(hint-1);
+      return (MSize)(hint-1);
+    } else if (hint < hi && !tvisnil(a+1) &&
+	       (hint+1 < hi ? tvisnil(a+2) : t->hmask == 0)) {
+      t->lenhint = (MSize)(hint+1);
+      return (MSize)(hint+1);
+    }
+  } else if (hint == asize && asize > 0) {
+    /* One past the last slot: the predecessor may still be the border. */
+    if (!tvisnil(arrayslot(t, hi)) && t->hmask == 0) {
+      t->lenhint = (MSize)hi;
+      return (MSize)hi;
+    }
+  }
   /* In a growing array the last array element is very likely nil. */
   if (hi > 0 && LJ_LIKELY(tvisnil(arrayslot(t, hi)))) {
     /* Binary search to find a non-nil to nil transition in the array. */
@@ -664,21 +1072,36 @@ MSize LJ_FASTCALL lj_tab_len(GCtab *t)
       size_t mid = (lo+hi) >> 1;
       if (tvisnil(arrayslot(t, mid))) hi = mid; else lo = mid;
     }
+    t->lenhint = (MSize)lo;
     return (MSize)lo;
   }
   /* Without a hash part, there's an implicit nil after the last element. */
-  return t->hmask ? tab_len_slow(t, hi) : (MSize)hi;
+  if (!t->hmask) {
+    t->lenhint = (MSize)hi;
+    return (MSize)hi;
+  }
+  return tab_len_slow(t, hi);
 }
 
 #if LJ_HASJIT
-/* Verify hinted table length or compute it. */
+/* Verify hinted table length or compute it. Keep the hot validation path in a
+** single fetch line, since JIT traces call it in tight append loops, and record
+** the validated border so later unhinted #t queries can reuse it.
+*/
+#if defined(__GNUC__) || defined(__clang__)
+LJ_ALIGN(64)
+#endif
 MSize LJ_FASTCALL lj_tab_len_hint(GCtab *t, size_t hint)
 {
   size_t asize = (size_t)t->asize;
   cTValue *tv = arrayslot(t, hint);
   if (LJ_LIKELY(hint+1 < asize)) {
-    if (LJ_LIKELY(!tvisnil(tv) && tvisnil(tv+1))) return (MSize)hint;
+    if (LJ_LIKELY(!tvisnil(tv) && tvisnil(tv+1))) {
+      t->lenhint = (MSize)hint;
+      return (MSize)hint;
+    }
   } else if (hint+1 <= asize && LJ_LIKELY(t->hmask == 0) && !tvisnil(tv)) {
+    t->lenhint = (MSize)hint;
     return (MSize)hint;
   }
   return lj_tab_len(t);

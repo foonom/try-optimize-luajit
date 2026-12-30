@@ -147,3 +147,137 @@ This is a draft and must be expanded upon and revised.
 - [ ] Re-analyze the previously completed tasks in TASKS.md and perhaps split the up into multiple files, maybe an old tasks file and a new TASKS.md which has the essential changes and long term tasks more clearly laid out.
 - [ ] Consider using PLAN.md to plan before acting, consider updating AGENTS.md to reflect such.
 - [ ] Consider using PROGRESS.md to show quick notes of progress, as TASKS.md is getting too verbose and BENCH_LOG.md was always verbose to begin with.
+
+## Archived `src/` optimization index (Ph36-Ph45)
+These entries were pruned from `TASKS.md` to keep the active queue short. Each
+one is a one-line pointer; the measurements, A/B tables and regression notes
+are in the matching `BENCH_LOG.md` phase section.
+
+- [x] Ph36 Chunked `string.rep` fill in `lj_buf_putstr_rep` (`547fb0c`)
+- [x] Ph37 Inline short-string compare in `lj_str_new` (`beedcab`)
+- [x] Ph38 Fold `#` of buffer construction chains in `lj_opt_fold` (`bbd22fb`)
+- [x] Ph39 Sink variable-size `table.new()` behind a range guard (`ee6db99`)
+- [x] Ph40 Fold `#` of `IR_XSNEW` (`ffi.string`, `buffer:get`) (`8601b18`)
+- [x] Ph41 SSE2 `math.ldexp()` for integer exponents (`7cb0629`)
+- [x] Ph42 Recycle swept short-string blocks through a bounded arena (`fa0ce98`)
+- [x] Ph42b Batch string-chain GC sweeps, 1/8 table-shrink hysteresis (`7b2ba25`)
+- [x] Ph42c Reuse a cdata `div` node for `%` (one 64-bit idiv less) (`76aa005`)
+- [x] Ph43 Integral fast path in `lj_strfmt_wfnum` (`fa7a7ad`)
+- [x] Ph44 Fast path for multiples of 1/8 in `lj_strfmt_wfnum` (`8026684`)
+- [x] Ph44b Out-of-line G14 fast paths restore `buffer:putf` (`339f81c`)
+- [x] Ph45 Two-digit pair-table integer writers (`4b015da`)
+
+## Archived `src/` optimization index (Ph46-Ph53)
+- [x] Ph46 Pattern prefix scans + literal/class expansion fast paths (`7dd7ba6`)
+- [x] Ph47 Inline short-string payload copy, no `memcpy` call up to 32 B (`2d24ef3`)
+- [x] Ph48 Adaptive pool budget + peak-gated intern-table shrink (`0958c7d`)
+- [x] Ph49 Inline the 1-8 byte short-key hash in `lj_str_new` (`eff5217`)
+- [x] Ph50 Const-int `%` magic fold + 3-op sign fixup (`5e9ab76`)
+- [x] Ph51 Compiled bracket classes in the pattern matcher (`c8ab398`)
+- [x] Ph52 Per-class bump chunks for fresh short strings (`0b67a4b`)
+- [x] Ph53 Upvalue-free FNEW closures + safe UCLO in traces (`0f52948`)
+
+## Archived `src/` optimization index (Ph54-Ph59)
+- [x] Ph54 Internalized `table.sort` comparator and array access (`0c31345`)
+- [x] Ph55 Inline sparse ARX hash for all >8 B keys + 32-byte inline compare (`86887bb`)
+- [x] Ph56 Two-digit decimal + byte-pair hex integer formatting (`9549343`)
+- [x] Ph57 Inline dead-string recycling in the GC string sweep (`08ff0b8`)
+- [x] Ph58 Cache parsed pattern prefixes + inline capture stack check (`7d345f9`)
+- [x] Ph59 COW/self-set fast paths in `buffer:set` (`9ae0ee2`)
+
+## Archived `src/` optimization index (Ph60)
+- [x] Ph60 Per-table `#t` border hint in `GCtab` (`78b09fd`)
+
+
+## Archived `src/` optimization index (Ph61-Ph67)
+- [x] Ph61 4-wide intern-chain sweep batching, no per-chain budget test (`c916391`)
+- [x] Ph62 compiled class descriptors for single tests, min-expand, default items and `%f` frontier (`de80b9c`)
+- [x] Ph63 dense-array `table.concat` fast path in `lj_buf_puttab()` (`325efb0`)
+- [x] Ph64 GC sweep prefetch + strong-table traverse split (`217730a`, part 1 `eee917f`)
+- [x] Ph65 pattern call-setup/slot caching + gsub replacement setup hoist (`8efba54`)
+- [x] Ph66 signature-indexed direct-mapped intern hit cache in `lj_str_new()` (`4faafb7`)
+- [x] Ph67 upvalue-capturing `BC_FNEW` recording + direct local-upvalue resolution (`140b4a6`)
+
+## Archived `src/` optimization index (Ph68-Ph72)
+- [x] Ph68 Reuse probed main hash node in table insertion (`984ad63`)
+- [x] Ph69 Digit-group reverse decimal writers in `lj_strfmt.c` (`929a880`)
+- [x] Ph70 Next-group GC string-sweep head prefetch + unchanged-head store skip (`05f20a8`)
+- [x] Ph71 Primary-only string intern chain walk gated on `g->str.second` (`42bd9e8`)
+- [x] Ph72 Allocator free small-chunk fast path + split consolidation helpers (`4f472db`)
+
+
+## Archived `src/` optimization index (Ph73-Ph83)
+- [x] Ph73 Split `lj_str_new()` miss path into cold noinline helper (`c1c800e`)
+- [x] Ph74 Cache `lj_str_haspattern()` in `GCstr.hashalg` bits with byte table (`0e1527f`)
+- [x] Ph75 Lean fixed-string `string.find()` leaf + inline arg fast paths (`1e3cf1b`)
+- [x] Ph76 Literal-run `match()` loop + long-run `gsub()` fast path (`cfc6527`)
+- [x] Ph77 Allocator smallbin/dv split + lean large-treebin merge checks (`61440a8`)
+- [x] Ph78 O(1) pattern capture tracking with pending/prevcap chain (`f4d8af4`)
+- [x] Ph79 `match()` tail fast paths, literal pre-dispatch, deferred class tests (`9f8449c`)
+- [x] Ph80 Word-wise lower/upper/reverse stores matching intern loads (`189c4a3`)
+- [x] Ph81 Specialized intern hit/miss paths + direct GC rescue check (`5891110`)
+- [x] Ph82 Inline small-table hash nodes + lean lifecycle free/dup (`02ff023`)
+- [x] Ph83 Lean GC sweep/mark traversal + regression (`35547a2`)
+
+## Archived `src/` optimization index (Ph85-Ph94 and Tasks 1-5)
+These entries were pruned from `TASKS.md` to keep the active queue short.
+Each one is a one-line pointer; the measurements, A/B tables and regression
+notes are in the matching `BENCH_LOG.md` phase/task section.
+
+- [x] Ph85 word-wise compiled-class scans + matrix regression (`d3974bc`)
+- [x] Ph86 shared inline digit writer + short buffer puts (`897a74f`)
+- [x] Ph87 out-of-line non-greedy `min_expand()` shrinks `match()` frame (`be6e13c`)
+- [x] Ph88 packed intern hit-cache low-16 tag + shared hash product (`3d2ef1b`)
+- [x] Ph89 cached single-class `find()`/`gsub()` pattern leaf (`2119e22`)
+- [x] Ph91 branchless short-string tail compare in `lj_str_cmp()` (`4d31dcb`)
+- [x] Task 1: quantified single-class `string.find()` leaf (`6c52457`)
+- [x] Task 2: capture-close retry fast path in `expand_capture_close()` (`99cf578`)
+- [x] Task 4: inline empty-main-slot string-key insert path (`965223f`)
+- [x] Task 5: Lua-comparator `table.sort` insertion-sort leaves (`b83e0b2`)
+
+## Archived `src/` optimization index (Ph95-Ph99)
+- [x] Ph95 Lean cached single-class `string.match()` leaf (`a85d988`)
+- [x] Ph96 Content-deduplicated compiled pattern-class cache (`9b9d0e8`)
+- [x] Ph97 Specialized all-string default `table.sort` path (`9c67337`)
+- [x] Ph98 Fast-path stock buffer userdata finalization (`357d709`)
+- [x] Ph99 Direct dense-integer array growth in `lj_tab_setinth()`/`lj_tab_newkey()` (`184dd34`)
+
+## Archived `src/` optimization index (Ph100-Ph104)
+- [x] Ph100 Inline capture result pushes in `push_onecapture()`/`push_captures()` (`951c218`)
+- [x] Ph101 Lean string/base-metatable `__index` lookup (`c817332`)
+- [x] Ph102 Word-wise dense-growth occupancy scan and nil fill (`9e1f92c`)
+- [x] Ph103 Lean anchored tokenizer pattern leaf (`4ca36a3`)
+- [x] Ph104 Dedicated class-run `string.gmatch` iterator leaf (`60b3b56`)
+
+## Archived `src/` optimization index (Ph106-Ph110)
+- [x] Ph106 Inline integer/nil helper fast paths (`6ef4bfa`)
+- [x] Ph107 Compiled class descriptors for short pattern remainders (`ebcc098`)
+- [x] Ph108 Direct string-receiver/string-key `BC_TGETS` fast path (`9271cda`)
+- [x] Ph109 Paired-digit short-decimal `lj_strscan_scan()` fast path (`8f5eef1`)
+- [x] Ph110 DSE call barrier preserving recorded UCLO frame-sync stores (`bbda27b`)
+
+## Archived `src/` optimization index (Ph111-Ph119)
+- [x] Ph111 Dense-array backward-shift fast path in `table.insert()` (`a893008`)
+- [x] Ph112 Direct fractional short-decimal fast path in `lj_strscan_scan()` (`4198bc1`)
+- [x] Ph113 Lean Lua-closure allocation in `lj_func_newL_gc()`/`func_newL()` (`5fe903a`)
+- [x] Ph114 Lean string-replacement loop in cached single-class `string.gsub()` leaf (`80bdde9`)
+- [x] Ph115 All-number default `table.sort()` comparator specialization (`dd2fb7c`)
+- [x] Ph116 Paired dense append/length fast path in `lj_tab.c` (`fde5210`)
+- [x] Ph117 Matcher close-tail helpers and tag-validated class aliases (`1e3b45c`)
+- [x] Ph118 Single-call 256-chain string-sweep batches (`e2bef7d`)
+- [x] Ph119 Lean short-string intern misses and pooled allocation (`a4b1133`)
+- [x] Two-operand string/number concat fast path in `lj_meta_cat()` (`fe0df96`; swept into loop-state commit)
+
+## Archived `src/` optimization index (Ph120-Ph124)
+- [x] Ph120 Dense-array direct-slot default `table.sort()` (`796e063`)
+- [x] Ph121 Batched quoted-string escape emission in `strfmt_putquotedlen()` (`35ba8e2`)
+- [x] Ph122 Adjacent single-byte class-pair dispatch in pattern matching (`22ca5d7`)
+- [x] Ph123 Chunked decimal accumulation and exact long-decimal scan in `lj_strscan_scan()` (`4a17d8f`)
+- [x] Ph124 Lean compiled-class capture leaves in `gmatch()`/`gsub()` (`d3cb8a1`)
+
+## Archived `src/` optimization index (Ph125-Ph129)
+- [x] Ph125 Dense direct-slot defaults for `table.sort()` (`ef32335`)
+- [x] Ph126 Generation-cached revalidation + lean class-run capture shapes (`5a62c9c`)
+- [x] Ph127 `string.format` literal-run/flagless parse + conversion fast paths (`b4105e1`)
+- [x] Ph128 Lean GC string-sweep chain links + large forward-merge bin check (`6c1460b`)
+- [x] Ph129 Compiled-class single-range run probes + hoisted multi-range end checks (`d455403`)

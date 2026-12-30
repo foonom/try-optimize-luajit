@@ -176,6 +176,7 @@ typedef struct CCallInfo {
   _(ANY,	lj_buf_putstr_rep,	3,   L, PGC, CCI_T) \
   _(ANY,	lj_buf_puttab,		5,   L, PGC, CCI_T) \
   _(BUFFER,	lj_bufx_set,		4,   S, NIL, 0) \
+  _(BUFFER,	lj_bufx_setstr,		2,  FS, NIL, 0) \
   _(BUFFFI,	lj_bufx_more,		2,  FS, INT, CCI_T) \
   _(BUFFER,	lj_serialize_put,	2,  FS, PGC, CCI_T) \
   _(BUFFER,	lj_serialize_get,	2,  FS, PTR, CCI_T) \
@@ -185,6 +186,8 @@ typedef struct CCallInfo {
   _(ANY,	lj_tab_new_ah,		3,   A, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_new1,		2,  FA, TAB, CCI_L|CCI_T) \
   _(ANY,	lj_tab_dup,		2,  FA, TAB, CCI_L|CCI_T) \
+  _(ANY,	lj_func_newL_jit,	4,   A, FUNC, CCI_L|CCI_T) \
+  _(ANY,	lj_func_closeuv,	2,  FS, NIL, CCI_L) \
   _(ANY,	lj_tab_clear,		1,  FS, NIL, 0) \
   _(ANY,	lj_tab_newkey,		3,   S, PGC, CCI_L|CCI_T) \
   _(ANY,	lj_tab_keyindex,	2,  FL, INT, 0) \

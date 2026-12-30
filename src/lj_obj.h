@@ -306,7 +306,7 @@ typedef uint32_t StrID;		/* String ID. */
 typedef struct GCstr {
   GCHeader;
   uint8_t reserved;	/* Used by lexer for fast lookup of reserved words. */
-  uint8_t hashalg;	/* Hash algorithm. */
+  uint8_t hashalg;	/* Hash alg, cached pattern bits, arena bit 7. */
   StrID sid;		/* Interned string ID. */
   StrHash hash;		/* Hash of string. */
   MSize len;		/* Size of string. */
@@ -506,6 +506,7 @@ typedef struct GCtab {
   MRef node;		/* Hash part. */
   uint32_t asize;	/* Size of array part (keys [0, asize-1]). */
   uint32_t hmask;	/* Hash part mask (size of hash part - 1). */
+  MSize lenhint;	/* Cached border for lj_tab_len (must be revalidated). */
 #if LJ_GC64
   MRef freetop;		/* Top of free elements. */
 #endif
@@ -618,28 +619,198 @@ typedef struct GCState {
 #endif
 } GCState;
 
+/* Direct-mapped cache of recent successful intern lookups. Each slot packs a
+** compact length/signature tag in its low 16 bits with a GCstr pointer in the
+** high 48 bits, indexed by a cheap content signature of the candidate string.
+** The tag rejects colliding or stale slots before the cached GCstr is
+** dereferenced; a surviving match is still verified by the full payload
+** compare. Because the signature is independent of the seeded chain hash, a
+** hit can skip hashing entirely; resizes/rehashes still clear the table for a
+** fresh hot set. The GC clears a slot when its string is recycled
+** (STR_CACHED marks cached strings).
+*/
+#define LJ_STRHIT_BITS		13
+#define LJ_STRHIT_N		(1u << LJ_STRHIT_BITS)
+typedef uint64_t StrHitSlot;
+
 /* String interning state. */
 typedef struct StrInternState {
   GCRef *tab;		/* String hash table anchors. */
   MSize mask;		/* String hash mask (size of hash table - 1). */
   MSize num;		/* Number of strings in hash table. */
+  MSize peak;		/* High-water mark of num since the last sweep. */
   StrID id;		/* Next string ID. */
   uint8_t idreseed;	/* String ID reseed counter. */
   uint8_t second;	/* String interning table uses secondary hashing. */
-  uint8_t unused1;
-  uint8_t unused2;
+  uint8_t poolfull;	/* Did the last string sweep overflow the pool? */
+  uint8_t poolpressure;	/* Consecutive string sweeps that overflowed it. */
   LJ_ALIGN(8) uint64_t seed;	/* Random string seed. */
 } StrInternState;
 
 /* Number of short-string size classes in the block recycling pool. String
 ** blocks are 4-byte granulated, so class N holds blocks of 4*N bytes.
+** The classes cover blocks up to ~1 KB, which keeps the temporaries built by
+** JSON/table.concat/inspect/tostring away from the general allocator.
 */
-#define LJ_STRPOOL_N		32
-#define LJ_STRPOOL_MAXBYTES	262144	/* Bytes retained per global state. */
-#define LJ_STRCHUNK_SIZE	8192	/* Arena chunk size. */
-#define LJ_STRCHUNK_MAX		(LJ_STRPOOL_MAXBYTES / LJ_STRCHUNK_SIZE)
+#define LJ_STRPOOL_N		257
+#define LJ_STRPOOL_MINBYTES	262144	/* Initial retention budget. */
+#define LJ_STRPOOL_MAXBYTES	4194304	/* Grown on demand, never exceeded. */
+#define LJ_STRPOOL_GROW_SWEEPS	8	/* Overflowing sweeps before growing. */
+#define LJ_STRCHUNK_SIZE	8192	/* Size of one bump chunk per class. */
+#define LJ_STRCHUNK_HDR		8	/* Chunk header: link to the next chunk. */
+
+/* Cache of bracket classes compiled to 256-bit accept maps. The pattern
+** matcher tests one class against many input bytes, so re-scanning the class
+** source for every byte is pure overhead. Slots are keyed and validated by
+** the class source bytes themselves (hashed by content), so any occurrence of
+** the same `%class' or `[...]' item in any pattern reuses one slot, and a
+** reused pattern-string address can never produce a false hit: the map is a
+** pure function of those bytes. The class end is the item length, so a hit
+** needs no pointer into the pattern that installed the slot.
+*/
+#define LJ_PCLASS_BITS		4
+#define LJ_PCLASS_N		(1 << LJ_PCLASS_BITS)
+#define LJ_PCLASS_MAXSRC	16	/* Longer classes keep the per-byte scan. */
+#define LJ_PCLASS_RANGES	4	/* Max half-split ranges for word scans. */
+
+typedef struct PClassSlot {
+  uint32_t hash;	/* Content hash of src (probe prefilter). */
+  uint32_t tag;		/* Install generation: changes on every reinstall. */
+  uint8_t len;		/* Item source length (0: slot is unused). */
+  uint8_t nranges;	/* Number of rlo/rhi pairs, 0: use scalar scan. */
+  uint8_t rlo[LJ_PCLASS_RANGES];  /* Inclusive range starts (split at 128). */
+  uint8_t rhi[LJ_PCLASS_RANGES];  /* Inclusive range ends (split at 128). */
+  uint8_t src[LJ_PCLASS_MAXSRC];  /* Source bytes, for the identity check. */
+  uint8_t map[256];	/* Accept table: map[c] is 1 if byte c matches. */
+} PClassSlot;
+
+/* Direct-mapped memo from a pattern item occurrence pointer to the
+** content-keyed class slot holding its descriptor. The slot source bytes
+** are re-validated on every hit, so reused pattern-string addresses or an
+** evicted slot can never return a stale map.
+*/
+typedef struct PClassAlias {
+  const char *p;	/* Pattern item occurrence pointer (NULL: unused). */
+  PClassSlot *pc;	/* Resolved content-keyed class slot. */
+  uint32_t tag;		/* PClassSlot install tag at resolution. */
+} PClassAlias;
+
+/* Cache of parsed pattern prefixes (leading captures and first item). gmatch
+** calls pattern_prefix() for every yielded match with the same pattern, so a
+** hash of the pattern string picks a slot directly. The pattern string object
+** is part of the key and the whole cache is dropped at the start of the GC
+** string sweep (before any dead string is recycled), so a reused address can
+** never produce a stale hit. The resolved leading class descriptor and its
+** install tag are cached alongside, so repeated calls seed MatchState.pc_memo
+** and skip bclass_slot() probing.
+*/
+#define LJ_PPFX_BITS		4
+#define LJ_PPFX_N		(1 << LJ_PPFX_BITS)
+#define LJ_PPFX_MASK		(LJ_PPFX_N - 1)
+
+#define lj_ppfx_hash(pat) \
+  (((uint32_t)(uintptr_t)(pat) * 2654435761u) >> (32 - LJ_PPFX_BITS))
+
+typedef struct PPfxSlot {
+  const char *p;	/* Pattern prefix start key pointer (past any '^'). */
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  PClassSlot *pc;	/* Resolved leading class descriptor, if any. */
+  uint32_t ptag;	/* PClassSlot install tag at resolution. */
+  uint32_t poff;	/* Offset of first consuming item from p. */
+  uint32_t eoff;	/* Offset of classend() result from p. */
+  uint8_t kind;		/* PAT_NONE, PAT_LITERAL, PAT_SINGLE or PAT_FRONTIER. */
+  uint8_t c;		/* Literal byte for PAT_LITERAL. */
+} PPfxSlot;
+
+/* Cache of parsed anchored pattern leaves (`^class+', `^class', and
+** `^class class[?*+]' with compiled class descriptors). Keyed by the
+** interned pattern string object and cleared at the start of the GC string
+** sweep before any string can be recycled.
+*/
+#define LJ_APAT_BITS		5
+#define LJ_APAT_N		(1 << LJ_APAT_BITS)
+#define LJ_APAT_MASK		(LJ_APAT_N - 1)
+#define lj_apat_hash(pat)	lj_ppfx_hash(pat)
+
+typedef struct APatSlot {
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  const char *p1;	/* First class item source (inside pat). */
+  const char *p2;	/* Second class item source (inside pat). */
+  PClassSlot *pc1;	/* Compiled first class descriptor. */
+  PClassSlot *pc2;	/* Compiled second class descriptor. */
+  uint32_t tag1;	/* PClassSlot install tag at resolution. */
+  uint32_t tag2;	/* PClassSlot install tag at resolution. */
+  uint8_t len1;		/* First item source length. */
+  uint8_t len2;		/* Second item source length. */
+  uint8_t kind;		/* 0: unsupported, 1: one item, 2: two items. */
+  uint8_t q1;		/* Quantifier after item1 (0, '?', '*', '+'). */
+  uint8_t q2;		/* Quantifier after item2 (0, '?', '*', '+'). */
+} APatSlot;
+
+/* Cache of compiled class descriptors for single-class `+' gmatch()
+** iterators. Keyed by the interned pattern string object and cleared at the
+** start of the GC string sweep before any string can be recycled. The
+** descriptor tag is revalidated on every yield, so an evicted class slot is
+** re-resolved instead of testing a stale accept map.
+*/
+#define LJ_GPAT_BITS		5
+#define LJ_GPAT_N		(1 << LJ_GPAT_BITS)
+#define LJ_GPAT_MASK		(LJ_GPAT_N - 1)
+#define lj_gpat_hash(pat)	lj_ppfx_hash(pat)
+
+typedef struct GPatSlot {
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  PClassSlot *pc;	/* Compiled class descriptor, NULL for long classes. */
+  uint32_t ptag;	/* PClassSlot install tag at resolution. */
+} GPatSlot;
+
+/* Cache of parsed simple class-run capture patterns for the gmatch, gsub and
+** find capture leaves: literal runs around up to three `(class-run)' captures.
+** Keyed by the interned pattern string object and cleared at the start of the
+** GC string sweep before any string can be recycled. Each class descriptor is
+** cached with its install tag, and the slot records the class-slot install
+** generation at its last full validation, so callbacks or other patterns
+** cannot leave a stale accept map while unchanged generations skip the
+** per-item tag walk.
+*/
+#define LJ_GCAP_BITS		4
+#define LJ_GCAP_N		(1 << LJ_GCAP_BITS)
+#define LJ_GCAP_MASK		(LJ_GCAP_N - 1)
+#define lj_gcap_hash(pat)	lj_ppfx_hash(pat)
+
+typedef struct GCapItem {
+  PClassSlot *pc;	/* Compiled class descriptor. */
+  const char *p;	/* Class item source bytes inside the pattern. */
+  uint32_t tag;		/* PClassSlot install tag at resolution. */
+  uint16_t len;		/* Class item source length. */
+  uint8_t q;		/* Quantifier: 0, '?', '*' or '+'. */
+} GCapItem;
+
+typedef struct GCapTrace {
+  GCapItem item[2];	/* One or two class items in the capture. */
+  uint8_t nitem;	/* Number of class items (1 or 2). */
+} GCapTrace;
+
+typedef struct GCapSlot {
+  GCstr *pat;		/* Pattern string object; NULL when unused. */
+  const char *lit[4];	/* Literal runs before/between/after captures. */
+  uint32_t litlen[4];	/* Literal run lengths. */
+  GCapTrace cap[3];	/* Parsed captures. */
+  uint32_t gen;		/* pclass_gen at last successful revalidation. */
+  uint8_t ncap;		/* Number of captures (0..3). */
+  uint8_t kind;		/* 0: unsupported, 1: simple capture pattern. */
+} GCapSlot;
 
 /* Global state, shared by all threads of a Lua universe. */
+/* Per-size-class short-string free list and bump chunk pointers. Keeping the
+** three pointers adjacent lets the allocator address one class with a single
+** scaled index and keeps pool/bump/end in the same cache line on refill. */
+typedef struct StrClass {
+  void *pool;		/* Recycled block free list. */
+  char *bump;		/* Next free byte in the class bump chunk. */
+  char *end;		/* End of the class bump chunk. */
+} StrClass;
+
 typedef struct global_State {
   lua_Alloc allocf;	/* Memory allocator. */
   void *allocd;		/* Memory allocator data. */
@@ -670,11 +841,20 @@ typedef struct global_State {
   MRef ctype_state;	/* Pointer to C type state. */
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
-  void *strpool[LJ_STRPOOL_N];	/* Recycled short-string block free lists. */
-  char *strbump;		/* Next free byte in the current arena chunk. */
-  char *strend;			/* End of the current arena chunk. */
-  char *strchunks[LJ_STRCHUNK_MAX];  /* Arena chunks, released at close. */
-  uint8_t strnchunks;		/* Number of arena chunks in use. */
+  StrClass strclass[LJ_STRPOOL_N]; /* Short-string pool per size class. */
+  char *strchunks;		/* Arena chunk list, linked through the chunks. */
+  MSize strpoolbytes;		/* Bytes retained in the non-arena free lists. */
+  MSize strchunkbytes;		/* Bytes held in arena chunks. */
+  MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
+  PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
+  PClassAlias pclass_alias[LJ_PCLASS_N];  /* Occurrence-pointer memo. */
+  uint32_t pclass_gen;		/* Class-slot install generation. */
+  uint8_t pclass_rr;		/* Round-robin victim once full. */
+  PPfxSlot ppfx[LJ_PPFX_N];  /* Parsed pattern prefixes. */
+  APatSlot apat[LJ_APAT_N];  /* Parsed anchored pattern leaves. */
+  GPatSlot gpat[LJ_GPAT_N];  /* gmatch single-class descriptor cache. */
+  GCapSlot gcap[LJ_GCAP_N];  /* gmatch/gsub/find class-capture cache. */
+  StrHitSlot strhit[LJ_STRHIT_N];  /* Packed intern hit cache. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

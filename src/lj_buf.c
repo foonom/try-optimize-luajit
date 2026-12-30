@@ -14,6 +14,10 @@
 #include "lj_tab.h"
 #include "lj_strfmt.h"
 
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+#include <emmintrin.h>
+#endif
+
 /* -- Buffer management --------------------------------------------------- */
 
 static void buf_grow(SBuf *sb, MSize sz)
@@ -106,17 +110,48 @@ char * LJ_FASTCALL lj_buf_tmp(lua_State *L, MSize sz)
   return lj_buf_need(sb, sz);
 }
 
-#if LJ_HASBUFFER && LJ_HASJIT
+#if LJ_HASBUFFER
 void lj_bufx_set(SBufExt *sbx, const char *p, MSize len, GCobj *ref)
 {
   lua_State *L = sbufL(sbx);
-  lj_bufx_free(L, sbx);
-  lj_bufx_set_cow(L, sbx, p, len);
+  if (LJ_LIKELY(sbufiscow(sbx))) {
+    /* Already borrowed: replacing the reference needs neither a free nor a
+    ** trip through reset/init, only the new range and the GC barrier.
+    */
+    sbx->r = sbx->b = (char *)p;
+    sbx->w = sbx->e = (char *)p + len;
+  } else {
+    lj_bufx_free(L, sbx);
+    lj_bufx_set_cow(L, sbx, p, len);
+  }
   setgcref(sbx->cowref, ref);
   lj_gc_objbarrier(L, (GCudata *)sbx - 1, ref);
 }
 
-#if LJ_HASFFI
+void LJ_FASTCALL lj_bufx_setstr(SBufExt *sbx, GCstr *s)
+{
+  lua_State *L = sbufL(sbx);
+  GCobj *ref = obj2gco(s);
+  const char *p = strdata(s);
+  MSize len = s->len;
+  if (LJ_LIKELY(sbufiscow(sbx))) {
+    if (LJ_LIKELY(gcref(sbx->cowref) == ref)) {
+      /* Self-set: the string and its writable region are already anchored.
+      ** Only restore the read pointer, which skip/get may have advanced. */
+      sbx->r = sbx->b;
+      return;
+    }
+    sbx->r = sbx->b = (char *)p;
+    sbx->w = sbx->e = (char *)p + len;
+  } else {
+    lj_bufx_free(L, sbx);
+    lj_bufx_set_cow(L, sbx, p, len);
+  }
+  setgcref(sbx->cowref, ref);
+  lj_gc_objbarrier(L, (GCudata *)sbx - 1, ref);
+}
+
+#if LJ_HASJIT && LJ_HASFFI
 MSize LJ_FASTCALL lj_bufx_more(SBufExt *sbx, MSize sz)
 {
   lj_buf_more((SBuf *)sbx, sz);
@@ -156,7 +191,10 @@ SBuf * LJ_FASTCALL lj_buf_putchar(SBuf *sb, int c)
 }
 #endif
 
-SBuf * LJ_FASTCALL lj_buf_putstr(SBuf *sb, GCstr *s)
+/* Cold grow/long-copy path for lj_buf_putstr(). Keeping it out of line lets
+** the common short-string path inline its copy without saving registers for
+** a libc memcpy call. */
+static LJ_NOINLINE SBuf *lj_buf_putstr_slow(SBuf *sb, GCstr *s)
 {
   MSize len = s->len;
   char *w = lj_buf_more(sb, len);
@@ -165,15 +203,111 @@ SBuf * LJ_FASTCALL lj_buf_putstr(SBuf *sb, GCstr *s)
   return sb;
 }
 
+SBuf * LJ_FASTCALL lj_buf_putstr(SBuf *sb, GCstr *s)
+{
+  MSize len = s->len;
+  char *w = sb->w;
+  if (LJ_LIKELY(len <= 16 && len <= (MSize)(sb->e - w))) {
+    const char *q = strdata(s);
+    if (len >= 8) {
+      uint64_t a = lj_getu64(q), b = lj_getu64(q+len-8);
+      memcpy(w, &a, 8);
+      memcpy(w+len-8, &b, 8);
+    } else if (len >= 4) {
+      uint32_t a = lj_getu32(q), b = lj_getu32(q+len-4);
+      memcpy(w, &a, 4);
+      memcpy(w+len-4, &b, 4);
+    } else if (len >= 2) {
+      uint16_t a = lj_getu16(q), b = lj_getu16(q+len-2);
+      memcpy(w, &a, 2);
+      memcpy(w+len-2, &b, 2);
+    } else if (len == 1) {
+      *w = *q;
+    }
+    sb->w = w + len;
+    return sb;
+  }
+  return lj_buf_putstr_slow(sb, s);
+}
+
 /* -- High-level buffer put operations ------------------------------------ */
+
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+/* Case-convert four bytes at once: ASCII A-Z -> a-z (up == 0) or a-z -> A-Z
+** (up != 0), leaving every other byte untouched. The bounded unsigned range
+** test is done on all four lanes without branches. */
+static LJ_AINLINE uint32_t buf_case4(uint32_t x, int up)
+{
+  __m128i v = _mm_cvtsi32_si128((int)x);
+  __m128i t = _mm_sub_epi8(v, _mm_set1_epi8(up ? 0x61 : 0x41));
+  __m128i m = _mm_cmpeq_epi8(_mm_min_epu8(t, _mm_set1_epi8(25)), t);
+  __m128i b = _mm_and_si128(m, _mm_set1_epi8(0x20));
+  return (uint32_t)_mm_cvtsi128_si32(up ? _mm_sub_epi8(v, b)
+					: _mm_add_epi8(v, b));
+}
+
+/* Case-convert a whole string into a buffer, four bytes per step and with an
+** overlapping final word for lengths >= 8. The result ends up in 4-byte
+** stores matching the first/last-word loads lj_str_new() uses, so a string
+** interned right after this forwards those loads instead of waiting for a
+** chain of byte-wide stores to drain. */
+static LJ_AINLINE char *buf_case_str(const char *q, MSize len,
+				     int up, char *w, char *e)
+{
+  if (LJ_LIKELY(len >= 8)) {
+    MSize i = 0;
+    for (; i + 4 < len; i += 4) {
+      uint32_t x = buf_case4(lj_getu32(q+i), up);
+      memcpy(w+i, &x, 4);
+    }
+    {
+      uint32_t x = buf_case4(lj_getu32(q+len-4), up);
+      memcpy(w+len-4, &x, 4);
+    }
+    return e;
+  }
+  if (!up) {
+    for (; w < e; w++, q++) {
+      uint32_t c = *(unsigned char *)q;
+      if (c >= 'A' && c <= 'Z') c += 0x20;
+      *w = (char)c;
+    }
+  } else {
+    for (; w < e; w++, q++) {
+      uint32_t c = *(unsigned char *)q;
+      if (c >= 'a' && c <= 'z') c -= 0x20;
+      *w = (char)c;
+    }
+  }
+  return w;
+}
+#endif
 
 SBuf * LJ_FASTCALL lj_buf_putstr_reverse(SBuf *sb, GCstr *s)
 {
   MSize len = s->len;
   char *w = lj_buf_more(sb, len), *e = w+len;
-  const char *q = strdata(s)+len-1;
+  const char *q = strdata(s);
+  if (LJ_LIKELY(len >= 8)) {
+    /* Each 4-byte source chunk maps to the mirrored 4-byte destination chunk
+    ** byte-reversed; the tail uses an overlapping last-word store. The store
+    ** width matches the first/last-word loads lj_str_new() uses, so a string
+    ** interned right after this does not wait on a partial store forward. */
+    MSize i = 0;
+    for (; i + 4 < len; i += 4) {
+      uint32_t x = lj_bswap(lj_getu32(q+len-4-i));
+      memcpy(w+i, &x, 4);
+    }
+    {
+      uint32_t x = lj_bswap(lj_getu32(q));
+      memcpy(w+len-4, &x, 4);
+    }
+    sb->w = e;
+    return sb;
+  }
+  q += len;
   while (w < e)
-    *w++ = *q--;
+    *w++ = *--q;
   sb->w = w;
   return sb;
 }
@@ -183,6 +317,12 @@ SBuf * LJ_FASTCALL lj_buf_putstr_lower(SBuf *sb, GCstr *s)
   MSize len = s->len;
   char *w = lj_buf_more(sb, len), *e = w+len;
   const char *q = strdata(s);
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+  if (LJ_LIKELY(len >= 8)) {
+    sb->w = buf_case_str(q, len, 0, w, e);
+    return sb;
+  }
+#endif
   for (; w < e; w++, q++) {
     uint32_t c = *(unsigned char *)q;
 #if LJ_TARGET_PPC
@@ -201,6 +341,12 @@ SBuf * LJ_FASTCALL lj_buf_putstr_upper(SBuf *sb, GCstr *s)
   MSize len = s->len;
   char *w = lj_buf_more(sb, len), *e = w+len;
   const char *q = strdata(s);
+#if LJ_TARGET_X64 || LJ_TARGET_X86
+  if (LJ_LIKELY(len >= 8)) {
+    sb->w = buf_case_str(q, len, 1, w, e);
+    return sb;
+  }
+#endif
   for (; w < e; w++, q++) {
     uint32_t c = *(unsigned char *)q;
 #if LJ_TARGET_PPC
@@ -251,29 +397,69 @@ SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
 {
   MSize seplen = sep ? sep->len : 0;
   if (i <= e) {
+    char *w = sb->w, *send = sb->e;
+    const char *sepp = seplen ? strdata(sep) : NULL;
+    TValue *tv = NULL, *tvend = NULL;
+    /* Fast path: iterate the contiguous array part directly. */
+    if (inarray(t, i)) {
+      tv = arrayslot(t, i);
+      tvend = arrayslot(t, 0) + t->asize;
+    }
     for (;;) {
-      cTValue *o = lj_tab_getint(t, i);
-      char *w;
-      if (!o) {
-      badtype:  /* Error: bad element type. */
-	sb->w = (char *)(intptr_t)i;  /* Store failing index. */
-	return NULL;
-      } else if (tvisstr(o)) {
-	MSize len = strV(o)->len;
-	w = lj_buf_wmem(lj_buf_more(sb, len + seplen), strVdata(o), len);
+      cTValue *o;
+      MSize need;
+      if (LJ_LIKELY(tv != NULL && tv < tvend)) {
+	o = tv++;
+      } else {
+	o = lj_tab_getint(t, i);
+	if (!o) {
+	badtype:  /* Error: bad element type. */
+	  sb->w = (char *)(intptr_t)i;  /* Store failing index. */
+	  return NULL;
+	}
+      }
+      if (tvisstr(o)) {
+	GCstr *s = strV(o);
+	MSize len = s->len;
+	need = len + seplen;
+	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
+	  sb->w = w;
+	  w = lj_buf_more(sb, need);
+	  send = sb->e;
+	}
+	w = lj_buf_wmem(w, strdata(s), len);
       } else if (tvisint(o)) {
-	w = lj_strfmt_wint(lj_buf_more(sb, STRFMT_MAXBUF_INT+seplen), intV(o));
+	need = STRFMT_MAXBUF_INT + seplen;
+	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
+	  sb->w = w;
+	  w = lj_buf_more(sb, need);
+	  send = sb->e;
+	}
+	w = lj_strfmt_wint(w, intV(o));
       } else if (tvisnum(o)) {
-	w = lj_buf_more(lj_strfmt_putfnum(sb, STRFMT_G14, numV(o)), seplen);
+	need = STRFMT_MAXBUF_NUM + seplen;
+	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
+	  sb->w = w;
+	  w = lj_buf_more(sb, need);
+	  send = sb->e;
+	}
+	sb->w = w;
+	w = lj_strfmt_putfnum(sb, STRFMT_G14, numV(o))->w;
+	send = sb->e;
       } else {
 	goto badtype;
       }
-      if (i++ == e) {
+      if (i == e) {
 	sb->w = w;
 	break;
       }
-      if (seplen) w = lj_buf_wmem(w, strdata(sep), seplen);
-      sb->w = w;
+      i++;
+      if (seplen) {
+	if (seplen == 1)
+	  *w++ = *sepp;
+	else
+	  w = lj_buf_wmem(w, sepp, seplen);
+      }
     }
   }
   return sb;
