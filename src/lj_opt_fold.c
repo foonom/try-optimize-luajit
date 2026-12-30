@@ -2399,6 +2399,19 @@ LJFOLDF(fload_str_len_tostr)
   return NEXTFOLD;
 }
 
+/* string.char() with 2..4 arguments calls a helper that interns a string of a
+** fixed number of bytes, so its length is known at record time. */
+LJFOLD(FLOAD CALLN IRFL_STR_LEN)
+LJFOLDF(fload_str_len_chars)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD)) {
+    uint32_t id = fleft->op2;
+    if (id >= IRCALL_lj_strfmt_chars2 && id <= IRCALL_lj_strfmt_chars4)
+      return INTFOLD((int32_t)(id - IRCALL_lj_strfmt_chars2 + 2));
+  }
+  return NEXTFOLD;
+}
+
 /* Check whether the length of a string buffer construction chain is known.
 ** Only chains rooted at an empty (RESET) buffer and built from puts of known
 ** length qualify: constant strings, TOSTR of a char, SNEW with its length

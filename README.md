@@ -9,14 +9,15 @@ suite, a small TAP unit suite, and a vendored external test corpus.
 
 On this host, the latest pinned comparison against pristine upstream `b82d612`
 over **103 benchmarks** in **24 benchmark files** measures the optimized tree
-at **0.688921 geometric mean (-31.11%)**, with all 103 checksums identical.
+at **0.678712 geometric mean (-32.13%)**, with all 103 checksums identical.
 The gain is real but concentrated in string/pattern/table/FFI/formatting fast
 paths rather than a uniformly faster interpreter; `SHOWCASE.md` gives the
 per-row detail, the noise and invocation-layout caveats, and the full
 methodology. `BENCH_LOG.md` holds every recorded report, and `TASKS.md` is the
-task queue and index. The latest phase-136 change (fused explicit `next(t, k)`
-key lookup/traversal) measures **-2.60%** on `iter/next` in a targeted 15-pair
-A/B and is neutral-to-small-positive on the full suite.
+task queue and index. The latest phase-137 change (direct 2..4-argument
+`string.char()` interning helpers) measures **-57.57%** on `strfast/char` in a
+targeted 15-pair A/B, is neutral on the other 102 rows (-0.0421% geomean) and
+lowers the five-round full-suite total by 0.64%.
 
 ## Requirements
 
@@ -40,7 +41,7 @@ its last line. It is the single pass/fail entry point used by CI.
 | --- | --- | --- |
 | Build | `make`, then `./src/luajit -e 'assert(1 + 1 == 2)'` | the VM builds and starts |
 | Unit | every `test/unit/*.lua` | core language, `bit`, `jit` and FFI basics through the shared TAP helper |
-| Regression | `test/regression/run.lua` | 146 files covering JIT/interpreter parity, closed-form properties and dispatch checks for the exact code the benchmarks time, plus gates for the harness itself |
+| Regression | `test/regression/run.lua` | 147 files covering JIT/interpreter parity, closed-form properties and dispatch checks for the exact code the benchmarks time, plus gates for the harness itself |
 | Corpus | `test/luajit-test/run.lua` | 504/508 vendored tests pass; the 4 allowlisted 2016-era expectations are documented, and a stale allowlist fails the build |
 
 Each regression test runs in its own interpreter process, so a crash or a
@@ -89,7 +90,7 @@ add a benchmark.
 | `src/` | modified LuaJIT 2.1 VM: upstream `b82d612` plus the optimizations recorded in `SHOWCASE.md` and `BENCH_LOG.md` |
 | `bench/` | benchmark files, shared driver `bench/lib/bench.lua`, `-jv` parser `bench/lib/jv.lua`, report script `bench/run_bench.sh` |
 | `test/unit/` | TAP unit suite and its helper `test/unit/lib/tap.lua` |
-| `test/regression/` | runner `test/regression/run.lua`, shared helpers, `test/regression/tests/` (146 files) |
+| `test/regression/` | runner `test/regression/run.lua`, shared helpers, `test/regression/tests/` (147 files) |
 | `test/luajit-test/` | vendored external corpus plus its allowlist wrapper |
 | `doc/` | upstream LuaJIT documentation (`doc/luajit.html`) |
 | `BENCH_LOG.md` | every recorded benchmark report and the measurement notes |

@@ -921,6 +921,35 @@ GCstr * LJ_FASTCALL lj_strfmt_char(lua_State *L, int c)
   buf[0] = c;
   return lj_str_new(L, buf, 1);
 }
+
+GCstr * LJ_FASTCALL lj_strfmt_chars2(lua_State *L, int32_t c0, int32_t c1)
+{
+  char buf[2];
+  buf[0] = (char)c0;
+  buf[1] = (char)c1;
+  return lj_str_new(L, buf, 2);
+}
+
+GCstr * LJ_FASTCALL lj_strfmt_chars3(lua_State *L, int32_t c0, int32_t c1,
+				     int32_t c2)
+{
+  char buf[3];
+  buf[0] = (char)c0;
+  buf[1] = (char)c1;
+  buf[2] = (char)c2;
+  return lj_str_new(L, buf, 3);
+}
+
+GCstr * LJ_FASTCALL lj_strfmt_chars4(lua_State *L, int32_t c0, int32_t c1,
+				     int32_t c2, int32_t c3)
+{
+  char buf[4];
+  buf[0] = (char)c0;
+  buf[1] = (char)c1;
+  buf[2] = (char)c2;
+  buf[3] = (char)c3;
+  return lj_str_new(L, buf, 4);
+}
 #endif
 
 /* Raw conversion of object to string. */

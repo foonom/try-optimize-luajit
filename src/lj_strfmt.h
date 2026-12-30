@@ -118,6 +118,13 @@ LJ_FUNCA GCstr * LJ_FASTCALL lj_strfmt_num(lua_State *L, cTValue *o);
 LJ_FUNCA GCstr * LJ_FASTCALL lj_strfmt_number(lua_State *L, cTValue *o);
 #if LJ_HASJIT
 LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_char(lua_State *L, int c);
+LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_chars2(lua_State *L, int32_t c0,
+					     int32_t c1);
+LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_chars3(lua_State *L, int32_t c0,
+					     int32_t c1, int32_t c2);
+LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_chars4(lua_State *L, int32_t c0,
+					     int32_t c1, int32_t c2,
+					     int32_t c3);
 #endif
 LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_obj(lua_State *L, cTValue *o);
 

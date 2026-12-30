@@ -9,7 +9,8 @@
 --
 --   * string.byte -> IR_STRREF + IR_XLOAD of a single byte (the one-character
 --     case of recff_string_range),
---   * string.char -> IR_TOSTR per argument plus IR_BUFPUT / IR_BUFSTR,
+--   * string.char -> one direct fixed-length intern helper call for 2..4
+--     arguments (IR_TOSTR plus IR_BUFPUT / IR_BUFSTR otherwise),
 --   * string.sub  -> IR_SNEW over the string's bytes (recff_string_range's
 --     string path),
 --   * string.rep  -> IRCALL_lj_buf_putstr_rep plus IR_BUFSTR.

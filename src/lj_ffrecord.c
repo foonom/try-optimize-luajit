@@ -954,7 +954,29 @@ static void LJ_FASTCALL recff_string_range(jit_State *J, RecordFFData *rd)
 static void LJ_FASTCALL recff_string_char(jit_State *J, RecordFFData *rd)
 {
   TRef k255 = lj_ir_kint(J, 255);
-  BCReg i;
+  BCReg i, n = 0;
+  while (J->base[n] != 0) n++;
+  if (n >= 2 && n <= 4) {
+    /* Build and intern the 2..4-byte string with one direct helper call
+    ** instead of allocating temporary char strings and a global buffer.
+    */
+    for (i = 0; i < n; i++) {
+      TRef tr = lj_opt_narrow_toint(J, J->base[i]);
+      emitir(IRTGI(IR_ULE), tr, k255);
+      J->base[i] = tr;
+    }
+    if (n == 2) {
+      J->base[0] = lj_ir_call(J, IRCALL_lj_strfmt_chars2,
+			      J->base[0], J->base[1]);
+    } else if (n == 3) {
+      J->base[0] = lj_ir_call(J, IRCALL_lj_strfmt_chars3,
+			      J->base[0], J->base[1], J->base[2]);
+    } else {
+      J->base[0] = lj_ir_call(J, IRCALL_lj_strfmt_chars4,
+			      J->base[0], J->base[1], J->base[2], J->base[3]);
+    }
+    return;
+  }
   for (i = 0; J->base[i] != 0; i++) {  /* Convert char values to strings. */
     TRef tr = lj_opt_narrow_toint(J, J->base[i]);
     emitir(IRTGI(IR_ULE), tr, k255);
