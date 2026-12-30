@@ -697,6 +697,11 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov RC, RA				// ... in [RC]
   |  mov PC, [RB-24]			// Restore PC from [cont|PC].
   |  mov RA, qword [RB-32]		// May be negative on WIN64 with debug.
+  |.if JIT
+  |  lea TMPR, [->cont_stitch]
+  |  cmp RA, TMPR
+  |  je >2				// Stitched continuation loads KBASE lazily.
+  |.endif
   |.if FFI
   |  cmp RA, 1
   |  jbe >1
@@ -707,6 +712,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  // BASE = base, RC = result, RB = meta base
   |  jmp RA				// Jump to continuation.
+  |.if JIT
+  |2:
+  |  jmp RA
+  |.endif
   |
   |.if FFI
   |1:
@@ -1641,7 +1650,12 @@ static void build_subroutines(BuildCtx *ctx)
   |
   |  mov RB, BASE
   |  sub RB, RA
-  |5:  // Move results from coroutine.
+  |  mov RD, [RA]			// Move first result from coroutine.
+  |  mov [RA+RB], RD
+  |  cmp PCd, 1
+  |  je >6
+  |  add RA, 8
+  |5:  // Move remaining results from coroutine.
   |  mov RD, [RA]
   |  mov [RA+RB], RD
   |  add RA, 8
@@ -1707,9 +1721,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov L:RB->base, BASE
   |  lea RD, [BASE+NARGS:RD*8-8]
   |  mov L:RB->top, RD
-  |  xor RDd, RDd
-  |  mov aword L:RB->cframe, RD
-  |  mov al, LUA_YIELD
+  |  mov aword L:RB->cframe, 0
+  |  mov eax, LUA_YIELD
   |  mov byte L:RB->status, al
   |  jmp ->vm_leave_unw
   |
@@ -2384,7 +2397,13 @@ static void build_subroutines(BuildCtx *ctx)
   |  lea RA, [BASE+RA*8]		// Call base.
   |  sub TMPRd, 1
   |  jz >2
-  |1:  // Move results down.
+  |  mov RB, [RC]			// Move first result down.
+  |  mov [RA], RB
+  |  add RA, 8
+  |  sub TMPRd, 1
+  |  jz >2
+  |  add RC, 8
+  |1:  // Move remaining results down.
   |  mov RB, [RC]
   |  mov [RA], RB
   |  add RC, 8
@@ -2392,20 +2411,21 @@ static void build_subroutines(BuildCtx *ctx)
   |  sub TMPRd, 1
   |  jnz <1
   |2:
-  |  movzx RCd, PC_RA
   |  movzx RBd, PC_RB
-  |  add RC, RB
-  |  lea RC, [BASE+RC*8-8]
+  |  sub RBd, MULTRES
+  |  jbe >3				// Less/equal results wanted?
+  |9:  // Fill up results with nil.
+  |  mov aword [RA], LJ_TNIL
+  |  add RA, 8
+  |  sub RBd, 1
+  |  jnz <9
   |3:
-  |  cmp RC, RA
-  |  ja >9				// More results wanted?
-  |
   |  test TRACE:ITYPE, TRACE:ITYPE
-  |  jz ->cont_nop
+  |  jz >8
   |  movzx RBd, word TRACE:ITYPE->traceno
   |  movzx RDd, word TRACE:ITYPE->link
   |  cmp RDd, RBd
-  |  je ->cont_nop			// Blacklisted.
+  |  je >8				// Blacklisted.
   |  test RDd, RDd
   |  jne =>BC_JLOOP			// Jump to stitched trace.
   |
@@ -2418,12 +2438,12 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov aword [DISPATCH+DISPATCH_J(L)], L:RB
   |  call extern lj_dispatch_stitch	// (jit_State *J, const BCIns *pc)
   |  mov BASE, L:RB->base
+  |8:  // Need KBASE for interpreter continuation.
+  |  mov LFUNC:KBASE, [BASE-16]
+  |  cleartp LFUNC:KBASE
+  |  mov KBASE, LFUNC:KBASE->pc
+  |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  jmp ->cont_nop
-  |
-  |9:  // Fill up results with nil.
-  |  mov aword [RA], LJ_TNIL
-  |  add RA, 8
-  |  jmp <3
   |.endif
   |
   |->vm_profhook:			// Dispatch target for profiler hook.
@@ -2529,10 +2549,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp RDd, -LUA_ERRERR; jae >9	// Check for error from exit.
   |  mov L:RB, SAVE_L
   |  mov MULTRES, RDd
-  |  mov LFUNC:KBASE, [BASE-16]
-  |  cleartp LFUNC:KBASE
-  |  mov KBASE, LFUNC:KBASE->pc
-  |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  mov L:RB->base, BASE
   |  mov qword [DISPATCH+DISPATCH_GL(jit_base)], 0
   |  set_vmstate INTERP
@@ -2545,12 +2561,19 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp MULTRES, -17			// Static dispatch?
   |  je >5
   |  cmp OP, BC_FUNCF			// Function header?
-  |  jb >3
+  |  jb >6
   |  cmp OP, BC_FUNCC+2			// Fast function?
   |  jae >4
   |2:
   |  mov RCd, MULTRES			// RC/RD holds nres+1.
   |3:
+  |  jmp aword [DISPATCH+OP*8]
+  |
+  |6:  // Normal bytecode needs KBASE for the current frame.
+  |  mov LFUNC:KBASE, [BASE-16]
+  |  cleartp LFUNC:KBASE
+  |  mov KBASE, LFUNC:KBASE->pc
+  |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  jmp aword [DISPATCH+OP*8]
   |
   |4:  // Check frame below fast function.
@@ -2567,6 +2590,10 @@ static void build_subroutines(BuildCtx *ctx)
   |  jmp <2
   |
   |5:  // Dispatch to static entry of original ins replaced by BC_JLOOP.
+  |  mov LFUNC:KBASE, [BASE-16]
+  |  cleartp LFUNC:KBASE
+  |  mov KBASE, LFUNC:KBASE->pc
+  |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  mov RA, [DISPATCH+DISPATCH_J(trace)]
   |  mov TRACE:RA, [RA+RD*8]
   |  mov RCd, TRACE:RA->startins
