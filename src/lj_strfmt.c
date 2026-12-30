@@ -950,6 +950,63 @@ GCstr * LJ_FASTCALL lj_strfmt_chars4(lua_State *L, int32_t c0, int32_t c1,
   buf[3] = (char)c3;
   return lj_str_new(L, buf, 4);
 }
+
+/* Copy a short string payload (<= 64 bytes) into a fixed stack buffer. */
+static LJ_AINLINE char *strfmt_copy_cat(char *d, const char *s, MSize len)
+{
+  if (LJ_LIKELY(len >= 8)) {
+    MSize i = 0;
+    while (i + 8 < len) {
+      memcpy(d+i, s+i, 8);
+      i += 8;
+    }
+    memcpy(d+len-8, s+len-8, 8);
+  } else if (len >= 4) {
+    memcpy(d, s, 4);
+    memcpy(d+len-4, s+len-4, 4);
+  } else if (len >= 2) {
+    memcpy(d, s, 2);
+    memcpy(d+len-2, s+len-2, 2);
+  } else if (len == 1) {
+    *d = *s;
+  }
+  return d + len;
+}
+
+/* Concatenate a constant short string prefix with an integer in one helper
+** call, avoiding the temporary char string and buffer put chain. */
+GCstr * LJ_FASTCALL lj_strfmt_cat_str_int(lua_State *L, GCstr *s, int32_t k)
+{
+  MSize len = s->len;
+  if (LJ_LIKELY(len <= 64)) {
+    char buf[80];
+    char *p = strfmt_copy_cat(buf, strdata(s), len);
+    p = strfmt_wint_core(p, k);
+    return lj_str_new(L, buf, (MSize)(p - buf));
+  } else {
+    SBuf *sb = lj_buf_tmp_(L);
+    sb = lj_buf_putstr(sb, s);
+    sb = lj_strfmt_putint(sb, k);
+    return lj_buf_tostr(sb);
+  }
+}
+
+/* Concatenate an integer with a constant short string suffix. */
+GCstr * LJ_FASTCALL lj_strfmt_cat_int_str(lua_State *L, int32_t k, GCstr *s)
+{
+  MSize len = s->len;
+  if (LJ_LIKELY(len <= 64)) {
+    char buf[80];
+    char *p = strfmt_wint_core(buf, k);
+    p = strfmt_copy_cat(p, strdata(s), len);
+    return lj_str_new(L, buf, (MSize)(p - buf));
+  } else {
+    SBuf *sb = lj_buf_tmp_(L);
+    sb = lj_strfmt_putint(sb, k);
+    sb = lj_buf_putstr(sb, s);
+    return lj_buf_tostr(sb);
+  }
+}
 #endif
 
 /* Raw conversion of object to string. */

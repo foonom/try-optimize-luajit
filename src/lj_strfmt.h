@@ -125,6 +125,10 @@ LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_chars3(lua_State *L, int32_t c0,
 LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_chars4(lua_State *L, int32_t c0,
 					     int32_t c1, int32_t c2,
 					     int32_t c3);
+LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_cat_str_int(lua_State *L, GCstr *s,
+						  int32_t k);
+LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_cat_int_str(lua_State *L, int32_t k,
+						  GCstr *s);
 #endif
 LJ_FUNC GCstr * LJ_FASTCALL lj_strfmt_obj(lua_State *L, cTValue *o);
 

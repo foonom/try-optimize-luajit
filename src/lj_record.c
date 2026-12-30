@@ -2249,6 +2249,49 @@ static TValue *rec_mm_concat_cp(lua_State *L, lua_CFunction dummy, void *ud)
   lj_assertJ(baseslot < topslot, "bad CAT arg");
   for (s = baseslot; s <= topslot; s++)
     (void)getslot(J, s);  /* Ensure all arguments have a reference. */
+  if (topslot == baseslot + 1) {
+    /* Fuse a two-operand short-string + integer concatenation into one direct
+    ** intern helper call. This handles both a plain integer operand and a
+    ** tostring(integer) result, in either order. */
+    TRef t0 = J->base[baseslot], t1 = J->base[topslot];
+    TRef ti = 0;
+    int is_int0 = 0, is_int1 = 0;
+    if (tref_isint(t0)) {
+      ti = t0; is_int0 = 1;
+    } else if (tref_isstr(t0) && !tref_isk(t0)) {
+      IRIns *ir = IR(tref_ref(t0));
+      if (ir->o == IR_TOSTR && ir->op2 == IRTOSTR_INT &&
+	  irt_isint(IR(ir->op1)->t)) {
+	ti = (TRef)ir->op1 | ((TRef)IRT_INT << 24);
+	is_int0 = 1;
+      }
+    }
+    if (tref_isint(t1)) {
+      ti = t1; is_int1 = 1;
+    } else if (tref_isstr(t1) && !tref_isk(t1)) {
+      IRIns *ir = IR(tref_ref(t1));
+      if (ir->o == IR_TOSTR && ir->op2 == IRTOSTR_INT &&
+	  irt_isint(IR(ir->op1)->t)) {
+	ti = (TRef)ir->op1 | ((TRef)IRT_INT << 24);
+	is_int1 = 1;
+      }
+    }
+    if (is_int0 != is_int1) {
+      TRef ts = is_int0 ? t1 : t0;
+      if (tref_isstr(ts) && tref_isk(ts)) {
+	IRIns *ir = IR(tref_ref(ts));
+	if (ir->o == IR_KGC && ir_kstr(ir)->len <= 64) {
+	  GCstr *ks = ir_kstr(ir);
+	  J->maxslot = baseslot;
+	  rcd->tr = is_int0 ?
+	    lj_ir_call(J, IRCALL_lj_strfmt_cat_int_str, ti,
+		       lj_ir_kstr(J, ks)) :
+	    lj_ir_call(J, IRCALL_lj_strfmt_cat_str_int, lj_ir_kstr(J, ks), ti);
+	  return NULL;
+	}
+      }
+    }
+  }
   if (tref_isnumber_str(top[0]) && tref_isnumber_str(top[-1])) {
     TRef tr, hdr, *trp, *xbase, *base = &J->base[baseslot];
     /* First convert numbers to strings. */
