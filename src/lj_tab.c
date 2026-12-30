@@ -266,7 +266,7 @@ GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt)
     t = newtab_regular(L, kt->asize, hbits);
   lj_assertL(kt->asize == t->asize && kt->hmask == t->hmask,
 	     "mismatched size of table and template");
-  t->nomm = 0;  /* Keys with metamethod names may be present. */
+  t->nomm = (uint8_t)(kt->nomm & NOMM_METATABLE);
   asize = kt->asize;
   if (asize > 0) {
     TValue *array = tvref(t->array);
@@ -856,6 +856,11 @@ TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
   TValue k;
   Node *n = hashstr(t, key);
   Node *p = n;
+  /* Invalidate negative metamethod cache, except __metatable absence. */
+  if (key == mmname_str(G(L), MM_metatable))
+    t->nomm = 0;
+  else
+    t->nomm &= (uint8_t)NOMM_METATABLE;
   do {
     if (tvisstr(&p->key) && strV(&p->key) == key)
       return &p->val;
@@ -867,10 +872,11 @@ TValue *lj_tab_setstr(lua_State *L, GCtab *t, const GCstr *key)
 static TValue *tab_set_slow(lua_State *L, GCtab *t, cTValue *key)
 {
   Node *n;
-  t->nomm = 0;  /* Invalidate negative metamethod cache. */
   if (tvisstr(key)) {
     return lj_tab_setstr(L, t, strV(key));
-  } else if (tvisint(key)) {
+  }
+  t->nomm &= (uint8_t)NOMM_METATABLE;  /* Invalidate fast mm cache. */
+  if (tvisint(key)) {
     int32_t k = intV(key);
     return inarray(t, k) ? arrayslot(t, k) : tab_setinth_slow(L, t, k);
   } else if (tvisnum(key)) {
@@ -898,10 +904,11 @@ static TValue *tab_set_slow(lua_State *L, GCtab *t, cTValue *key)
 TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
 {
   Node *n;
-  t->nomm = 0;  /* Invalidate negative metamethod cache. */
   if (tvisstr(key)) {
     return lj_tab_setstr(L, t, strV(key));
-  } else if (tvisint(key)) {
+  }
+  t->nomm &= (uint8_t)NOMM_METATABLE;  /* Invalidate fast mm cache. */
+  if (tvisint(key)) {
     return lj_tab_setint(L, t, intV(key));
   } else if (tvisnum(key)) {
     int64_t i64;

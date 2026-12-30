@@ -130,6 +130,7 @@ void LJ_FASTCALL lj_serialize_dict_prep_str(lua_State *L, GCtab *dict)
     MSize i, len = lj_tab_len(dict);
     if (!len) return;
     lj_tab_resize(L, dict, dict->asize, hsize2hbits(len));
+    dict->nomm = 0;  /* Invalidated by the key inserts below. */
     for (i = 1; i <= len && i < dict->asize; i++) {
       cTValue *o = arrayslot(dict, i);
       if (tvisstr(o)) {
@@ -150,6 +151,7 @@ void LJ_FASTCALL lj_serialize_dict_prep_mt(lua_State *L, GCtab *dict)
     MSize i, len = lj_tab_len(dict);
     if (!len) return;
     lj_tab_resize(L, dict, dict->asize, hsize2hbits(len));
+    dict->nomm = 0;  /* Invalidated by the key inserts below. */
     for (i = 1; i <= len && i < dict->asize; i++) {
       cTValue *o = arrayslot(dict, i);
       if (tvistab(o)) {

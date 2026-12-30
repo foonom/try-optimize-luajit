@@ -498,7 +498,7 @@ LJ_STATIC_ASSERT(offsetof(Node, val) == 0);
 
 typedef struct GCtab {
   GCHeader;
-  uint8_t nomm;		/* Negative cache for fast metamethods. */
+  uint8_t nomm;		/* Negative cache for metamethods. */
   int8_t colo;		/* Array colocation. */
   MRef array;		/* Array part. */
   GCRef gclist;
@@ -572,6 +572,9 @@ MMDEF(MMENUM)
   MM____ = MM__MAX,
   MM_FAST = MM_len
 } MMS;
+
+/* Extra negative-cache bit in GCtab.nomm for __metatable. */
+#define NOMM_METATABLE		0x40u
 
 /* GC root IDs. */
 typedef enum {

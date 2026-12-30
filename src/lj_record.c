@@ -1227,6 +1227,19 @@ nocheck:
   if (mt) {
     GCstr *mmstr = mmname_str(J2G(J), mm);
     cTValue *mo = lj_tab_getstr(mt, mmstr);
+    if (mm == MM_metatable) {
+      /* Negative-cache absence of __metatable using the spare nomm bit. */
+      if (!mo || tvisnil(mo)) {
+	mt->nomm |= NOMM_METATABLE;
+	TRef nomm = emitir(IRT(IR_FLOAD, IRT_U8), mix.tab, IRFL_TAB_NOMM);
+	TRef masked = emitir(IRTI(IR_BAND), nomm,
+			     lj_ir_kint(J, (int32_t)NOMM_METATABLE));
+	emitir(IRTGI(IR_NE), masked, lj_ir_kint(J, 0));
+	ix->mtv = mt;
+	ix->mobj = TREF_NIL;
+	return 0;  /* No metamethod. */
+      }
+    }
     if (mo && !tvisnil(mo))
       copyTV(J->L, &ix->mobjv, mo);
     ix->mtv = mt;
@@ -1594,7 +1607,7 @@ static TRef rec_idx_key(jit_State *J, RecordIndex *ix, IRRef *rbref,
   return emitir(IRT(IR_HREF, IRT_PGC), ix->tab, key);
 }
 
-/* Determine whether a key is NOT one of the fast metamethod names. */
+/* Determine whether a key is NOT one of the cached metamethod names. */
 static int nommstr(jit_State *J, TRef key)
 {
   if (tref_isstr(key)) {
@@ -1603,7 +1616,9 @@ static int nommstr(jit_State *J, TRef key)
       uint32_t mm;
       for (mm = 0; mm <= MM_FAST; mm++)
 	if (mmname_str(J2G(J), mm) == str)
-	  return 0;  /* MUST be one the fast metamethod names. */
+	  return 0;  /* MUST be one of the fast metamethod names. */
+      if (mmname_str(J2G(J), MM_metatable) == str)
+	return 0;  /* MUST be the __metatable name. */
     } else {
       return 0;  /* Variable string key MAY be a metamethod name. */
     }
