@@ -13,8 +13,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph133: source-sliced identifier/keyword lexing and direct keyword classification (`e8af8fe`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph134: lean JIT coroutine resume/yield/wrap continuation paths (`ee55856`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph135: lower constant-base `2 ^ int`/`math.pow(2, int)` to `IR_LDEXP` (`7bbe78a`; `BENCH_LOG.md`, `SHOWCASE.md`)
-## Queue (post-phase-129 discovery profiling; details in `BENCH_LOG.md`)
-- [ ] Create a relevant, accurate, and presentable README.md or update it.
+- [x] Ph136: fused explicit `next(t,k)` key lookup/traversal (`9bc33b6`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
+## Queue
+- [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
