@@ -528,6 +528,23 @@ TRef lj_opt_narrow_arith(jit_State *J, TRef rb, TRef rc,
 {
   rb = conv_str_tonum(J, rb, vb);
   rc = conv_str_tonum(J, rc, vc);
+  /* 2 ^ e for an integer e is an exact power of two: lower it to ldexp() so
+  ** x64/ARM can synthesize the result without calling the libm pow().
+  ** The libm pow(2.0, e) and ldexp(1.0, e) results are bit-identical for
+  ** every int32 exponent, including overflow and subnormal boundaries.
+  */
+  if (op == IR_POW && tref_isinteger(rc) && tref_isk(rb)) {
+    IRIns *irb = IR(tref_ref(rb));
+    if ((irb->o == IR_KINT && irb->i == 2) ||
+	(irb->o == IR_KNUM && ir_knum(irb)->n == 2.0)) {
+#if LJ_TARGET_X86ORX64
+      rc = lj_ir_tonum(J, rc);
+#else
+      rc = lj_opt_narrow_toint(J, rc);
+#endif
+      return emitir(IRTN(IR_LDEXP), lj_ir_knum_one(J), rc);
+    }
+  }
   /* Must not narrow MUL in non-DUALNUM variant, because it loses -0. */
   if ((op >= IR_ADD && op <= (LJ_DUALNUM ? IR_MUL : IR_SUB)) &&
       tref_isinteger(rb) && tref_isinteger(rc) &&
