@@ -1,21 +1,22 @@
-# LuaJIT 2.1 with a measurement and regression harness
+# LuaJIT 2.1 optimized tree with measurement and regression harness
 
-This repository is a vendored copy of [LuaJIT 2.1](https://luajit.org/)
-(upstream commit `b82d612`, the rolling branch) plus the harness this project
-uses to make claims about the VM and to keep those claims true: a
-microbenchmark suite with pinned checksums and `-jv` trace diagnostics, a
-JIT/interpreter parity regression suite, a small TAP unit suite, and a vendored
-external test corpus.
+This repository starts from [LuaJIT 2.1](https://luajit.org/) at upstream
+commit `b82d612` (the rolling branch) and adds measured, regression-tested
+optimizations in `src/`. It also carries the harness used to judge those
+changes and catch silent regressions: a microbenchmark suite with pinned
+checksums and `-jv` trace diagnostics, a JIT/interpreter parity regression
+suite, a small TAP unit suite, and a vendored external test corpus.
 
-**This repository does not contain a faster LuaJIT yet, but that is the goal.** The compiler source
-(`src/`) is byte-for-byte upstream, and a path-controlled comparison over 103
-benchmarks measures this tree at 1.0015x upstream (+0.15% geometric mean,
-median |delta| 0.08%), i.e. no difference. `SHOWCASE.md` explains the
-methodology, shows the same binary measuring 5.4% apart just from its install
-path, and lists what the harness found; `BENCH_LOG.md` holds every recorded
-report. What this tree adds is the ability to detect when a benchmark silently
-stops being compiled, when a trace starts aborting, or when a harness script
-stops judging anything.
+On this host, the latest pinned comparison against pristine upstream `b82d612`
+over **103 benchmarks** in **24 benchmark files** measures the optimized tree
+at **0.688921 geometric mean (-31.11%)**, with all 103 checksums identical.
+The gain is real but concentrated in string/pattern/table/FFI/formatting fast
+paths rather than a uniformly faster interpreter; `SHOWCASE.md` gives the
+per-row detail, the noise and invocation-layout caveats, and the full
+methodology. `BENCH_LOG.md` holds every recorded report, and `TASKS.md` is the
+task queue and index. The latest phase-136 change (fused explicit `next(t, k)`
+key lookup/traversal) measures **-2.60%** on `iter/next` in a targeted 15-pair
+A/B and is neutral-to-small-positive on the full suite.
 
 ## Requirements
 
@@ -39,8 +40,8 @@ its last line. It is the single pass/fail entry point used by CI.
 | --- | --- | --- |
 | Build | `make`, then `./src/luajit -e 'assert(1 + 1 == 2)'` | the VM builds and starts |
 | Unit | every `test/unit/*.lua` | core language, `bit`, `jit` and FFI basics through the shared TAP helper |
-| Regression | `test/regression/run.lua` | JIT/interpreter parity, closed-form properties and dispatch checks for the exact code the benchmarks time, plus gates for the harness itself |
-| Corpus | `test/luajit-test/run.lua` | 505/508 vendored tests pass; the 3 allowlisted 2016-era expectations are documented, and a stale allowlist fails the build |
+| Regression | `test/regression/run.lua` | 146 files covering JIT/interpreter parity, closed-form properties and dispatch checks for the exact code the benchmarks time, plus gates for the harness itself |
+| Corpus | `test/luajit-test/run.lua` | 504/508 vendored tests pass; the 4 allowlisted 2016-era expectations are documented, and a stale allowlist fails the build |
 
 Each regression test runs in its own interpreter process, so a crash or a
 global-state leak cannot affect the rest of the suite. The harness scripts are
@@ -85,25 +86,28 @@ add a benchmark.
 
 | Path | Contents |
 | --- | --- |
-| `src/` | upstream LuaJIT 2.1 VM (unchanged) |
+| `src/` | modified LuaJIT 2.1 VM: upstream `b82d612` plus the optimizations recorded in `SHOWCASE.md` and `BENCH_LOG.md` |
 | `bench/` | benchmark files, shared driver `bench/lib/bench.lua`, `-jv` parser `bench/lib/jv.lua`, report script `bench/run_bench.sh` |
 | `test/unit/` | TAP unit suite and its helper `test/unit/lib/tap.lua` |
-| `test/regression/` | runner `test/regression/run.lua`, shared helpers, `test/regression/tests/` |
+| `test/regression/` | runner `test/regression/run.lua`, shared helpers, `test/regression/tests/` (146 files) |
 | `test/luajit-test/` | vendored external corpus plus its allowlist wrapper |
 | `doc/` | upstream LuaJIT documentation (`doc/luajit.html`) |
 | `BENCH_LOG.md` | every recorded benchmark report and the measurement notes |
 | `SHOWCASE.md` | honest upstream comparison, measurement pitfalls, findings |
-| `TASKS.md` | roadmap and the record of what each iteration did |
+| `TASKS.md` | optimization queue and the index of completed phases |
 | `check.sh` | the single pass/fail entry point |
 
 ## Reading the numbers
 
 Absolute times are host-specific: do not compare them across machines,
 compilers, CPU governors, or even install paths (the same bytes can move a
-tight loop by several percent because JIT code layout changes). The build gate
-never uses absolute times; it uses checksums and trace shapes. For performance
+tight loop by several percent because JIT code layout changes, and host timing
+noise can occasionally spike individual rows). The build gate never uses
+absolute times; it uses checksums and trace shapes. For performance
 comparisons, run both builds interleaved at equal-length install paths, prefer
-medians of several reports, and treat differences below roughly 5% as noise.
+medians of several reports, inspect per-row spreads and checksums, and treat
+small full-suite differences as noise unless a targeted workload and the full
+suite agree.
 
 `-jv` needs the version-matched `src/jit/*.lua` modules. The harness loads them
 from the directory of the interpreter it runs, so
@@ -112,11 +116,11 @@ tree's.
 
 ## Documentation and license
 
-`TASKS.md` is the roadmap and per-iteration log, `BENCH_LOG.md` the measured
-record, `SHOWCASE.md` the honest comparison with upstream, `bench/README.md`
-the benchmark guide, and `test/luajit-test/VENDORED.md` the corpus provenance
-(source, pinned commit, allowlist). Upstream documentation ships as HTML in
-`doc/luajit.html`.
+`TASKS.md` is the queue and per-phase completion index, `BENCH_LOG.md` the
+measured record, `SHOWCASE.md` the honest comparison with upstream,
+`bench/README.md` the benchmark guide, and `test/luajit-test/VENDORED.md` the
+corpus provenance (source, pinned commit, allowlist). Upstream documentation
+ships as HTML in `doc/luajit.html`.
 
 LuaJIT is free software under the MIT license, copyright (C) 2005-2026 Mike
 Pall; see `COPYRIGHT` for the full notice. The harness is part of this

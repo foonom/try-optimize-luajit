@@ -598,6 +598,7 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
   if (tref_istab(tab)) {
     RecordIndex ix;
     cTValue *keyv;
+    TRef keytmp = 0;
     ix.tab = tab;
     if (tref_isnil(J->base[1])) {  /* Shortcut for start of traversal. */
       ix.key = lj_ir_kint(J, 0);
@@ -606,8 +607,8 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
       ix.key = J->base[1] & ~TREF_KEYINDEX;
       keyv = &rd->argv[1];
     } else {
-      TRef tmp = recff_tmpref(J, J->base[1], IRTMPREF_IN1);
-      ix.key = lj_ir_call(J, IRCALL_lj_tab_keyindex, tab, tmp);
+      keytmp = recff_tmpref(J, J->base[1],
+			    IRTMPREF_IN1|IRTMPREF_OUT1|IRTMPREF_OUT2);
       keyv = &rd->argv[1];
     }
     copyTV(J->L, &ix.tabv, &rd->argv[0]);
@@ -616,7 +617,7 @@ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
     ix.idxchain = (J->framedepth && frame_islua(J->L->base-1) &&
 		   bc_b(frame_pc(J->L->base-1)[-1])-1 < 2);
     ix.mobj = 0;  /* We don't need the next index. */
-    rd->nres = lj_record_next(J, &ix);
+    rd->nres = lj_record_next(J, &ix, keytmp);
     J->base[0] = ix.key;
     J->base[1] = ix.val;
   }  /* else: Interpreter will throw. */

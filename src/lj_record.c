@@ -709,7 +709,7 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
   copyTV(J->L, &ix.keyv, &J->L->base[ra-1]);
   ix.idxchain = (rb < 3);  /* Omit value type check, if unused. */
   ix.mobj = 1;  /* We need the next index, too. */
-  J->maxslot = ra + lj_record_next(J, &ix);
+  J->maxslot = ra + lj_record_next(J, &ix, 0);
   J->needsnap = 1;
   if (!tref_isnil(ix.key)) {  /* Looping back? */
     J->base[ra-1] = ix.mobj | TREF_KEYINDEX;  /* Control var has next index. */
@@ -1805,18 +1805,25 @@ static IRType rec_next_types(GCtab *t, uint32_t idx)
 }
 
 /* Record a table traversal step aka next(). */
-int lj_record_next(jit_State *J, RecordIndex *ix)
+int lj_record_next(jit_State *J, RecordIndex *ix, TRef keytmp)
 {
   IRType t, tkey, tval;
   TRef trvk;
   t = rec_next_types(tabV(&ix->tabv), ix->keyv.u32.lo);
   tkey = (t & 0xff); tval = (t >> 8);
-  trvk = lj_ir_call(J, IRCALL_lj_vm_next, ix->tab, ix->key);
-  if (ix->mobj || tkey == IRT_NIL) {
-    TRef idx = emitir(IRTI(IR_HIOP), trvk, trvk);
-    /* Always check for invalid key from next() for nil result. */
-    if (!ix->mobj) emitir(IRTGI(IR_NE), idx, lj_ir_kint(J, -1));
-    ix->mobj = idx;
+  if (keytmp && !ix->mobj && tkey != IRT_NIL) {
+    /* Fuse key lookup and traversal; keytmp is the two-TValue TMPREF. */
+    trvk = lj_ir_call(J, IRCALL_lj_tab_next_tv, ix->tab, keytmp);
+  } else {
+    if (keytmp)
+      ix->key = lj_ir_call(J, IRCALL_lj_tab_keyindex, ix->tab, keytmp);
+    trvk = lj_ir_call(J, IRCALL_lj_vm_next, ix->tab, ix->key);
+    if (ix->mobj || tkey == IRT_NIL) {
+      TRef idx = emitir(IRTI(IR_HIOP), trvk, trvk);
+      /* Always check for invalid key from next() for nil result. */
+      if (!ix->mobj) emitir(IRTGI(IR_NE), idx, lj_ir_kint(J, -1));
+      ix->mobj = idx;
+    }
   }
   ix->key = lj_record_vload(J, trvk, 1, tkey);
   if (tkey == IRT_NIL || ix->idxchain) {  /* Omit value type check. */

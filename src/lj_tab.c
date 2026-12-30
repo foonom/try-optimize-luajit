@@ -942,7 +942,7 @@ TValue *lj_tab_set(lua_State *L, GCtab *t, cTValue *key)
 */
 
 /* Get the successor traversal index of a key. */
-uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
+static LJ_AINLINE uint32_t tab_keyindex(GCtab *t, cTValue *key)
 {
   TValue tmp;
   if (tvisint(key)) {
@@ -968,6 +968,66 @@ uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
     return ~0u;  /* Invalid key to next. */
   }
   return 0;  /* A nil key starts the traversal. */
+}
+
+uint32_t LJ_FASTCALL lj_tab_keyindex(GCtab *t, cTValue *key)
+{
+  return tab_keyindex(t, key);
+}
+
+/* Fused keyindex + next for the JIT. The input key is in tv[0] and the
+** result pair overwrites it ([0] = value, [1] = key), with two TValues
+** reserved by the TMPREF OUT2 at the call site.
+*/
+TValue * LJ_FASTCALL lj_tab_next_tv(GCtab *t, TValue *tv)
+{
+  TValue key = tv[0];
+  uint32_t idx;
+  if (tvisnum(&key)) {
+    lua_Number n = numV(&key);
+    if (LJ_LIKELY(n >= 0.0 && n < (lua_Number)t->asize)) {
+      int32_t k = (int32_t)n;
+      if (LJ_LIKELY((lua_Number)k == n)) {
+	idx = (uint32_t)k + 1;
+      } else {
+	idx = tab_keyindex(t, &key);
+      }
+    } else {
+      idx = tab_keyindex(t, &key);
+    }
+  } else if (tvisstr(&key)) {
+    GCstr *ks = strV(&key);
+    Node *n = hashstr(t, ks);
+    do {
+      if (tvisstr(&n->key) && strV(&n->key) == ks) {
+	idx = t->asize + (uint32_t)((n+1) - noderef(t->node));
+	goto traverse;
+      }
+    } while ((n = nextnode(n)));
+    idx = ~0u;
+  } else {
+    idx = tab_keyindex(t, &key);
+  }
+traverse:
+  for (; idx < t->asize; idx++) {
+    cTValue *a = arrayslot(t, idx);
+    if (LJ_LIKELY(!tvisnil(a))) {
+      tv[0] = *a;
+      setintV(&tv[1], (int32_t)idx);
+      return tv;
+    }
+  }
+  idx -= t->asize;
+  for (; idx <= t->hmask; idx++) {
+    Node *n = &noderef(t->node)[idx];
+    if (!tvisnil(&n->val)) {
+      tv[0] = n->val;
+      tv[1] = n->key;
+      return tv;
+    }
+  }
+  setnilV(&tv[1]);
+  return tv;
 }
 
 /* Get the next key/value pair of a table traversal. */
