@@ -12,6 +12,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph132: cached deterministic three-capture class-run `string.find()` leaf (`2e120c6`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph133: source-sliced identifier/keyword lexing and direct keyword classification (`e8af8fe`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph134: lean JIT coroutine resume/yield/wrap continuation paths (`ee55856`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph135: lower constant-base `2 ^ int`/`math.pow(2, int)` to `IR_LDEXP` (`7bbe78a`; `BENCH_LOG.md`, `SHOWCASE.md`)
 ## Queue (post-phase-129 discovery profiling; details in `BENCH_LOG.md`)
 - [ ] Create a relevant, accurate, and presentable README.md or update it.
 
