@@ -1804,6 +1804,57 @@ static IRType rec_next_types(GCtab *t, uint32_t idx)
   return IRT_NIL + (IRT_NIL << 8);
 }
 
+/* Try to record an array-part successor for next(t, k) inline. Applies only
+** when the current key is an integral array index and the immediately
+** following array slot is non-nil. The generated guards fall back to the
+** interpreter/helper path for holes, the array/hash boundary, resize, type
+** changes or any non-integral/out-of-range key.
+*/
+int lj_record_next_array(jit_State *J, RecordIndex *ix, cTValue *keyv)
+{
+  GCtab *t = tabV(&ix->tabv);
+  uint32_t asize = t->asize;
+  int32_t k;
+  uint32_t idx;
+  cTValue *slot;
+  IRType tval;
+  TRef kref, idxref, asizeref, arrayref, aref, val;
+  if (ix->idxchain || !tref_isnumber(ix->key))
+    return 0;
+  if (tvisint(keyv)) {
+    k = intV(keyv);
+  } else if (tvisnum(keyv)) {
+    int64_t i64;
+    if (!lj_num2int_check(numV(keyv), i64, k))
+      return 0;
+  } else {
+    return 0;
+  }
+  if (k < 0 || (uint32_t)k >= asize)
+    return 0;
+  idx = (uint32_t)k + 1;
+  if (idx >= asize)
+    return 0;
+  slot = arrayslot(t, idx);
+  if (tvisnil(slot))
+    return 0;
+  tval = itype2irt(slot);
+  kref = lj_opt_narrow_index(J, ix->key);
+  emitir(IRTGI(IR_GE), kref, lj_ir_kint(J, 0));
+  idxref = emitir(IRTI(IR_ADD), kref, lj_ir_kint(J, 1));
+  asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+  emitir(IRTGI(IR_ABC), asizeref, idxref);
+  arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+  aref = emitir(IRT(IR_AREF, IRT_PGC), arrayref, idxref);
+  val = emitir(IRTG(IR_ALOAD, tval), aref, 0);
+  if (irtype_ispri(tval))
+    val = TREF_PRI(tval);
+  ix->val = val;
+  ix->key = LJ_DUALNUM ? idxref :
+    emitir(IRTN(IR_CONV), idxref, IRCONV_NUM_INT);
+  return 1;
+}
+
 /* Record a table traversal step aka next(). */
 int lj_record_next(jit_State *J, RecordIndex *ix, TRef keytmp)
 {
