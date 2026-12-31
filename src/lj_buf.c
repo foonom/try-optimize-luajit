@@ -162,12 +162,39 @@ MSize LJ_FASTCALL lj_bufx_more(SBufExt *sbx, MSize sz)
 
 /* -- Low-level buffer put operations ------------------------------------- */
 
-SBuf *lj_buf_putmem(SBuf *sb, const void *q, MSize len)
+/* Cold grow/long-copy path for lj_buf_putmem(). */
+static LJ_NOINLINE SBuf *lj_buf_putmem_slow(SBuf *sb, const void *q, MSize len)
 {
   char *w = lj_buf_more(sb, len);
   w = lj_buf_wmem(w, q, len);
   sb->w = w;
   return sb;
+}
+
+SBuf *lj_buf_putmem(SBuf *sb, const void *q, MSize len)
+{
+  char *w = sb->w;
+  if (LJ_LIKELY(len <= 32 && len <= (MSize)(sb->e - w))) {
+    const char *p = (const char *)q;
+    if (len >= 16) {
+      memcpy(w, p, 16);
+      memcpy(w + len - 16, p + len - 16, 16);
+    } else if (len >= 8) {
+      memcpy(w, p, 8);
+      memcpy(w + len - 8, p + len - 8, 8);
+    } else if (len >= 4) {
+      memcpy(w, p, 4);
+      memcpy(w + len - 4, p + len - 4, 4);
+    } else if (len >= 2) {
+      memcpy(w, p, 2);
+      memcpy(w + len - 2, p + len - 2, 2);
+    } else if (len == 1) {
+      *w = *p;
+    }
+    sb->w = w + len;
+    return sb;
+  }
+  return lj_buf_putmem_slow(sb, q, len);
 }
 
 #if LJ_HASJIT || LJ_HASFFI

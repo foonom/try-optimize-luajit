@@ -1,20 +1,21 @@
 # Showcase
 
 **TL;DR:** measured against pristine upstream LuaJIT `b82d612` on this host,
-this tree is **0.548944 geometric mean (-45.11%)** over **103 benchmarks** in
+this tree is **0.554734 geometric mean (-44.53%)** over **103 benchmarks** in
 **24 benchmark files**, with all 103 checksums identical. Per-file `-jv`
 trace counts are identical for 19 of 24 benchmark files across seven paired
-diagnostic passes: `algorithms.lua` records 90 traces / 0 aborts every pass
-on the candidate vs upstream 71 / 0 every pass, `iter.lua` records 14 / 0 vs
-upstream 13 / 0 every pass (the phase-145 inline array-boundary/value-guard
-side trace), `cdata.lua` records 8 / 0 vs upstream 6 / 0 every pass (the two
-phase-146 narrowed modulo side paths), `buffer.lua` records 24 / 0 vs
-upstream 21 / 0 every pass (the three phase-149 guarded reserve side paths),
-and `raw.lua` records 13 / 0 every candidate pass vs upstream 13 / 0 in six
-passes and 12 / 0 in one; the other 19 files match their per-file trace
-counts with 0 aborts every pass on both builds. Over seven passes upstream
-records 303 traces / 0 aborts in six passes (302 / 0 in one) and the
-candidate 328 traces / 0 aborts every pass. The gain is real
+diagnostic passes: `algorithms.lua` records 90 traces / 0 aborts in six
+passes and 89 / 0 in one on the candidate vs upstream 71 / 0 every pass,
+`iter.lua` records 14 / 0 vs upstream 13 / 0 every pass (the phase-145 inline
+array-boundary/value-guard side trace), `cdata.lua` records 8 / 0 vs upstream
+6 / 0 every pass (the two phase-146 narrowed modulo side paths), `buffer.lua`
+records 24 / 0 vs upstream 21 / 0 in six passes and 21 / 1 in one (the three
+phase-149 guarded reserve side paths plus the known upstream finalizer abort),
+and `strfast.lua` records 13 / 0 in six passes and 14 / 0 in one vs upstream
+13 / 0 every pass; the other 19 files match their per-file trace counts with
+0 aborts every pass on both builds. Over seven passes upstream records 303
+traces / 0 aborts in six passes and 303 / 1 in one, and the candidate records
+327-329 traces / 0 aborts every pass. The gain is real
 but concentrated: it comes from string creation/formatting/transforms
 (including batched quoted-string escape emission, literal-run/flagless
 `string.format` parse and conversion fast paths, phase-131 byte-pair hex
@@ -56,7 +57,8 @@ buffer-chain lengths with a `lj_strfmt_quoted_len()` helper in
 `lj_strfmt.c`/`lj_opt_fold.c`, and phase-153 folded `lj_strfmt_putfxint()`
 width-padded decimal and plain/precision hex buffer-chain lengths and bytes
 with a `lj_strfmt_hex_len()` helper and decimal-width guards in
-`lj_strfmt.c`/`lj_opt_fold.c`,
+`lj_strfmt.c`/`lj_opt_fold.c`, phase-154 inline small-copy `lj_buf_putmem()`
+with overlapping 16/8/4/2/1-byte copies in `lj_buf.c`,
 capture pushes and compiled class descriptors for short remainders, dead-allocation
 elimination, integer modulo lowering, all-string and all-number `table.sort`
 specialization with direct dense-array slots, typed int-field swaps, cached
@@ -75,17 +77,34 @@ paths, lean Lua-closure allocation, lean single-class `gsub` string
 replacements and GC/allocator work including single-call 256-chain string-sweep
 batches and phase-128 lean string-sweep chain links and large forward-merge
 bin checks, not from a uniformly faster interpreter. Median |delta| is
-**13.197%** with **44/103** rows within ±1% and **44/103** within ±2% (77/103
+**8.074%** with **39/103** rows within ±1% and **42/103** within ±2% (76/103
 rows faster); this refresh was noisier than the previous one on both builds
-(widest candidate spreads: `io/write` 86.5%, `math/pow` 86.1%,
-`strfast/sub` 67.9%, `math/ldexp` 67.6%, `strfast/rep_sep` 66.2%,
-`strfast/rep` 60.1%, `strfast/char` 57.9%, `math/clamp` 49.4%,
-`unpack/spread` 44.3%, `strfast/byte_neg` 22.1%, `math/sqrt` 10.3% and
-`table/insert_remove` 7.9%; upstream: `io/write` 76.6%,
-`pattern/gmatch` 55.2%, `strfast/rep` 12.0%, `refl/getmetatable` 9.6%,
-`algorithms/sieve` 8.8%, `table/insert_remove` 7.6%, `buffer/codec` 6.3%,
-`coroutine/resume` 6.2%, `buffer/reserve` 5.7%, `ffi/string` 5.5%,
-`strfast/sub` 4.3% and `fmt/char` 2.7%; median |delta| 13.197%).
+(widest candidate spreads: `conv/tonumber` 46.4%, `fmt/int` 42.5%,
+`conv/tostring_kinds` 36.1%, `algorithms/sieve` 25.6%, `conv/tostring` 10.5%,
+`closure/iterator` 10.5%, `unpack/spread` 9.3%, `buffer/set` 7.9%,
+`strfast/rep_sep` 4.8%, `buffer/encbuf` 4.8%, `math/round` 3.9%,
+`string/format` 3.8%, `fmt/str` 3.7%, `ffi/copy_big` 3.1% and `buffer/putf`
+3.1%; upstream: `algorithms/sieve` 30.0%, `buffer/reserve` 21.7%,
+`math/round` 9.4%, `closure/iterator` 9.3%, `refl/getmetatable` 6.6%,
+`buffer/codec` 6.3%, `buffer/get` 4.7%, `algorithms/matmul` 4.3%, `iter/next`
+3.9%, `ffi/string` 3.3%, `ffi/memcpy` 2.9%, `ffi/copy_big` 2.8%,
+`refl/debug_getmetatable` 2.7%, `iter/pairs` 2.7% and `strfast/sub` 2.4%;
+median |delta| 8.074%).
+The phase-154 recorded pinned full-suite same-runner A/B in `BENCH_LOG.md` is
+**+0.1492%** per-row median geometric mean / **+0.1521%** totals (47/103
+faster; mean delta +0.1580%, median |delta| 0.1203%, 85/103 within ±1%,
+94/103 within ±2%; all 103 checksums identical; target `buffer/ref` -1.82% at
+31.970 -> 31.387 ms, 1.77%/2.66% spreads, paired median -1.67%, 5/5 faster;
+adjacent `buffer/putf` -1.61% raw / -1.46% paired, 5/5 faster; both builds
+record 0 aborts every round, all 24 per-file trace rows match in rounds 1-4
+and round 5 differs only `algorithms.lua` 89/0 vs 90/0, with `buffer.lua`
+24/0 on both every round), while its targeted 31-pair A/B reads **-2.00%** on
+`buffer/ref` (31.947 -> 31.309 ms; paired median -2.00%; 29/31 faster;
+13.39%/4.43% spreads; range -13.20%..+2.17%) and **-22.01%** on a custom fixed
+32-byte putcdata loop (2.222 -> 1.733 ms; paired median -22.11%; 31/31
+faster; 3.47%/23.08% spreads), with other `buffer.lua` controls within ±0.4%
+raw except `buffer/putf` -1.07% raw / -1.06% paired (7.49%/20.37% spreads)
+not on the long-copy putmem path.
 The phase-153 recorded pinned full-suite same-runner A/B in `BENCH_LOG.md` is
 **-8.5126%** per-row median geometric mean / **-2.1442%** totals (58/103
 faster; mean delta -2.7765%, median |delta| 12.5280%, 97/103 within ±1%,
