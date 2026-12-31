@@ -32508,7 +32508,7 @@ crafted partial-tag decoder fallbacks, NaN canonicalization, malformed/
 truncated/leftover/depth errors, tiny method buffers and JIT parity/tracing;
 both tests pass on the candidate, clean HEAD `a29ecfd` and pristine upstream
 `b82d612`, and `./check.sh` exits 0 with 153 regression files, the
-101-assertion unit suite and the vendored 505/508 external corpus (3 known
+101-assertion unit suite and the vendored 504/508 external corpus (4 known
 failures).
 
 ### Targeted same-runner A/B

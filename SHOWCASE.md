@@ -3990,7 +3990,7 @@ traces vs upstream 13.
   pooled small colocated tables in `lj_obj.h`/`lj_gc.c`/`lj_tab.c`/`lj_tab.h`.
 - Every change is paired with a regression file: the suite now has 153
   regression files, the 101-assertion unit suite and the vendored external
-  corpus (505/508, 3 known failures, `./check.sh: OK`), all driven by
+  corpus (504/508, 4 known failures, `./check.sh: OK`), all driven by
   `./check.sh`.
   Phase 95's `test_pattern_match_class_leaf.lua` adds 125 assertions for the
   single-class `string.match()` leaf; phase 96's

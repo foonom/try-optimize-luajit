@@ -18,9 +18,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph138: direct plain `%.Nf` decimal-grid formatting fast path (`464a634`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph139: direct `table.concat()` integral/eighth-fraction G14 numeric writer (`b06dc15`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph140: inline JIT array successor for explicit `next(t,k)` (`62d8919`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph141: inline numeric-array serializer fast paths + pooled colocated tables (`791c4b8`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
-- [ ] Ph141: inline numeric-array fast paths in `lj_serialize` put/get (`buffer/encbuf`, `buffer/codec`)
+- [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
