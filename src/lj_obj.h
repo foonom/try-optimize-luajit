@@ -871,6 +871,7 @@ typedef struct global_State {
   GPatSlot gpat[LJ_GPAT_N];  /* gmatch single-class descriptor cache. */
   GCapSlot gcap[LJ_GCAP_N];  /* gmatch/gsub/find class-capture cache. */
   StrHitSlot strhit[LJ_STRHIT_N];  /* Packed intern hit cache. */
+  uint8_t pad_test_strhit[65536];
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)
