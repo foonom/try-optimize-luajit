@@ -217,16 +217,49 @@ LUALIB_API char *luaL_prepbuffer(luaL_Buffer *B)
   return B->buffer;
 }
 
+/* Slow path of luaL_addlstring() when the chunk buffer is full. Kept out of
+** line so the common in-buffer append stays a short leaf with no frame. */
+static LJ_NOINLINE void luaL_addlstring_slow(luaL_Buffer *B, const char *s,
+					     size_t l)
+{
+  emptybuffer(B);
+  lua_pushlstring(B->L, s, l);
+  B->lvl++;
+  adjuststack(B);
+}
+
 LUALIB_API void luaL_addlstring(luaL_Buffer *B, const char *s, size_t l)
 {
-  if (l <= bufffree(B)) {
-    memcpy(B->p, s, l);
-    B->p += l;
+  if (LJ_LIKELY(l <= bufffree(B))) {
+    char *p = B->p;
+    if (LJ_LIKELY(l <= 16)) {
+      if (l >= 8) {
+	uint64_t a, b;
+	memcpy(&a, s, 8);
+	memcpy(&b, s+l-8, 8);
+	memcpy(p, &a, 8);
+	memcpy(p+l-8, &b, 8);
+      } else if (l >= 4) {
+	uint32_t a, b;
+	memcpy(&a, s, 4);
+	memcpy(&b, s+l-4, 4);
+	memcpy(p, &a, 4);
+	memcpy(p+l-4, &b, 4);
+      } else if (l >= 2) {
+	uint16_t a, b;
+	memcpy(&a, s, 2);
+	memcpy(&b, s+l-2, 2);
+	memcpy(p, &a, 2);
+	memcpy(p+l-2, &b, 2);
+      } else if (l) {
+	*p = *s;
+      }
+    } else {
+      memcpy(p, s, l);
+    }
+    B->p = p + l;
   } else {
-    emptybuffer(B);
-    lua_pushlstring(B->L, s, l);
-    B->lvl++;
-    adjuststack(B);
+    luaL_addlstring_slow(B, s, l);
   }
 }
 

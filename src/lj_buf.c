@@ -431,6 +431,31 @@ static LJ_AINLINE char *buf_putfnum_g14(char *p, lua_Number n)
   return NULL;
 }
 
+/* Copy a short string payload into buffer reserve capacity without a libc
+** call. Overlapping loads/stores stay inside source and destination. */
+static LJ_AINLINE char *buf_puttab_copy(char *w, const char *q, MSize len)
+{
+  if (LJ_LIKELY(len <= 16)) {
+    if (len >= 8) {
+      uint64_t a = lj_getu64(q), b = lj_getu64(q+len-8);
+      memcpy(w, &a, 8);
+      memcpy(w+len-8, &b, 8);
+    } else if (len >= 4) {
+      uint32_t a = lj_getu32(q), b = lj_getu32(q+len-4);
+      memcpy(w, &a, 4);
+      memcpy(w+len-4, &b, 4);
+    } else if (len >= 2) {
+      uint16_t a = lj_getu16(q), b = lj_getu16(q+len-2);
+      memcpy(w, &a, 2);
+      memcpy(w+len-2, &b, 2);
+    } else if (len == 1) {
+      *w = *q;
+    }
+    return w + len;
+  }
+  return (char *)memcpy(w, q, len) + len;
+}
+
 SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
 {
   MSize seplen = sep ? sep->len : 0;
@@ -465,7 +490,7 @@ SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
 	  w = lj_buf_more(sb, need);
 	  send = sb->e;
 	}
-	w = lj_buf_wmem(w, strdata(s), len);
+	w = buf_puttab_copy(w, strdata(s), len);
       } else if (tvisint(o)) {
 	need = STRFMT_MAXBUF_INT + seplen;
 	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
@@ -510,7 +535,7 @@ SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
 	if (seplen == 1)
 	  *w++ = *sepp;
 	else
-	  w = lj_buf_wmem(w, sepp, seplen);
+	  w = buf_puttab_copy(w, sepp, seplen);
       }
     }
   }
