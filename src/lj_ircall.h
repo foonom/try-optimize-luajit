@@ -156,6 +156,7 @@ typedef struct CCallInfo {
   _(ANY,	lj_str_new,		3,   S, STR, CCI_L|CCI_T) \
   _(ANY,	lj_strscan_num,		2,  FN, INT, 0) \
   _(ANY,	lj_strfmt_int,		2,  FN, STR, CCI_L|CCI_T) \
+  _(ANY,	lj_strfmt_int_len,	1,  FN, INT, CCI_NOFPRCLOBBER) \
   _(ANY,	lj_strfmt_num,		2,  FN, STR, CCI_L|CCI_T) \
   _(ANY,	lj_strfmt_char,		2,  FN, STR, CCI_L|CCI_T) \
   _(ANY,	lj_strfmt_chars2,	3,  FN, STR, CCI_L|CCI_T) \

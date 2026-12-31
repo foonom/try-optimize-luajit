@@ -2394,8 +2394,16 @@ LJFOLDF(fload_str_len_xsnew)
 LJFOLD(FLOAD TOSTR IRFL_STR_LEN)
 LJFOLDF(fload_str_len_tostr)
 {
-  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) && fleft->op2 == IRTOSTR_CHAR)
-    return INTFOLD(1);
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD)) {
+    if (fleft->op2 == IRTOSTR_CHAR)
+      return INTFOLD(1);
+    if (fleft->op2 == IRTOSTR_INT) {
+      PHIBARRIER(fleft);
+      if (IR(fleft->op1)->o == IR_KINT)
+	return INTFOLD(lj_strfmt_int_len(IR(fleft->op1)->i));
+      return lj_ir_call(J, IRCALL_lj_strfmt_int_len, fleft->op1);
+    }
+  }
   return NEXTFOLD;
 }
 

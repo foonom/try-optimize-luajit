@@ -863,6 +863,24 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
 
 /* -- Conversions to strings ---------------------------------------------- */
 
+/* Return the decimal length of an integer, including a leading sign. */
+int32_t LJ_FASTCALL lj_strfmt_int_len(int32_t k)
+{
+  uint32_t u = (uint32_t)k;
+  int32_t len = 1;
+  if (k < 0) { u = ~u + 1u; len = 2; }
+  if (u < 10000) {
+    if (u < 100) len += (u >= 10);
+    else len += 2 + (u >= 1000);
+  } else if (u < 100000000) {
+    if (u < 1000000) len += 4 + (u >= 100000);
+    else len += 6 + (u >= 10000000);
+  } else {
+    len += 8 + (u >= 1000000000);
+  }
+  return len;
+}
+
 /* Convert integer to string. */
 GCstr * LJ_FASTCALL lj_strfmt_int(lua_State *L, int32_t k)
 {
