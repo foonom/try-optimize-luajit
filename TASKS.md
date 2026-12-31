@@ -19,6 +19,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph139: direct `table.concat()` integral/eighth-fraction G14 numeric writer (`b06dc15`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph140: inline JIT array successor for explicit `next(t,k)` (`62d8919`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph141: inline numeric-array serializer fast paths + pooled colocated tables (`791c4b8`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph142: inline short fixed-string scanning in `lj_str_find()` (`41b9c07`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
 - [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
