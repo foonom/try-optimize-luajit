@@ -2412,13 +2412,39 @@ LJFOLDF(fload_str_len_chars)
   return NEXTFOLD;
 }
 
+/* Recognize a buffer append of lj_strfmt_putfchar(sb, sf, c) with a constant
+** SFormat: CALLL(CARG(CARG(sb, sf), c), IRCALL_lj_strfmt_putfchar).
+*/
+static int bufstr_putfchar_info(jit_State *J, IRIns *ir, SFormat *psf,
+				IRRef *pchain, IRRef *pchar)
+{
+  IRIns *c2, *c1, *sf;
+  if (ir->o != IR_CALLL || ir->op2 != IRCALL_lj_strfmt_putfchar)
+    return 0;
+  c2 = IR(ir->op1);
+  if (c2->o != IR_CARG || !irt_isint(IR(c2->op2)->t))
+    return 0;
+  c1 = IR(c2->op1);
+  if (c1->o != IR_CARG || !irref_isk(c1->op2))
+    return 0;
+  sf = IR(c1->op2);
+  if (sf->o != IR_KINT || STRFMT_TYPE((SFormat)sf->i) != STRFMT_CHAR)
+    return 0;
+  *psf = (SFormat)sf->i;
+  *pchain = c1->op1;
+  if (pchar)
+    *pchar = c2->op2;
+  return 1;
+}
+
 /* Check whether the length of a string buffer construction chain is known.
 ** Only chains rooted at an empty (RESET) buffer and built from puts of known
 ** length qualify: constant strings, TOSTR of a char, SNEW with its length
-** operand, nested BUFSTR and lj_buf_putstr_rep() with a constant pattern.
-** APPEND headers continue the chain of the buffer they reuse. Anything else
-** (numeric formatting, append from a non-buffer, ...) has a length that is
-** only known at runtime and bails out.
+** operand, nested BUFSTR, lj_buf_putstr_rep() with a constant pattern and
+** lj_strfmt_putfchar() with a constant format. APPEND headers continue the
+** chain of the buffer they reuse. Anything else (numeric formatting, append
+** from a non-buffer, ...) has a length that is only known at runtime and
+** bails out.
 */
 static int bufstr_len_known(jit_State *J, IRRef ref)
 {
@@ -2467,6 +2493,12 @@ static int bufstr_len_known(jit_State *J, IRRef ref)
       if (!irt_isint(IR(c2->op2)->t))
 	return 0;
       ref = c1->op1;
+    } else if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_strfmt_putfchar) {
+      SFormat sf;
+      IRRef chain;
+      if (!bufstr_putfchar_info(J, ir, &sf, &chain, NULL))
+	return 0;
+      ref = chain;
     } else {
       return 0;
     }
@@ -2499,7 +2531,9 @@ static void bufstr_len_emit(jit_State *J, IRRef ref,
 	bufstr_len_emit(J, s->op1, acc, klen);
       }
       ref = prev;
-    } else {  /* lj_buf_putstr_rep() with a constant pattern. */
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_buf_putstr_rep) {
+      /* CARG(CARG(buf, pat), rep) for lj_buf_putstr_rep(sb, str, rep). */
       IRIns *c2 = IR(ir->op1);
       IRIns *c1 = IR(c2->op1);
       IRRef prev = c1->op1;
@@ -2519,6 +2553,223 @@ static void bufstr_len_emit(jit_State *J, IRRef ref,
 	*acc = *acc ? emitir(IRTI(IR_ADD), *acc, term) : term;
       }
       ref = prev;
+    } else {  /* lj_strfmt_putfchar() with a constant format. */
+      SFormat sf;
+      IRRef chain;
+      if (bufstr_putfchar_info(J, ir, &sf, &chain, NULL)) {
+	MSize width = STRFMT_WIDTH(sf);
+	*klen += (int32_t)(width > 1 ? width : 1);
+	ref = chain;
+      } else {
+	lj_assertJ(0, "bad putfchar chain");
+	break;
+      }
+    }
+  }
+}
+
+/* Compute the exact static length of a buffer construction chain. Unlike
+** bufstr_len_known(), this rejects dynamic SNEW and putstr_rep lengths, so
+** constant offsets can be mapped to individual chain segments.
+*/
+static int bufstr_len_static(jit_State *J, IRRef ref, MSize *plen)
+{
+  MSize len = 0;
+  for (;;) {
+    IRIns *ir = IR(ref);
+    if (irt_isphi(ir->t))
+      return 0;
+    if (ir->o == IR_BUFHDR) {
+      if (ir->op2 == IRBUFHDR_RESET) {
+	*plen = len;
+	return 1;
+      }
+      if (ir->op2 == IRBUFHDR_APPEND) {
+	ref = ir->op1;
+	continue;
+      }
+      return 0;
+    } else if (ir->o == IR_BUFPUT) {
+      IRRef sref = ir->op2;
+      IRIns *s = IR(sref);
+      MSize slen;
+      if (irt_isphi(s->t))
+	return 0;
+      if (irref_isk(sref)) {
+	if (!irt_isstr(s->t))
+	  return 0;
+	slen = ir_kstr(s)->len;
+      } else if (s->o == IR_TOSTR) {
+	if (s->op2 != IRTOSTR_CHAR)
+	  return 0;
+	slen = 1;
+      } else if (s->o == IR_SNEW) {
+	IRRef lref = s->op2;
+	IRIns *lir = IR(lref);
+	if (!irref_isk(lref) || lir->o != IR_KINT ||
+	    !irt_isint(lir->t) || lir->i < 0)
+	  return 0;
+	slen = (MSize)lir->i;
+      } else if (s->o == IR_BUFSTR) {
+	if (!bufstr_len_static(J, s->op1, &slen))
+	  return 0;
+      } else {
+	return 0;
+      }
+      if (slen > LJ_MAX_STR - len)
+	return 0;
+      len += slen;
+      ref = ir->op1;
+    } else if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_strfmt_putfchar) {
+      SFormat sf;
+      IRRef chain;
+      MSize slen;
+      if (!bufstr_putfchar_info(J, ir, &sf, &chain, NULL))
+	return 0;
+      slen = STRFMT_WIDTH(sf);
+      if (slen <= 1)
+	slen = 1;
+      if (slen > LJ_MAX_STR - len)
+	return 0;
+      len += slen;
+      ref = chain;
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_buf_putstr_rep) {
+      IRIns *c2 = IR(ir->op1), *c1, *cnt;
+      IRRef patref, cntref;
+      MSize plen;
+      if (c2->o != IR_CARG)
+	return 0;
+      c1 = IR(c2->op1);
+      if (c1->o != IR_CARG)
+	return 0;
+      patref = c1->op2;
+      cntref = c2->op2;
+      if (!irref_isk(patref) || !irt_isstr(IR(patref)->t) ||
+	  !irref_isk(cntref))
+	return 0;
+      cnt = IR(cntref);
+      if (cnt->o != IR_KINT || !irt_isint(cnt->t) || cnt->i < 0)
+	return 0;
+      if (cnt->i > 0) {
+	plen = ir_kstr(IR(patref))->len;
+	if (plen == 0 || (MSize)cnt->i > (LJ_MAX_STR - len) / plen)
+	  return 0;
+	len += plen * (MSize)cnt->i;
+      }
+      ref = c1->op1;
+    } else {
+      return 0;
+    }
+  }
+}
+
+/* Materialize the low byte of a TOSTR CHAR operand. */
+static TRef bufstr_byte_value(jit_State *J, IRRef ref)
+{
+  IRIns *ir = IR(ref);
+  if (irref_isk(ref)) {
+    if (ir->o == IR_KINT)
+      return lj_ir_kint(J, (int32_t)(uint8_t)ir->i);
+    return 0;
+  }
+  if (!irt_isint(ir->t))
+    return 0;
+  return emitir(IRTI(IR_BAND), ref, lj_ir_kint(J, 255));
+}
+
+/* Resolve a constant byte offset into a buffer construction chain. Returns
+** the known byte value as a constant or a masked TOSTR CHAR operand, or 0
+** when the content at this offset is only known at runtime.
+*/
+static TRef bufstr_byte_at(jit_State *J, IRRef ref, MSize off)
+{
+  MSize total, end;
+  if (!bufstr_len_static(J, ref, &total) || off >= total)
+    return 0;
+  end = total;
+  for (;;) {
+    IRIns *ir = IR(ref);
+    if (ir->o == IR_BUFHDR) {
+      if (ir->op2 == IRBUFHDR_RESET)
+	return 0;
+      ref = ir->op1;
+    } else if (ir->o == IR_BUFPUT) {
+      IRRef sref = ir->op2, prev = ir->op1;
+      IRIns *s = IR(sref);
+      MSize slen;
+      if (irref_isk(sref)) {
+	GCstr *str = ir_kstr(s);
+	slen = str->len;
+	if (off >= end - slen) {
+	  MSize idx = off - (end - slen);
+	  return lj_ir_kint(J, (int32_t)(uint8_t)strdata(str)[idx]);
+	}
+      } else if (s->o == IR_TOSTR) {  /* IRTOSTR_CHAR */
+	slen = 1;
+	if (off >= end - 1)
+	  return bufstr_byte_value(J, s->op1);
+      } else if (s->o == IR_SNEW) {
+	slen = (MSize)IR(s->op2)->i;
+	if (off >= end - slen)
+	  return 0;  /* Dynamic string content. */
+      } else {  /* Nested BUFSTR: resolve within its own chain. */
+	MSize sub;
+	if (!bufstr_len_static(J, s->op1, &sub))
+	  return 0;
+	if (off >= end - sub)
+	  return bufstr_byte_at(J, s->op1, off - (end - sub));
+	slen = sub;
+      }
+      end -= slen;
+      ref = prev;
+    } else if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_strfmt_putfchar) {
+      SFormat sf;
+      IRRef chain, ch;
+      MSize width, slen, cpos;
+      if (!bufstr_putfchar_info(J, ir, &sf, &chain, &ch))
+	return 0;
+      width = STRFMT_WIDTH(sf);
+      slen = width > 1 ? width : 1;
+      if (off >= end - slen) {
+	cpos = (width > 1 && !(sf & STRFMT_F_LEFT)) ? width - 1 : 0;
+	if (off - (end - slen) == cpos)
+	  return bufstr_byte_value(J, ch);
+	return lj_ir_kint(J, ' ');
+      }
+      end -= slen;
+      ref = chain;
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_buf_putstr_rep) {
+      IRIns *c2 = IR(ir->op1), *c1, *cnt;
+      IRRef patref, cntref;
+      MSize plen, slen;
+      if (c2->o != IR_CARG)
+	return 0;
+      c1 = IR(c2->op1);
+      if (c1->o != IR_CARG)
+	return 0;
+      patref = c1->op2;
+      cntref = c2->op2;
+      if (!irref_isk(patref) || !irt_isstr(IR(patref)->t) ||
+	  !irref_isk(cntref))
+	return 0;
+      cnt = IR(cntref);
+      if (cnt->o != IR_KINT || !irt_isint(cnt->t) || cnt->i <= 0)
+	return 0;
+      plen = ir_kstr(IR(patref))->len;
+      if (plen == 0)
+	return 0;
+      slen = plen * (MSize)cnt->i;
+      if (off >= end - slen) {
+	MSize idx = (off - (end - slen)) % plen;
+	return lj_ir_kint(J,
+			  (int32_t)(uint8_t)strdata(ir_kstr(IR(patref)))[idx]);
+      }
+      end -= slen;
+      ref = c1->op1;
+    } else {
+      return 0;
     }
   }
 }
@@ -2686,6 +2937,33 @@ LJFOLDF(fwd_sload)
     lj_assertJ(J->slot[fins->op1] != 0, "uninitialized slot accessed");
     return J->slot[fins->op1];
   }
+}
+
+/* Fold a constant byte load from a buffer constructed by known string ops. */
+LJFOLD(XLOAD STRREF any)
+LJFOLDF(xload_strref_bufstr)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_FOLD) &&
+      irt_isu8(fins->t) && !(fins->op2 & IRXLOAD_VOLATILE)) {
+    IRRef offref;
+    IRIns *iro;
+    PHIBARRIER(fleft);
+    offref = fleft->op2;
+    if (!irref_isk(offref))
+      return NEXTFOLD;
+    iro = IR(offref);
+    if (iro->o != IR_KINT || iro->i < 0)
+      return NEXTFOLD;
+    {
+      IRIns *irs = IR(fleft->op1);
+      if (irs->o == IR_BUFSTR && !irt_isphi(irs->t)) {
+	TRef tr = bufstr_byte_at(J, irs->op1, (MSize)iro->i);
+	if (tr)
+	  return tr;
+      }
+    }
+  }
+  return NEXTFOLD;
 }
 
 /* Only fold for KKPTR. The pointer _and_ the contents must be const. */
