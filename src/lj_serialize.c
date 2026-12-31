@@ -167,6 +167,33 @@ void LJ_FASTCALL lj_serialize_dict_prep_mt(lua_State *L, GCtab *dict)
 
 /* -- Internal serializer ------------------------------------------------- */
 
+static char *serialize_put(char *w, SBufExt *sbx, cTValue *o);
+
+/* Write the array part of a table. */
+static LJ_AINLINE char *serialize_put_array(char *w, SBufExt *sbx,
+					    const GCtab *t, uint32_t narray,
+					    uint32_t off)
+{
+  cTValue *oa = tvref(t->array) + off;
+  cTValue *oe = tvref(t->array) + narray;
+  char *e = sbx->e;
+  while (oa < oe) {
+    if (LJ_LIKELY(tvisnum(oa) && (MSize)(e - w) >= 9)) {
+      uint64_t x = oa->u64;
+#if LJ_BE
+      x = lj_bswap64(x);
+#endif
+      *w++ = SER_TAG_NUM;
+      memcpy(w, &x, 8); w += 8;
+      oa++;
+    } else {
+      w = serialize_put(w, sbx, oa++);
+      e = sbx->e;
+    }
+  }
+  return w;
+}
+
 /* Put serialized object into buffer. */
 static char *serialize_put(char *w, SBufExt *sbx, cTValue *o)
 {
@@ -228,25 +255,8 @@ static char *serialize_put(char *w, SBufExt *sbx, cTValue *o)
     *w++ = (char)(SER_TAG_TAB + (nhash ? 1 : 0) + (narray ? one : 0));
     if (narray) w = serialize_wu124(w, narray);
     if (nhash) w = serialize_wu124(w, nhash);
-    if (narray) {  /* Write array entries. */
-      cTValue *oa = tvref(t->array) + (one >> 2);
-      cTValue *oe = tvref(t->array) + narray;
-      char *e = sbx->e;
-      while (oa < oe) {
-	if (LJ_LIKELY(tvisnum(oa) && (MSize)(e - w) >= 9)) {
-	  uint64_t x = oa->u64;
-#if LJ_BE
-	  x = lj_bswap64(x);
-#endif
-	  *w++ = SER_TAG_NUM;
-	  memcpy(w, &x, 8); w += 8;
-	  oa++;
-	} else {
-	  w = serialize_put(w, sbx, oa++);
-	  e = sbx->e;
-	}
-      }
-    }
+    if (narray)  /* Write array entries. */
+      w = serialize_put_array(w, sbx, t, narray, one >> 2);
     if (nhash) {  /* Write hash entries. */
       const Node *node = noderef(t->node) + t->hmask;
       GCtab *dict_str = tabref(sbx->dict_str);
@@ -350,6 +360,63 @@ static char *serialize_put(char *w, SBufExt *sbx, cTValue *o)
   return w;
 }
 
+/* Fast path for a top-level array-only table. */
+static LJ_AINLINE char *serialize_put_fast(char *w, SBufExt *sbx, cTValue *o)
+{
+  if (LJ_LIKELY(tvistab(o))) {
+    const GCtab *t = tabV(o);
+    if (LJ_LIKELY(t->hmask == 0 &&
+	!(tabref(sbx->dict_mt) && tabref(t->metatable)))) {
+      uint32_t narray = 0, one = 2;
+      if (t->asize > 0) {
+	ptrdiff_t i;
+	TValue *array = tvref(t->array);
+	for (i = (ptrdiff_t)t->asize-1; i >= 0; i--)
+	  if (!tvisnil(&array[i])) break;
+	narray = (uint32_t)(i+1);
+	if (narray && tvisnil(&array[0])) one = 4;
+      }
+      if (LJ_LIKELY(narray != 0)) {
+	if (LJ_UNLIKELY(sbx->depth <= 0))
+	  lj_err_caller(sbufL(sbx), LJ_ERR_BUFFER_DEPTH);
+	sbx->depth--;
+	w = serialize_more(w, sbx, 1+2*5);
+	*w++ = (char)(SER_TAG_TAB + one);
+	w = serialize_wu124(w, narray);
+	w = serialize_put_array(w, sbx, t, narray, one >> 2);
+	sbx->depth++;
+	return w;
+      }
+    }
+  }
+  return serialize_put(w, sbx, o);
+}
+
+static char *serialize_get(char *r, SBufExt *sbx, TValue *o);
+
+/* Get the array part of a table. */
+static LJ_AINLINE char *serialize_get_array(char *r, char *w, SBufExt *sbx,
+					    GCtab *t, uint32_t narray,
+					    uint32_t off)
+{
+  TValue *oa = tvref(t->array) + off;
+  TValue *oe = tvref(t->array) + narray;
+  while (oa < oe) {
+    if (LJ_LIKELY(r + 9 <= w && *(uint8_t *)r == SER_TAG_NUM)) {
+      TValue *o = oa++;
+      r++;
+      memcpy(o, r, 8); r += 8;
+#if LJ_BE
+      o->u64 = lj_bswap64(o->u64);
+#endif
+      if (LJ_UNLIKELY(!tvisnum(o))) setnanV(o);
+    } else {
+      r = serialize_get(r, sbx, oa++);
+    }
+  }
+  return r;
+}
+
 /* Get serialized object from buffer. */
 static char *serialize_get(char *r, SBufExt *sbx, TValue *o)
 {
@@ -412,23 +479,9 @@ static char *serialize_get(char *r, SBufExt *sbx, TValue *o)
     /* NOBARRIER: The table is new (marked white). */
     setgcref(t->metatable, obj2gco(mt));
     settabV(sbufL(sbx), o, t);
-    if (narray) {
-      TValue *oa = tvref(t->array) + (tp >= SER_TAG_TAB+4);
-      TValue *oe = tvref(t->array) + narray;
-      while (oa < oe) {
-	if (LJ_LIKELY(r + 9 <= w && *(uint8_t *)r == SER_TAG_NUM)) {
-	  TValue *o = oa++;
-	  r++;
-	  memcpy(o, r, 8); r += 8;
-#if LJ_BE
-	  o->u64 = lj_bswap64(o->u64);
-#endif
-	  if (LJ_UNLIKELY(!tvisnum(o))) setnanV(o);
-	} else {
-	  r = serialize_get(r, sbx, oa++);
-	}
-      }
-    }
+    if (narray)
+      r = serialize_get_array(r, w, sbx, t, narray,
+			      tp >= SER_TAG_TAB+4);
     if (nhash) {
       do {
 	TValue k, *v;
@@ -492,13 +545,39 @@ eob:
   return NULL;
 }
 
+/* Fast path for a top-level array-only table. */
+static LJ_AINLINE char *serialize_get_fast(char *r, SBufExt *sbx, TValue *o)
+{
+  char *w = sbx->w;
+  uint32_t tp;
+  char *r2 = serialize_ru124(r, w, &tp);
+  if (LJ_LIKELY(r2 != NULL &&
+	(tp == SER_TAG_TAB+4 || tp == SER_TAG_TAB+2))) {
+    uint32_t narray;
+    r2 = serialize_ru124(r2, w, &narray);
+    if (LJ_LIKELY(r2 != NULL)) {
+      GCtab *t;
+      if (LJ_UNLIKELY(sbx->depth <= 0))
+	lj_err_caller(sbufL(sbx), LJ_ERR_BUFFER_DEPTH);
+      sbx->depth--;
+      t = lj_tab_new(sbufL(sbx), narray, 0);
+      settabV(sbufL(sbx), o, t);
+      r2 = serialize_get_array(r2, w, sbx, t, narray,
+			       tp == SER_TAG_TAB+4);
+      sbx->depth++;
+      return r2;
+    }
+  }
+  return serialize_get(r, sbx, o);
+}
+
 /* -- External serialization API ------------------------------------------ */
 
 /* Encode to buffer. */
 SBufExt * LJ_FASTCALL lj_serialize_put(SBufExt *sbx, cTValue *o)
 {
   sbx->depth = LJ_SERIALIZE_DEPTH;
-  sbx->w = serialize_put(sbx->w, sbx, o);
+  sbx->w = serialize_put_fast(sbx->w, sbx, o);
   return sbx;
 }
 
@@ -506,7 +585,7 @@ SBufExt * LJ_FASTCALL lj_serialize_put(SBufExt *sbx, cTValue *o)
 char * LJ_FASTCALL lj_serialize_get(SBufExt *sbx, TValue *o)
 {
   sbx->depth = LJ_SERIALIZE_DEPTH;
-  return serialize_get(sbx->r, sbx, o);
+  return serialize_get_fast(sbx->r, sbx, o);
 }
 
 /* Stand-alone encoding, borrowing from global temporary buffer. */
@@ -517,7 +596,7 @@ GCstr * LJ_FASTCALL lj_serialize_encode(lua_State *L, cTValue *o)
   memset(&sbx, 0, sizeof(SBufExt));
   lj_bufx_set_borrow(L, &sbx, &G(L)->tmpbuf);
   sbx.depth = LJ_SERIALIZE_DEPTH;
-  w = serialize_put(sbx.w, &sbx, o);
+  w = serialize_put_fast(sbx.w, &sbx, o);
   return lj_str_new(L, sbx.b, (size_t)(w - sbx.b));
 }
 
@@ -530,7 +609,7 @@ void lj_serialize_decode(lua_State *L, TValue *o, GCstr *str)
   lj_bufx_set_cow(L, &sbx, strdata(str), str->len);
   /* No need to set sbx.cowref here. */
   sbx.depth = LJ_SERIALIZE_DEPTH;
-  r = serialize_get(sbx.r, &sbx, o);
+  r = serialize_get_fast(sbx.r, &sbx, o);
   if (r != sbx.w) lj_err_caller(L, LJ_ERR_BUFFER_LEFTOV);
 }
 
