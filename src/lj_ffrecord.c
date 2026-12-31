@@ -906,6 +906,17 @@ static void LJ_FASTCALL recff_string_range(jit_State *J, RecordFFData *rd)
       end = start;
     }
   }
+  if (!rd->data && start < 0 && start + (int32_t)str->len >= 0 &&
+      end == start && trstart == trend) {
+    /* Single in-range negative-index string.byte(s, -i): fold both endpoint
+    ** conversions into one unsigned range check of len+start in [0,len).
+    */
+    TRef tr = emitir(IRTI(IR_ADD), trlen, trstart);
+    emitir(IRTGI(IR_ULT), tr, trlen);
+    tr = emitir(IRT(IR_STRREF, IRT_PGC), trstr, tr);
+    J->base[0] = emitir(IRT(IR_XLOAD, IRT_U8), tr, IRXLOAD_READONLY);
+    return;
+  }
   if (end < 0) {
     emitir(IRTGI(IR_LT), trend, tr0);
     trend = emitir(IRTI(IR_ADD), emitir(IRTI(IR_ADD), trlen, trend),

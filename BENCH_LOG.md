@@ -34106,3 +34106,80 @@ The 103-row table (ours, upstream, delta, spreads and pinned checksums):
 | table/reuse | 12.255 | 22.605 | -45.8% | 1.1% | 0.4% | 14403600000 |
 | unpack/spread | 12.461 | 12.466 | -0.0% | 0.9% | 0.2% | 1500057000000 |
 | unpack/window | 13.041 | 13.041 | +0.0% | 0.1% | 0.1% | 2941096200000 |
+
+## Phase 147: fold single in-range negative-index `string.byte(s, -i)` endpoint guards (`src/lj_ffrecord.c`) (2026-12-31)
+
+`string.byte(s, -i)` with one index (explicit or default end equal to start)
+observed negative and in range previously recorded the generic two-endpoint
+sequence in `recff_string_range()`: `NEG`/`LT`, `SUB`/`ADD`, `GE`,
+`SUBOV` and `EQ` guards around `STRREF`/`XLOAD`, even though both endpoints
+are the same position. `recff_string_range()` now detects
+`!rd->data && start < 0 && start + (int32_t)str->len >= 0 && end == start &&
+trstart == trend` and folds the endpoint conversions into one unsigned range
+check of `len+start` in `[0,len)` (`IR_ADD`, `IR_ULT`) before `IR_STRREF` and
+`IR_XLOAD`. The `start+len >= 0` observation keeps out-of-range negative
+indices, empty-range clamping and explicit differing endpoints on the old
+trace path, and runtime values that leave the range still trip the unsigned
+guard and exit to the interpreter with unchanged `string.byte` semantics.
+
+`test/regression/tests/test_string_byte_neg_fast.lua` (43 assertions) covers
+pinned results, JIT/interpreter parity for in-range and dynamic
+in/out-of-range negative indices, empty and one-byte strings, explicit equal
+endpoints, `-0.0`, and the IR contract that the traced loop contains `ULT`
+and no `NEG`/`SUBOV` guards. It passes on the candidate and fails the
+IR-contract assertion on clean HEAD. `./check.sh` exits 0 with 160 regression
+files, the 101-assertion unit suite and the vendored 504/508 external corpus
+(4 known failures).
+
+### Targeted same-runner A/B
+
+Fifteen interleaved pairs of clean HEAD `b81e580` and the phase-147 candidate
+were run under `setarch x86_64 -R taskset -c 2` at equal-length paths
+(`/tmp/opencode/p147/base/src/luajit` and
+`/tmp/opencode/p147/ours/src/luajit`, each with its own sibling `jit/`)
+across `bench/strfast.lua` (8 rows) with `RUNS=5`; all checksums matched in
+every pair and both builds reported 13 traces / 0 aborts. `strfast/byte_neg`
+reads **-15.23%** (26.844 -> 22.757 ms; paired median -15.01%; 15/15 pairs
+faster; 5.53%/5.36% spreads). Controls are neutral: `strfast/byte` -0.31%,
+`strfast/bytes` -0.69%, `strfast/char` -0.78%, `strfast/rep` -0.17%,
+`strfast/rep_sep` -0.93% and `strfast/sub` -0.25%. A matching 15-pair run on
+`bench/fmt.lua` (whose `char_sum` also ends with `string.byte(out, -1)`)
+reads `fmt/char` -0.52% (paired +0.23%, 7/15, 14.46%/6.24% spreads), with
+`fmt/int` +1.46% and `fmt/str` +0.34% (format dominates and the rows are
+noisy).
+
+### Deterministic checks
+
+JIT versus `-joff` checksum parity on `bench/strfast.lua` and `bench/fmt.lua`
+is identical on both builds. Raw `-jv` counts are identical for all 24
+benchmark files (325 traces / 0 aborts on both builds). Normalized `-jdump=i`
+differs only in `strfast.lua` (759 -> 749 lines) and `fmt.lua` (284 -> 280
+lines), where the negative-index `string.byte` trace replaces the
+`NEG`/`LT`/`SUB`/`ADD`/`GE`/`SUBOV`/`EQ` guard sequence with the folded
+`SUB`/`ULT` check; the other 22 files are byte-identical.
+
+### Full-suite same-runner A/B
+
+Five interleaved rounds (`RUNS=5`, alternating build order) over all 24
+benchmark files compared clean HEAD `b81e580` with the phase-147 candidate.
+All 103 checksums matched in all ten reports. Per-row medians total
+1904.412 -> 1892.025 ms (-0.6504%), geometric mean **0.994667 (-0.5333%)**,
+mean delta -0.4929%, median abs delta 1.1204%, 59/103 rows faster, 43/103
+within ±1% and 84/103 within ±2%; the five rounds' geomeans range
+-3.0454%..+0.9886%. Target rows: `strfast/byte_neg` -15.37% (26.600 ->
+22.511 ms, 4.88%/5.64% spreads, paired median -15.82%, 5/5 faster) and
+`fmt/char` -2.68% (19.499 -> 18.976 ms, 3.97%/3.02%, paired median -2.89%,
+5/5). Excluding `strfast/byte_neg` the other 102 rows read -0.3756% geomean /
+-0.4419% totals; excluding `fmt/char` too 101 rows read -0.3525% /
+-0.4184%; excluding noisy `conv/tostring_kinds` too 100 rows read -0.1645% /
+-0.2598%; excluding `math/round`, `string/concat` and `strops/reverse` too
+97 rows read -0.0656% / -0.1718% neutral. This suite run was abnormally
+noisy (absolute times ~25-35% above earlier logs; widest candidate spreads
+`conv/tonumber` 81.9%, `conv/tostring_kinds` 59.6%, `strops/reverse` 15.8%,
+`string/concat` 14.2%, `strops/upper` 13.8%, `algorithms/sieve` 12.9%,
+`coroutine/wrap` 12.5%, `pattern/gmatch` 12.3%, `pattern/gsub` 12.2%,
+`oop/chain` 12.2% and `oop/method` 11.9%; unrelated rows moved ±1-4%, e.g.
+`table/reuse` +4.49%, `strfast/rep_sep` +4.66%, `conv/tostring_kinds`
+-17.47% 3/5), so the target's 5/5 paired win and the 15-pair targeted run
+are the reliable signals. Baseline and candidate reports record 325 traces /
+0 aborts every round with all 24 per-file `-jv` rows identical.
