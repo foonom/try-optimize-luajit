@@ -1,9 +1,9 @@
 -- Regression: word-wise string.lower / string.upper / string.reverse.
 --
--- The x86/x64 buffer transforms process 4-byte chunks for the three
--- whole-string operations (src/lj_buf.c). Those paths start at length 8 and
--- use overlapping first/last word stores, while shorter strings keep the byte
--- loop. Check exact bytes (lower/upper touch only ASCII A-Z / a-z, reverse
+-- The x64 buffer transforms process 8-byte chunks (4-byte chunks on x86) for
+-- the three whole-string operations (src/lj_buf.c). Those paths start at
+-- length 8 and use overlapping final stores, while shorter strings keep the
+-- byte loop. Check exact bytes (lower/upper touch only ASCII A-Z / a-z, reverse
 -- mirrors every byte) at every boundary length around 8, with all 256 byte
 -- values and embedded NULs, in both the interpreter and JIT-compiled loops.
 local dir = (arg and arg[0] and arg[0]:match("^(.*)[/\\]")) or "."

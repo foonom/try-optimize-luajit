@@ -246,15 +246,58 @@ static LJ_AINLINE uint32_t buf_case4(uint32_t x, int up)
 					: _mm_add_epi8(v, b));
 }
 
-/* Case-convert a whole string into a buffer, four bytes per step and with an
-** overlapping final word for lengths >= 8. The result ends up in 4-byte
-** stores matching the first/last-word loads lj_str_new() uses, so a string
-** interned right after this forwards those loads instead of waiting for a
-** chain of byte-wide stores to drain. */
+#if LJ_TARGET_X64
+static LJ_AINLINE uint64_t buf_case8(uint64_t x, int up)
+{
+  __m128i v = _mm_cvtsi64_si128((long long)x);
+  __m128i t = _mm_sub_epi8(v, _mm_set1_epi8(up ? 0x61 : 0x41));
+  __m128i m = _mm_cmpeq_epi8(_mm_min_epu8(t, _mm_set1_epi8(25)), t);
+  __m128i b = _mm_and_si128(m, _mm_set1_epi8(0x20));
+  return (uint64_t)_mm_cvtsi128_si64(up ? _mm_sub_epi8(v, b)
+					: _mm_add_epi8(v, b));
+}
+
+/* 4-byte overlap fallback for lengths with a 5..7-byte remainder, where the
+** 8-byte word loop plus a final 4-byte store would leave a gap. Kept out of
+** line so it does not add register pressure or re-materialized constants to
+** the common 8-byte path. */
+static LJ_NOINLINE char *buf_case_str_4(const char *q, MSize len,
+					int up, char *w)
+{
+  MSize i = 0;
+  for (; i + 4 < len; i += 4) {
+    uint32_t x = buf_case4(lj_getu32(q+i), up);
+    memcpy(w+i, &x, 4);
+  }
+  {
+    uint32_t x = buf_case4(lj_getu32(q+len-4), up);
+    memcpy(w+len-4, &x, 4);
+  }
+  return w + len;
+}
+#endif
+
+/* Case-convert a whole string into a buffer, eight bytes per step on x64 and
+** four bytes per step on x86, with a final 4-byte store for any tail. The
+** overlapping loads keep the whole conversion inside source and destination. */
 static LJ_AINLINE char *buf_case_str(const char *q, MSize len,
 				     int up, char *w, char *e)
 {
   if (LJ_LIKELY(len >= 8)) {
+#if LJ_TARGET_X64
+    MSize i = 0;
+    if (LJ_UNLIKELY((len & 7) > 4))
+      return buf_case_str_4(q, len, up, w);
+    for (; i + 8 <= len; i += 8) {
+      uint64_t x = buf_case8(lj_getu64(q+i), up);
+      memcpy(w+i, &x, 8);
+    }
+    if (i < len) {
+      uint64_t x = buf_case8(lj_getu64(q+len-8), up);
+      uint32_t hi = (uint32_t)(x >> 32);
+      memcpy(w+len-4, &hi, 4);
+    }
+#else
     MSize i = 0;
     for (; i + 4 < len; i += 4) {
       uint32_t x = buf_case4(lj_getu32(q+i), up);
@@ -264,6 +307,7 @@ static LJ_AINLINE char *buf_case_str(const char *q, MSize len,
       uint32_t x = buf_case4(lj_getu32(q+len-4), up);
       memcpy(w+len-4, &x, 4);
     }
+#endif
     return e;
   }
   if (!up) {
@@ -283,16 +327,48 @@ static LJ_AINLINE char *buf_case_str(const char *q, MSize len,
 }
 #endif
 
+static LJ_NOINLINE SBuf *lj_buf_putstr_reverse_slow(SBuf *sb, GCstr *s)
+{
+  lj_buf_more2(sb, s->len);
+  return lj_buf_putstr_reverse(sb, s);
+}
+
 SBuf * LJ_FASTCALL lj_buf_putstr_reverse(SBuf *sb, GCstr *s)
 {
   MSize len = s->len;
-  char *w = lj_buf_more(sb, len), *e = w+len;
-  const char *q = strdata(s);
+  char *w, *d, *e;
+  const char *q;
+  if (LJ_UNLIKELY(len > sbufleft(sb)))
+    return lj_buf_putstr_reverse_slow(sb, s);
+  w = sb->w;
+  e = w + len;
+  q = strdata(s);
   if (LJ_LIKELY(len >= 8)) {
-    /* Each 4-byte source chunk maps to the mirrored 4-byte destination chunk
-    ** byte-reversed; the tail uses an overlapping last-word store. The store
-    ** width matches the first/last-word loads lj_str_new() uses, so a string
-    ** interned right after this does not wait on a partial store forward. */
+    /* Each source word maps to the mirrored destination word byte-reversed;
+    ** the tail uses an overlapping last-word store. */
+#if LJ_TARGET_X64
+    const char *p = q + len;
+    d = w;
+    do {
+      uint64_t x;
+      p -= 8;
+      x = lj_bswap64(lj_getu64(p));
+      memcpy(d, &x, 8);
+      d += 8;
+    } while ((MSize)(e - d) >= 8);
+    if (d < e) {
+      MSize rem = (MSize)(e - d);
+      uint64_t x = lj_bswap64(lj_getu64(q));
+      if (rem > 4) {
+	uint32_t y = lj_bswap(lj_getu32(q + rem - 4));
+	memcpy(d, &y, 4);
+      }
+      {
+	uint32_t hi = (uint32_t)(x >> 32);
+	memcpy(e-4, &hi, 4);
+      }
+    }
+#else
     MSize i = 0;
     for (; i + 4 < len; i += 4) {
       uint32_t x = lj_bswap(lj_getu32(q+len-4-i));
@@ -302,6 +378,7 @@ SBuf * LJ_FASTCALL lj_buf_putstr_reverse(SBuf *sb, GCstr *s)
       uint32_t x = lj_bswap(lj_getu32(q));
       memcpy(w+len-4, &x, 4);
     }
+#endif
     sb->w = e;
     return sb;
   }
@@ -312,11 +389,22 @@ SBuf * LJ_FASTCALL lj_buf_putstr_reverse(SBuf *sb, GCstr *s)
   return sb;
 }
 
+static LJ_NOINLINE SBuf *lj_buf_putstr_lower_slow(SBuf *sb, GCstr *s)
+{
+  lj_buf_more2(sb, s->len);
+  return lj_buf_putstr_lower(sb, s);
+}
+
 SBuf * LJ_FASTCALL lj_buf_putstr_lower(SBuf *sb, GCstr *s)
 {
   MSize len = s->len;
-  char *w = lj_buf_more(sb, len), *e = w+len;
-  const char *q = strdata(s);
+  char *w, *e;
+  const char *q;
+  if (LJ_UNLIKELY(len > sbufleft(sb)))
+    return lj_buf_putstr_lower_slow(sb, s);
+  w = sb->w;
+  e = w + len;
+  q = strdata(s);
 #if LJ_TARGET_X64 || LJ_TARGET_X86
   if (LJ_LIKELY(len >= 8)) {
     sb->w = buf_case_str(q, len, 0, w, e);
@@ -336,11 +424,22 @@ SBuf * LJ_FASTCALL lj_buf_putstr_lower(SBuf *sb, GCstr *s)
   return sb;
 }
 
+static LJ_NOINLINE SBuf *lj_buf_putstr_upper_slow(SBuf *sb, GCstr *s)
+{
+  lj_buf_more2(sb, s->len);
+  return lj_buf_putstr_upper(sb, s);
+}
+
 SBuf * LJ_FASTCALL lj_buf_putstr_upper(SBuf *sb, GCstr *s)
 {
   MSize len = s->len;
-  char *w = lj_buf_more(sb, len), *e = w+len;
-  const char *q = strdata(s);
+  char *w, *e;
+  const char *q;
+  if (LJ_UNLIKELY(len > sbufleft(sb)))
+    return lj_buf_putstr_upper_slow(sb, s);
+  w = sb->w;
+  e = w + len;
+  q = strdata(s);
 #if LJ_TARGET_X64 || LJ_TARGET_X86
   if (LJ_LIKELY(len >= 8)) {
     sb->w = buf_case_str(q, len, 1, w, e);
