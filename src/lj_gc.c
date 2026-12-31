@@ -727,6 +727,7 @@ void lj_gc_freeall(global_State *g)
   for (i = g->str.mask; i != ~(MSize)0; i--)  /* Free all string hash chains. */
     gc_sweepstr(g, &g->str.tab[i], gcrefu(g->str.tab[i]), otherwhite(g));
   lj_str_freepool(g);  /* Now release the recycled short-string blocks. */
+  lj_tab_freepool(g);  /* And the recycled small-table blocks. */
 }
 
 /* -- Collector ----------------------------------------------------------- */

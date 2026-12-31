@@ -231,7 +231,21 @@ static char *serialize_put(char *w, SBufExt *sbx, cTValue *o)
     if (narray) {  /* Write array entries. */
       cTValue *oa = tvref(t->array) + (one >> 2);
       cTValue *oe = tvref(t->array) + narray;
-      while (oa < oe) w = serialize_put(w, sbx, oa++);
+      char *e = sbx->e;
+      while (oa < oe) {
+	if (LJ_LIKELY(tvisnum(oa) && (MSize)(e - w) >= 9)) {
+	  uint64_t x = oa->u64;
+#if LJ_BE
+	  x = lj_bswap64(x);
+#endif
+	  *w++ = SER_TAG_NUM;
+	  memcpy(w, &x, 8); w += 8;
+	  oa++;
+	} else {
+	  w = serialize_put(w, sbx, oa++);
+	  e = sbx->e;
+	}
+      }
     }
     if (nhash) {  /* Write hash entries. */
       const Node *node = noderef(t->node) + t->hmask;
@@ -401,7 +415,19 @@ static char *serialize_get(char *r, SBufExt *sbx, TValue *o)
     if (narray) {
       TValue *oa = tvref(t->array) + (tp >= SER_TAG_TAB+4);
       TValue *oe = tvref(t->array) + narray;
-      while (oa < oe) r = serialize_get(r, sbx, oa++);
+      while (oa < oe) {
+	if (LJ_LIKELY(r + 9 <= w && *(uint8_t *)r == SER_TAG_NUM)) {
+	  TValue *o = oa++;
+	  r++;
+	  memcpy(o, r, 8); r += 8;
+#if LJ_BE
+	  o->u64 = lj_bswap64(o->u64);
+#endif
+	  if (LJ_UNLIKELY(!tvisnum(o))) setnanV(o);
+	} else {
+	  r = serialize_get(r, sbx, oa++);
+	}
+      }
     }
     if (nhash) {
       do {

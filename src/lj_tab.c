@@ -122,12 +122,23 @@ static LJ_NOINLINE GCtab *newtab_small(lua_State *L, uint32_t asize,
   Node *nilnode;
   uint32_t hsize = 1u << hbits;
   GCSize tsz = (GCSize)sizetabcolo(asize) + tab_nodebytes(hbits);
+  uint32_t pidx = asize | (hbits << 5);
   lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
-  t = (GCtab *)g->allocf(g->allocd, NULL, 0, tsz);
-  if (LJ_UNLIKELY(t == NULL))
-    lj_err_mem(L);
-  lj_assertG(checkptrGC(t),
-	     "allocated memory address %p outside required range", t);
+  lj_assertL(pidx < LJ_TABPOOL_N, "bad table pool class");
+  t = g->tabpool[pidx];
+  if (LJ_LIKELY(t != NULL)) {
+    g->tabpool[pidx] = (GCtab *)mrefu(t->array);
+    g->tabpooln[pidx]--;
+    g->tabpoolbytes -= (MSize)tsz;
+    g->gc.total += tsz;
+  } else {
+    t = (GCtab *)g->allocf(g->allocd, NULL, 0, tsz);
+    if (LJ_UNLIKELY(t == NULL))
+      lj_err_mem(L);
+    lj_assertG(checkptrGC(t),
+	       "allocated memory address %p outside required range", t);
+    g->gc.total += tsz;
+  }
   t->gct = ~LJ_TTAB;
   t->nomm = (uint8_t)~0;
   t->colo = (int8_t)(asize | (hbits << 5));
@@ -152,7 +163,6 @@ static LJ_NOINLINE GCtab *newtab_small(lua_State *L, uint32_t asize,
     setmref(t->freetop, nilnode);
 #endif
   }
-  g->gc.total += tsz;
   setgcrefr(t->nextgc, g->gc.root);
   setgcref(g->gc.root, obj2gco(t));
   newwhite(g, t);
@@ -310,6 +320,23 @@ void LJ_FASTCALL lj_tab_clear(GCtab *t)
   }
 }
 
+/* Recycle a dead table block or return it to the allocator. */
+static LJ_AINLINE void tab_poolput(global_State *g, GCtab *t, uint32_t colo,
+				   GCSize tsz)
+{
+  uint32_t idx = colo & 0x7f;
+  if (LJ_LIKELY(g->tabpooln[idx] < LJ_TABPOOL_MAXN &&
+		g->tabpoolbytes + tsz <= LJ_TABPOOL_MAXBYTES)) {
+    setmref(t->array, g->tabpool[idx]);
+    g->tabpool[idx] = t;
+    g->tabpooln[idx]++;
+    g->tabpoolbytes += (MSize)tsz;
+    g->gc.total -= tsz;
+  } else {
+    lj_mem_free(g, t, tsz);
+  }
+}
+
 /* Free a table with inline hash nodes (part of the table block). */
 static LJ_NOINLINE void tab_free_inline(global_State *g, GCtab *t)
 {
@@ -322,7 +349,7 @@ static LJ_NOINLINE void tab_free_inline(global_State *g, GCtab *t)
   }
   if (t->asize > 0 && !TAB_COLO_HASARRAY(colo))
     lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
-  lj_mem_free(g, t, tab_colosize((int8_t)colo));
+  tab_poolput(g, t, colo, tab_colosize((int8_t)colo));
 }
 
 /* Free a table. Inline arrays/hash nodes are freed together with the table
@@ -338,7 +365,26 @@ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
     lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
   if (t->asize > 0 && ((colo & 0x80) != 0 || (colo & 0x1f) == 0))
     lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
-  lj_mem_free(g, t, (GCSize)sizetabcolo(colo & 0x1f));
+  tab_poolput(g, t, colo, (GCSize)sizetabcolo(colo & 0x1f));
+}
+
+/* Release all recycled small-table blocks. Used when the state is closed. */
+void lj_tab_freepool(global_State *g)
+{
+  uint32_t i;
+  for (i = 0; i < LJ_TABPOOL_N; i++) {
+    GCtab *t = g->tabpool[i];
+    uint32_t asize = i & 0x1f, hbits = (i >> 5) & 3;
+    GCSize tsz = (GCSize)sizetabcolo(asize) + tab_nodebytes(hbits);
+    g->tabpool[i] = NULL;
+    g->tabpooln[i] = 0;
+    while (t != NULL) {
+      GCtab *next = (GCtab *)mrefu(t->array);
+      g->allocf(g->allocd, t, tsz, 0);
+      t = next;
+    }
+  }
+  g->tabpoolbytes = 0;
 }
 
 /* -- Table resizing ------------------------------------------------------ */

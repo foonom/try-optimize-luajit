@@ -662,6 +662,16 @@ typedef struct StrInternState {
 #define LJ_STRCHUNK_SIZE	8192	/* Size of one bump chunk per class. */
 #define LJ_STRCHUNK_HDR		8	/* Chunk header: link to the next chunk. */
 
+/* Number of small-table block classes. The index is the colocated-array
+** capacity (bits 0..4) combined with inline hash bits (bits 5..6), matching
+** the GCtab.colo layout. Freed blocks are recycled per class up to a small
+** per-class count and a shared byte budget, with the same accounting rules
+** as the short-string pool: a pooled block counts as freed in gc.total.
+*/
+#define LJ_TABPOOL_N		128
+#define LJ_TABPOOL_MAXN		64
+#define LJ_TABPOOL_MAXBYTES	(256*1024)
+
 /* Cache of bracket classes compiled to 256-bit accept maps. The pattern
 ** matcher tests one class against many input bytes, so re-scanning the class
 ** source for every byte is pure overhead. Slots are keyed and validated by
@@ -849,6 +859,9 @@ typedef struct global_State {
   MSize strpoolbytes;		/* Bytes retained in the non-arena free lists. */
   MSize strchunkbytes;		/* Bytes held in arena chunks. */
   MSize strpoolcap;		/* Current retention budget (MIN..MAX). */
+  GCtab *tabpool[LJ_TABPOOL_N];	/* Recycled small-table blocks per class. */
+  uint16_t tabpooln[LJ_TABPOOL_N]; /* Number of blocks per class. */
+  MSize tabpoolbytes;		/* Bytes retained in the table pool. */
   PClassSlot pclass[LJ_PCLASS_N];  /* Compiled bracket classes. */
   PClassAlias pclass_alias[LJ_PCLASS_N];  /* Occurrence-pointer memo. */
   uint32_t pclass_gen;		/* Class-slot install generation. */

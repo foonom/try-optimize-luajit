@@ -20,7 +20,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph140: inline JIT array successor for explicit `next(t,k)` (`62d8919`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
-- [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
+- [ ] Ph141: inline numeric-array fast paths in `lj_serialize` put/get (`buffer/encbuf`, `buffer/codec`)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
