@@ -178,18 +178,23 @@ static LJ_AINLINE char *serialize_put_array(char *w, SBufExt *sbx,
   cTValue *oe = tvref(t->array) + narray;
   char *e = sbx->e;
   while (oa < oe) {
-    if (LJ_LIKELY(tvisnum(oa) && (MSize)(e - w) >= 9)) {
-      uint64_t x = oa->u64;
+    if (LJ_LIKELY((MSize)(oe - oa) * 9 <= (MSize)(e - w))) {
+      while (oa < oe) {
+	uint64_t x;
+	if (LJ_UNLIKELY(!tvisnum(oa))) goto slow;
+	x = oa->u64;
 #if LJ_BE
-      x = lj_bswap64(x);
+	x = lj_bswap64(x);
 #endif
-      *w++ = SER_TAG_NUM;
-      memcpy(w, &x, 8); w += 8;
-      oa++;
-    } else {
-      w = serialize_put(w, sbx, oa++);
-      e = sbx->e;
+	*w = SER_TAG_NUM;
+	memcpy(w+1, &x, 8); w += 9;
+	oa++;
+      }
+      break;
     }
+  slow:
+    w = serialize_put(w, sbx, oa++);
+    e = sbx->e;
   }
   return w;
 }
@@ -377,13 +382,36 @@ static LJ_AINLINE char *serialize_put_fast(char *w, SBufExt *sbx, cTValue *o)
 	if (narray && tvisnil(&array[0])) one = 4;
       }
       if (LJ_LIKELY(narray != 0)) {
+	uint32_t off = one >> 2;
 	if (LJ_UNLIKELY(sbx->depth <= 0))
 	  lj_err_caller(sbufL(sbx), LJ_ERR_BUFFER_DEPTH);
 	sbx->depth--;
+	if (LJ_LIKELY(narray < 0xe0 &&
+	    (MSize)(sbx->e - w) >= 2 + (MSize)(narray - off) * 9)) {
+	  char *w0 = w;
+	  cTValue *oa = tvref(t->array) + off;
+	  cTValue *oe = tvref(t->array) + narray;
+	  *w++ = (char)(SER_TAG_TAB + one);
+	  *w++ = (char)narray;
+	  while (oa < oe) {
+	    uint64_t x;
+	    if (LJ_UNLIKELY(!tvisnum(oa))) { w = w0; goto slowput; }
+	    x = oa->u64;
+#if LJ_BE
+	    x = lj_bswap64(x);
+#endif
+	    *w = SER_TAG_NUM;
+	    memcpy(w+1, &x, 8); w += 9;
+	    oa++;
+	  }
+	  sbx->depth++;
+	  return w;
+	}
+      slowput:
 	w = serialize_more(w, sbx, 1+2*5);
 	*w++ = (char)(SER_TAG_TAB + one);
 	w = serialize_wu124(w, narray);
-	w = serialize_put_array(w, sbx, t, narray, one >> 2);
+	w = serialize_put_array(w, sbx, t, narray, off);
 	sbx->depth++;
 	return w;
       }
@@ -402,17 +430,22 @@ static LJ_AINLINE char *serialize_get_array(char *r, char *w, SBufExt *sbx,
   TValue *oa = tvref(t->array) + off;
   TValue *oe = tvref(t->array) + narray;
   while (oa < oe) {
-    if (LJ_LIKELY(r + 9 <= w && *(uint8_t *)r == SER_TAG_NUM)) {
-      TValue *o = oa++;
-      r++;
-      memcpy(o, r, 8); r += 8;
+    if (LJ_LIKELY((MSize)(oe - oa) * 9 <= (MSize)(w - r))) {
+      while (oa < oe) {
+	TValue *o;
+	if (LJ_UNLIKELY(*(uint8_t *)r != SER_TAG_NUM)) goto slow;
+	o = oa++;
+	r++;
+	memcpy(o, r, 8); r += 8;
 #if LJ_BE
-      o->u64 = lj_bswap64(o->u64);
+	o->u64 = lj_bswap64(o->u64);
 #endif
-      if (LJ_UNLIKELY(!tvisnum(o))) setnanV(o);
-    } else {
-      r = serialize_get(r, sbx, oa++);
+	if (LJ_UNLIKELY(!tvisnum(o))) setnanV(o);
+      }
+      break;
     }
+  slow:
+    r = serialize_get(r, sbx, oa++);
   }
   return r;
 }
@@ -545,6 +578,50 @@ eob:
   return NULL;
 }
 
+/* Allocate a small colocated array-only table without clearing its array.
+** The caller must fill every slot before the table can be observed.
+*/
+static LJ_AINLINE GCtab *serialize_newtab_arr(lua_State *L, uint32_t asize)
+{
+  global_State *g = G(L);
+  GCtab *t;
+  GCSize tsz = (GCSize)sizetabcolo(asize);
+  uint32_t pidx = asize;
+  lj_assertL(asize > 0 && asize <= LJ_MAX_COLOSIZE, "bad array size");
+  lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
+  lj_assertL(pidx < LJ_TABPOOL_N, "bad table pool class");
+  t = g->tabpool[pidx];
+  if (LJ_LIKELY(t != NULL)) {
+    g->tabpool[pidx] = (GCtab *)mrefu(t->array);
+    g->tabpooln[pidx]--;
+    g->tabpoolbytes -= (MSize)tsz;
+    g->gc.total += tsz;
+  } else {
+    t = (GCtab *)g->allocf(g->allocd, NULL, 0, tsz);
+    if (LJ_UNLIKELY(t == NULL))
+      lj_err_mem(L);
+    lj_assertG(checkptrGC(t),
+	       "allocated memory address %p outside required range", t);
+    g->gc.total += tsz;
+  }
+  t->gct = ~LJ_TTAB;
+  t->nomm = (uint8_t)~0;
+  t->colo = (int8_t)asize;
+  setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
+  setgcrefnull(t->metatable);
+  t->asize = asize;
+  t->lenhint = 0;
+  t->hmask = 0;
+  setmref(t->node, &g->nilnode);
+#if LJ_GC64
+  setmref(t->freetop, &g->nilnode);
+#endif
+  setgcrefr(t->nextgc, g->gc.root);
+  setgcref(g->gc.root, obj2gco(t));
+  newwhite(g, t);
+  return t;
+}
+
 /* Fast path for a top-level array-only table. */
 static LJ_AINLINE char *serialize_get_fast(char *r, SBufExt *sbx, TValue *o)
 {
@@ -557,13 +634,42 @@ static LJ_AINLINE char *serialize_get_fast(char *r, SBufExt *sbx, TValue *o)
     r2 = serialize_ru124(r2, w, &narray);
     if (LJ_LIKELY(r2 != NULL)) {
       GCtab *t;
+      uint32_t off = tp == SER_TAG_TAB+4;
+      lua_State *L = sbufL(sbx);
       if (LJ_UNLIKELY(sbx->depth <= 0))
-	lj_err_caller(sbufL(sbx), LJ_ERR_BUFFER_DEPTH);
+	lj_err_caller(L, LJ_ERR_BUFFER_DEPTH);
       sbx->depth--;
-      t = lj_tab_new(sbufL(sbx), narray, 0);
-      settabV(sbufL(sbx), o, t);
-      r2 = serialize_get_array(r2, w, sbx, t, narray,
-			       tp == SER_TAG_TAB+4);
+      if (LJ_LIKELY(narray <= LJ_MAX_COLOSIZE && narray > off &&
+		    (MSize)(w - r2) >= (MSize)(narray - off) * 9)) {
+	TValue *oa;
+	uint32_t i;
+	char *p = r2;
+	t = serialize_newtab_arr(L, narray);
+	settabV(L, o, t);
+	oa = tvref(t->array);
+	if (off) setnilV(&oa[0]);
+	for (i = off; i < narray; i++) {
+	  TValue *v = &oa[i];
+	  if (LJ_UNLIKELY(*(uint8_t *)p != SER_TAG_NUM)) {
+	    uint32_t j;
+	    for (j = i; j < narray; j++) setnilV(&oa[j]);
+	    r2 = serialize_get_array(p, w, sbx, t, narray, i);
+	    sbx->depth++;
+	    return r2;
+	  }
+	  p++;
+	  memcpy(v, p, 8); p += 8;
+#if LJ_BE
+	  v->u64 = lj_bswap64(v->u64);
+#endif
+	  if (LJ_UNLIKELY(!tvisnum(v))) setnanV(v);
+	}
+	sbx->depth++;
+	return p;
+      }
+      t = lj_tab_new(L, narray, 0);
+      settabV(L, o, t);
+      r2 = serialize_get_array(r2, w, sbx, t, narray, off);
       sbx->depth++;
       return r2;
     }
@@ -591,13 +697,50 @@ char * LJ_FASTCALL lj_serialize_get(SBufExt *sbx, TValue *o)
 /* Stand-alone encoding, borrowing from global temporary buffer. */
 GCstr * LJ_FASTCALL lj_serialize_encode(lua_State *L, cTValue *o)
 {
-  SBufExt sbx;
-  char *w;
-  memset(&sbx, 0, sizeof(SBufExt));
-  lj_bufx_set_borrow(L, &sbx, &G(L)->tmpbuf);
-  sbx.depth = LJ_SERIALIZE_DEPTH;
-  w = serialize_put_fast(sbx.w, &sbx, o);
-  return lj_str_new(L, sbx.b, (size_t)(w - sbx.b));
+  if (LJ_LIKELY(tvistab(o))) {
+    const GCtab *t = tabV(o);
+    if (LJ_LIKELY(t->hmask == 0 && t->asize > 0)) {
+      ptrdiff_t i;
+      uint32_t narray, one = 2;
+      TValue *array = tvref(t->array);
+      for (i = (ptrdiff_t)t->asize-1; i >= 0; i--)
+	if (!tvisnil(&array[i])) break;
+      narray = (uint32_t)(i+1);
+      if (LJ_LIKELY(narray != 0 && narray <= LJ_MAX_COLOSIZE)) {
+	uint32_t off = (narray && tvisnil(&array[0])) ? 1 : 0;
+	char buf[2 + 9*LJ_MAX_COLOSIZE];
+	char *w = buf;
+	cTValue *oa = array + off;
+	cTValue *oe = array + narray;
+	if (off) one = 4;
+	*w++ = (char)(SER_TAG_TAB + one);
+	*w++ = (char)narray;
+	while (oa < oe) {
+	  uint64_t x;
+	  if (LJ_UNLIKELY(!tvisnum(oa))) goto generic;
+	  x = oa->u64;
+#if LJ_BE
+	  x = lj_bswap64(x);
+#endif
+	  *w = SER_TAG_NUM;
+	  memcpy(w+1, &x, 8); w += 9;
+	  oa++;
+	}
+	return lj_str_new(L, buf, (size_t)(w - buf));
+      }
+    }
+  }
+generic:
+  {
+    SBufExt sbx;
+    char *w;
+    lj_bufx_set_borrow(L, &sbx, &G(L)->tmpbuf);
+    setgcrefnull(sbx.dict_str);
+    setgcrefnull(sbx.dict_mt);
+    sbx.depth = LJ_SERIALIZE_DEPTH;
+    w = serialize_put_fast(sbx.w, &sbx, o);
+    return lj_str_new(L, sbx.b, (size_t)(w - sbx.b));
+  }
 }
 
 /* Stand-alone decoding, copy-on-write from string. */
@@ -605,9 +748,12 @@ void lj_serialize_decode(lua_State *L, TValue *o, GCstr *str)
 {
   SBufExt sbx;
   char *r;
-  memset(&sbx, 0, sizeof(SBufExt));
-  lj_bufx_set_cow(L, &sbx, strdata(str), str->len);
-  /* No need to set sbx.cowref here. */
+  const char *p = strdata(str);
+  setsbufL(&sbx, L);
+  sbx.r = (char *)p;
+  sbx.w = (char *)p + str->len;
+  setgcrefnull(sbx.dict_str);
+  setgcrefnull(sbx.dict_mt);
   sbx.depth = LJ_SERIALIZE_DEPTH;
   r = serialize_get_fast(sbx.r, &sbx, o);
   if (r != sbx.w) lj_err_caller(L, LJ_ERR_BUFFER_LEFTOV);
