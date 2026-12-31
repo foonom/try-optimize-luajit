@@ -862,8 +862,11 @@ static TRef recff_string_start(jit_State *J, GCstr *s, int32_t *st, TRef tr,
     emitir(IRTGI(IR_EQ), tr, tr0);
     tr = tr0;
   } else {
-    tr = emitir(IRTGI(IR_ADDOV), tr, lj_ir_kint(J, -1));
-    emitir(IRTGI(IR_GE), tr, tr0);
+    /* Guard the positive input before subtracting, so the result is a plain
+    ** ADD that folds against other constant-offset indices without an
+    ** overflow guard in the hot path. */
+    emitir(IRTGI(IR_GE), tr, lj_ir_kint(J, 1));
+    tr = emitir(IRTI(IR_ADD), tr, lj_ir_kint(J, -1));
     start--;
   }
   *st = start;
@@ -879,6 +882,7 @@ static void LJ_FASTCALL recff_string_range(jit_State *J, RecordFFData *rd)
   TRef trstart, trend;
   GCstr *str = argv2str(J, &rd->argv[0]);
   int32_t start, end;
+  int endbounded = 0;
   if (rd->data) {  /* string.sub(str, start [,end]) */
     start = argv2int(J, &rd->argv[1]);
     trstart = lj_opt_narrow_toint(J, J->base[1]);
@@ -935,16 +939,23 @@ static void LJ_FASTCALL recff_string_range(jit_State *J, RecordFFData *rd)
       return;
     }
     emitir(IRTGI(IR_ULE), trend, trlen);
+    endbounded = 1;
   } else {
     emitir(IRTGI(IR_GT), trend, trlen);
     end = (int32_t)str->len;
     trend = trlen;
+    endbounded = 1;
   }
   trstart = recff_string_start(J, str, &start, trstart, trlen, tr0);
   if (rd->data) {  /* Return string.sub result. */
     if (start <= end) {
-      /* Also handle empty range here, to avoid extra traces. */
-      TRef trptr, trslen = emitir(IRTGI(IR_SUBOV), trend, trstart);
+      /* Also handle empty range here, to avoid extra traces. Both endpoints
+      ** are in range when the positive end was bounded above, so the length
+      ** subtraction cannot overflow and folds with constant-offset starts.
+      */
+      TRef trptr, trslen = endbounded ?
+	emitir(IRTI(IR_SUB), trend, trstart) :
+	emitir(IRTGI(IR_SUBOV), trend, trstart);
       emitir(IRTGI(IR_GE), trslen, tr0);
       trptr = emitir(IRT(IR_STRREF, IRT_PGC), trstr, trstart);
       J->base[0] = emitir(IRT(IR_SNEW, IRT_STR), trptr, trslen);
@@ -955,7 +966,9 @@ static void LJ_FASTCALL recff_string_range(jit_State *J, RecordFFData *rd)
   } else {  /* Return string.byte result(s). */
     if (start < end) {
       ptrdiff_t i, len = end - start;
-      TRef trslen = emitir(IRTGI(IR_SUBOV), trend, trstart);
+      TRef trslen = endbounded ?
+	emitir(IRTI(IR_SUB), trend, trstart) :
+	emitir(IRTGI(IR_SUBOV), trend, trstart);
       emitir(IRTGI(IR_EQ), trslen, lj_ir_kint(J, (int32_t)len));
       if (J->baseslot + len > LJ_MAX_JSLOTS)
 	lj_trace_err_info(J, LJ_TRERR_STACKOV);
