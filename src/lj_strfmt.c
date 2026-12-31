@@ -542,6 +542,12 @@ static LJ_AINLINE uint32_t strfmt_hexlen(uint64_t k)
 		((lj_fls((uint32_t)k) >> 2) + 1);
 }
 
+/* Return the number of hex digits of a 64 bit value (at least one). */
+int32_t lj_strfmt_hex_len(uint64_t k)
+{
+  return (int32_t)strfmt_hexlen(k);
+}
+
 /* Write n = strfmt_hexlen(k) hex digits ending at p, returning their start. */
 static LJ_AINLINE char *strfmt_whexrev(char *p, uint64_t k, const char *h2)
 {

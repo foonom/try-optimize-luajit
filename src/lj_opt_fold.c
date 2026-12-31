@@ -2492,15 +2492,333 @@ static int bufstr_putquoted_info(jit_State *J, IRIns *ir,
   return 1;
 }
 
+/* Kind of lj_strfmt_putfxint() call whose output can be analyzed locally. */
+#define BUFSTR_FX_NONE	0
+#define BUFSTR_FX_HEX	1
+#define BUFSTR_FX_HEXP	2
+#define BUFSTR_FX_DEC	3
+
+/* Recognize a buffer append of lj_strfmt_putfxint(sb, sf, k) with a constant
+** SFormat: CALLL(CARG(CARG(sb, sf), k), IRCALL_lj_strfmt_putfxint).
+*/
+static int bufstr_putfxint_info(jit_State *J, IRIns *ir, SFormat *psf,
+				IRRef *pchain, IRRef *pk)
+{
+  IRIns *c2, *c1, *sf;
+  if (ir->o != IR_CALLL || ir->op2 != IRCALL_lj_strfmt_putfxint)
+    return 0;
+  c2 = IR(ir->op1);
+  if (c2->o != IR_CARG)
+    return 0;
+  c1 = IR(c2->op1);
+  if (c1->o != IR_CARG || !irref_isk(c1->op2))
+    return 0;
+  sf = IR(c1->op2);
+  if (sf->o != IR_KINT)
+    return 0;
+  *psf = (SFormat)sf->i;
+  *pchain = c1->op1;
+  *pk = c2->op2;
+  return 1;
+}
+
+/* Classify the fast paths of lj_strfmt_putfxint(). */
+static int bufstr_fxint_kind(SFormat sf, int *pupper,
+			     uint32_t *pprec, uint32_t *pwidth)
+{
+  if ((sf & ~(SFormat)STRFMT_F_UPPER) == STRFMT_X) {
+    if (pupper) *pupper = (sf & STRFMT_F_UPPER) != 0;
+    return BUFSTR_FX_HEX;
+  }
+  if ((sf & ~(SFormat)(STRFMT_F_UPPER|(255u << STRFMT_SH_PREC))) ==
+      STRFMT_X && ((sf >> STRFMT_SH_PREC) & 255u) != 0) {
+    if (pupper) *pupper = (sf & STRFMT_F_UPPER) != 0;
+    if (pprec) *pprec = STRFMT_PREC(sf);
+    return BUFSTR_FX_HEXP;
+  }
+  if ((sf & ~(SFormat)(STRFMT_F_ZERO|(255u << STRFMT_SH_WIDTH))) ==
+      STRFMT_INT) {
+    if (pwidth) *pwidth = STRFMT_WIDTH(sf);
+    return BUFSTR_FX_DEC;
+  }
+  return BUFSTR_FX_NONE;
+}
+
+/* Decode a 64 bit integer constant passed to putfxint. */
+static int bufstr_const64(jit_State *J, IRRef ref, uint64_t *pv)
+{
+  IRIns *ir = IR(ref);
+  if (!irref_isk(ref))
+    return 0;
+  if (ir->o == IR_KINT64) {
+    *pv = ir_k64(ir)->u64;
+    return 1;
+  }
+  if (ir->o == IR_KINT) {
+    *pv = (uint64_t)(uint32_t)ir->i;
+    return 1;
+  }
+  return 0;
+}
+
+static LJ_AINLINE uint32_t bufstr_bitlen64(uint64_t k)
+{
+  return k ? lj_fls64(k) + 1 : 0;
+}
+
+static LJ_AINLINE uint32_t bufstr_bitlen32(uint32_t k)
+{
+  return k ? lj_fls(k) + 1 : 0;
+}
+
+static uint32_t bufstr_type_bits(IRType t)
+{
+  switch (t) {
+  case IRT_I8: case IRT_U8: return 8;
+  case IRT_I16: case IRT_U16: return 16;
+  case IRT_INT: case IRT_U32: return 32;
+  default: return 64;
+  }
+}
+
+/* Upper bound on the significant bits of the value passed as putfxint's
+** 64 bit argument. Only operations with conservative bounds are followed.
+*/
+static uint32_t bufstr_k_maxbits(jit_State *J, IRRef ref, uint32_t depth)
+{
+  IRIns *ir = IR(ref);
+  IRType t;
+  if (irref_isk(ref)) {
+    if (ir->o == IR_KINT64)
+      return bufstr_bitlen64(ir_k64(ir)->u64);
+    if (ir->o == IR_KINT)
+      return bufstr_bitlen32((uint32_t)ir->i);
+    return 64;
+  }
+  if (irt_isphi(ir->t) || depth == 0)
+    return 64;
+  t = irt_type(ir->t);
+  if (t == IRT_INT || t == IRT_U32) {
+    switch (ir->o) {
+    case IR_BAND: {
+      uint32_t b1 = bufstr_k_maxbits(J, ir->op1, depth-1);
+      uint32_t b2 = bufstr_k_maxbits(J, ir->op2, depth-1);
+      return b1 < b2 ? b1 : b2;
+    }
+    case IR_BOR: case IR_BXOR: {
+      uint32_t b1 = bufstr_k_maxbits(J, ir->op1, depth-1);
+      uint32_t b2 = bufstr_k_maxbits(J, ir->op2, depth-1);
+      return b1 > b2 ? b1 : b2;
+    }
+    case IR_BSHL: case IR_BSHR: case IR_BSAR: {
+      IRIns *ish = IR(ir->op2);
+      uint32_t b, sh;
+      if (!irref_isk(ir->op2) || ish->o != IR_KINT)
+	return 32;
+      b = bufstr_k_maxbits(J, ir->op1, depth-1);
+      sh = (uint32_t)ish->i & 31;
+      if (ir->o == IR_BSHL) {
+	uint32_t r = b + sh;
+	return r > 32 ? 32 : r;
+      }
+      if (ir->o == IR_BSAR && b >= 32)
+	return 32;
+      return b > sh ? b - sh : 0;
+    }
+    case IR_CONV: {
+      IRType st = (IRType)(ir->op2 & IRCONV_SRCMASK);
+      uint32_t sw = bufstr_type_bits(st);
+      uint32_t b = bufstr_k_maxbits(J, ir->op1, depth-1);
+      if ((ir->op2 & IRCONV_SEXT) && sw < 32) {
+	if (b < sw) return b;
+	return 32;
+      }
+      return b > 32 ? 32 : b;
+    }
+    default:
+      break;
+    }
+    return 32;
+  }
+  if (t == IRT_I64 || t == IRT_U64) {
+    switch (ir->o) {
+    case IR_BAND: {
+      uint32_t b1 = bufstr_k_maxbits(J, ir->op1, depth-1);
+      uint32_t b2 = bufstr_k_maxbits(J, ir->op2, depth-1);
+      return b1 < b2 ? b1 : b2;
+    }
+    case IR_BOR: case IR_BXOR: {
+      uint32_t b1 = bufstr_k_maxbits(J, ir->op1, depth-1);
+      uint32_t b2 = bufstr_k_maxbits(J, ir->op2, depth-1);
+      return b1 > b2 ? b1 : b2;
+    }
+    case IR_BSHL: case IR_BSHR: case IR_BSAR: {
+      IRIns *ish = IR(ir->op2);
+      uint32_t b, sh;
+      if (!irref_isk(ir->op2) || ish->o != IR_KINT)
+	return 64;
+      b = bufstr_k_maxbits(J, ir->op1, depth-1);
+      sh = (uint32_t)ish->i & 63;
+      if (ir->o == IR_BSHL) {
+	uint32_t r = b + sh;
+	return r > 64 ? 64 : r;
+      }
+      if (ir->o == IR_BSAR && b >= 64)
+	return 64;
+      return b > sh ? b - sh : 0;
+    }
+    case IR_CONV: {
+      IRType st = (IRType)(ir->op2 & IRCONV_SRCMASK);
+      uint32_t sw = bufstr_type_bits(st);
+      uint32_t b = bufstr_k_maxbits(J, ir->op1, depth-1);
+      if (sw == 64)
+	return b;
+      if (ir->op2 & IRCONV_SEXT) {
+	if (b < sw) return b;
+	return 64;
+      }
+      return b > 64 ? 64 : b;
+    }
+    default:
+      break;
+    }
+    return 64;
+  }
+  if (t == IRT_U8) return 8;
+  if (t == IRT_U16) return 16;
+  return 64;
+}
+
+/* Check whether a precision-hex putfxint has a length that is always `prec`
+** (so every output position maps to a fixed nibble of k).
+*/
+static int bufstr_fxint_hexp_static(jit_State *J, SFormat sf, IRRef kref)
+{
+  uint32_t prec = STRFMT_PREC(sf);
+  if (prec >= 16)
+    return 1;
+  if (prec == 0)
+    return 0;  /* Empty only for k==0, otherwise variable plain hex. */
+  return bufstr_k_maxbits(J, kref, 8) <= 4*prec;
+}
+
+/* Return the identity source of a decimal-width putfxint argument if it is
+** a direct int32 or a 64 bit conversion of an int32. *pmaxlen is the longest
+** possible decimal representation (including a minus sign).
+*/
+static int bufstr_fxint_dec_info(jit_State *J, IRRef kref,
+				 IRRef *psrc, uint32_t *pmaxlen)
+{
+  IRIns *ir = IR(kref);
+  if (irref_isk(kref))
+    return 0;
+  if (irt_isint(ir->t)) {
+    *psrc = kref;
+    *pmaxlen = 10;
+    return 1;
+  }
+  if (ir->o == IR_CONV && !irt_isphi(ir->t) &&
+      (ir->op2 & IRCONV_SEXT)) {
+    IRType dt = irt_type(ir->t);
+    IRType st = (IRType)(ir->op2 & IRCONV_SRCMASK);
+    if ((dt == IRT_I64 || dt == IRT_U64) && st == IRT_INT) {
+      IRRef src = ir->op1;
+      if (irt_isint(IR(src)->t)) {
+	*psrc = src;
+	*pmaxlen = 11;
+	return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* Convert an int32 argument into a 64 bit call argument on split targets. */
+static TRef bufstr_k64_arg(jit_State *J, IRRef ref)
+{
+#if LJ_32
+  IRIns *ir = IR(ref);
+  if (!irt_isint64(ir->t)) {
+    lj_needsplit(J);
+    return emitir(IRT(IR_CONV, IRT_U64), ref,
+		  (IRT_U64 << 5) | irt_type(ir->t));
+  }
+#else
+  UNUSED(J);
+#endif
+  return ref;
+}
+
+/* Map a nibble value 0..15 to its lowercase/uppercase hex ASCII byte. */
+static TRef bufstr_hex_ascii(jit_State *J, TRef nib, int upper)
+{
+  TRef tr = emitir(IRTI(IR_ADD), nib, lj_ir_kint(J, 6));
+  tr = emitir(IRTI(IR_BSHR), tr, lj_ir_kint(J, 4));
+  tr = emitir(IRTI(IR_MUL), tr, lj_ir_kint(J, upper ? 7 : 39));
+  tr = emitir(IRTI(IR_ADD), tr, nib);
+  return emitir(IRTI(IR_ADD), tr, lj_ir_kint(J, '0'));
+}
+
+/* Materialize byte `pos` of a static-length precision-hex putfxint. */
+static TRef bufstr_fxint_hexp_byte(jit_State *J, IRRef kref, uint32_t prec,
+				   MSize pos, int upper)
+{
+  IRIns *k = IR(kref);
+  IRRef vref = kref;
+  IRType kt;
+  uint32_t shift = 4*(prec - 1 - (uint32_t)pos);
+  uint64_t kv;
+  if (shift < 64 && bufstr_const64(J, kref, &kv)) {
+    uint32_t nib = (uint32_t)((kv >> shift) & 15);
+    return lj_ir_kint(J, (int32_t)(nib + 48 +
+			(nib >= 10 ? (upper ? 7 : 39) : 0)));
+  }
+  if (shift >= 64)
+    return lj_ir_kint(J, '0');
+  kt = irt_type(k->t);
+  if (kt == IRT_INT || kt == IRT_U32) {
+    TRef tr, nib;
+    if (shift >= 32)
+      return lj_ir_kint(J, '0');
+    tr = emitir(IRTI(IR_BSHR), kref, lj_ir_kint(J, (int32_t)shift));
+    nib = emitir(IRTI(IR_BAND), tr, lj_ir_kint(J, 15));
+    return bufstr_hex_ascii(J, nib, upper);
+  }
+  if (k->o == IR_CONV && !irt_isphi(k->t)) {
+    IRType dt = irt_type(k->t);
+    IRType st = (IRType)(k->op2 & IRCONV_SRCMASK);
+    if ((dt == IRT_I64 || dt == IRT_U64) &&
+	(st == IRT_INT || st == IRT_U32) &&
+	!(k->op2 & IRCONV_SEXT)) {
+      TRef tr, nib;
+      if (shift >= 32)
+	return lj_ir_kint(J, '0');
+      tr = emitir(IRTI(IR_BSHR), k->op1, lj_ir_kint(J, (int32_t)shift));
+      nib = emitir(IRTI(IR_BAND), tr, lj_ir_kint(J, 15));
+      return bufstr_hex_ascii(J, nib, upper);
+    }
+  }
+  if (kt == IRT_I64 || kt == IRT_U64) {
+    TRef tr, nib;
+    lj_needsplit(J);
+    tr = emitir(IRT(IR_BSHR, kt), vref, lj_ir_kint(J, (int32_t)shift));
+    tr = emitir(IRT(IR_CONV, IRT_INT), tr, (IRT_INT << 5) | kt);
+    nib = emitir(IRTI(IR_BAND), tr, lj_ir_kint(J, 15));
+    return bufstr_hex_ascii(J, nib, upper);
+  }
+  return 0;
+}
+
 /* Check whether the length of a string buffer construction chain is known.
 ** Only chains rooted at an empty (RESET) buffer and built from puts of known
 ** length qualify: constant strings, TOSTR of a char, SNEW with its length
 ** operand, nested BUFSTR, lj_buf_putstr_rep() with a constant pattern,
 ** lj_strfmt_putfchar() with a constant format, lj_strfmt_putfstr() with a
-** constant format and lj_strfmt_putquoted(). APPEND headers continue the
-** chain of the buffer they reuse. Anything else (numeric formatting, append
-** from a non-buffer, ...) has a length that is only known at runtime and
-** bails out.
+** constant format, lj_strfmt_putquoted() and lj_strfmt_putfxint() in the
+** plain hex, fixed-fits precision hex or 32 bit width-padded decimal shapes.
+** APPEND headers continue the chain of the buffer they reuse. Anything else
+** (numeric formatting, append from a non-buffer, ...) has a length that is
+** only known at runtime and bails out.
 */
 static int bufstr_len_known(jit_State *J, IRRef ref)
 {
@@ -2568,6 +2886,27 @@ static int bufstr_len_known(jit_State *J, IRRef ref)
       if (irref_isk(str) && IR(str)->o == IR_KGC &&
 	  ir_kstr(IR(str))->len > (LJ_MAX_STR - 2) / 4)
 	return 0;  /* Conservatively leave oversized literals to the buffer. */
+      ref = chain;
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_strfmt_putfxint) {
+      SFormat sf;
+      IRRef chain, kref, src;
+      uint32_t maxlen;
+      int kind;
+      if (!bufstr_putfxint_info(J, ir, &sf, &chain, &kref))
+	return 0;
+      kind = bufstr_fxint_kind(sf, NULL, NULL, NULL);
+      if (kind == BUFSTR_FX_HEX) {
+	/* Plain hex: length is computed by lj_strfmt_hex_len(). */
+      } else if (kind == BUFSTR_FX_HEXP) {
+	if (!bufstr_fxint_hexp_static(J, sf, kref))
+	  return 0;
+      } else if (kind == BUFSTR_FX_DEC) {
+	if (!bufstr_fxint_dec_info(J, kref, &src, &maxlen))
+	  return 0;
+      } else {
+	return 0;
+      }
       ref = chain;
     } else {
       return 0;
@@ -2696,6 +3035,48 @@ static void bufstr_len_emit(jit_State *J, IRRef ref,
 	lj_assertJ(0, "bad putquoted chain");
 	break;
       }
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_strfmt_putfxint) {
+      SFormat sf;
+      IRRef chain, kref, src;
+      uint32_t prec, width, maxlen;
+      int kind;
+      if (!bufstr_putfxint_info(J, ir, &sf, &chain, &kref)) {
+	lj_assertJ(0, "bad putfxint chain");
+	break;
+      }
+      kind = bufstr_fxint_kind(sf, NULL, &prec, &width);
+      if (kind == BUFSTR_FX_HEX) {
+	uint64_t kv;
+	if (bufstr_const64(J, kref, &kv)) {
+	  *klen += lj_strfmt_hex_len(kv);
+	} else {
+	  TRef term = lj_ir_call(J, IRCALL_lj_strfmt_hex_len,
+				 bufstr_k64_arg(J, kref));
+	  bufstr_len_acc(J, acc, term);
+	}
+      } else if (kind == BUFSTR_FX_HEXP) {
+	lj_assertJ(bufstr_fxint_hexp_static(J, sf, kref),
+		   "bad precision hex fold");
+	*klen += (int32_t)prec;
+      } else if (kind == BUFSTR_FX_DEC &&
+		 bufstr_fxint_dec_info(J, kref, &src, &maxlen)) {
+	if (irref_isk(src) && IR(src)->o == IR_KINT) {
+	  int32_t len = lj_strfmt_int_len(IR(src)->i);
+	  if ((int32_t)width > len)
+	    len = (int32_t)width;
+	  *klen += len;
+	} else {
+	  TRef term = lj_ir_call(J, IRCALL_lj_strfmt_int_len, src);
+	  if (width > 1)
+	    term = emitir(IRTI(IR_MAX), term, lj_ir_kint(J, (int32_t)width));
+	  bufstr_len_acc(J, acc, term);
+	}
+      } else {
+	lj_assertJ(0, "bad putfxint length fold");
+	break;
+      }
+      ref = chain;
     } else {  /* lj_strfmt_putfchar() with a constant format. */
       SFormat sf;
       IRRef chain;
@@ -2801,6 +3182,36 @@ static int bufstr_len_static(jit_State *J, IRRef ref, MSize *plen)
 	len += plen * (MSize)cnt->i;
       }
       ref = c1->op1;
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_strfmt_putfxint) {
+      SFormat sf;
+      IRRef chain, kref, src;
+      uint32_t prec, width, maxlen, slen;
+      int kind;
+      if (!bufstr_putfxint_info(J, ir, &sf, &chain, &kref))
+	return 0;
+      kind = bufstr_fxint_kind(sf, NULL, &prec, &width);
+      if (kind == BUFSTR_FX_HEX) {
+	uint64_t kv;
+	if (!bufstr_const64(J, kref, &kv))
+	  return 0;
+	slen = (uint32_t)lj_strfmt_hex_len(kv);
+      } else if (kind == BUFSTR_FX_HEXP) {
+	if (!bufstr_fxint_hexp_static(J, sf, kref))
+	  return 0;
+	slen = prec;
+      } else if (kind == BUFSTR_FX_DEC) {
+	if (!bufstr_fxint_dec_info(J, kref, &src, &maxlen) ||
+	    width < maxlen)
+	  return 0;
+	slen = width;
+      } else {
+	return 0;
+      }
+      if (slen > LJ_MAX_STR - len)
+	return 0;
+      len += slen;
+      ref = chain;
     } else {
       return 0;
     }
@@ -2911,6 +3322,53 @@ static TRef bufstr_byte_at(jit_State *J, IRRef ref, MSize off)
       }
       end -= slen;
       ref = c1->op1;
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_strfmt_putfxint) {
+      SFormat sf;
+      IRRef chain, kref, src;
+      uint32_t prec, width, maxlen;
+      int upper, kind;
+      if (!bufstr_putfxint_info(J, ir, &sf, &chain, &kref))
+	return 0;
+      kind = bufstr_fxint_kind(sf, &upper, &prec, &width);
+      if (kind == BUFSTR_FX_HEXP) {
+	MSize slen;
+	if (!bufstr_fxint_hexp_static(J, sf, kref))
+	  return 0;
+	slen = prec;
+	if (off >= end - slen) {
+	  TRef tr = bufstr_fxint_hexp_byte(J, kref, prec,
+					   off - (end - slen), upper);
+	  return tr;
+	}
+	end -= slen;
+	ref = chain;
+      } else if (kind == BUFSTR_FX_DEC) {
+	if (!bufstr_fxint_dec_info(J, kref, &src, &maxlen) ||
+	    width < maxlen)
+	  return 0;
+	if (off >= end - width)
+	  return 0;  /* Runtime decimal digits are not resolved here. */
+	end -= width;
+	ref = chain;
+      } else if (kind == BUFSTR_FX_HEX) {
+	uint64_t kv;
+	MSize slen;
+	if (!bufstr_const64(J, kref, &kv))
+	  return 0;
+	slen = (MSize)lj_strfmt_hex_len(kv);
+	if (off >= end - slen) {
+	  MSize pos = off - (end - slen);
+	  uint32_t shift = 4*(slen - 1 - (uint32_t)pos);
+	  uint32_t nib = shift < 64 ? (uint32_t)((kv >> shift) & 15) : 0;
+	  return lj_ir_kint(J, (int32_t)(nib + 48 +
+			      (nib >= 10 ? (upper ? 7 : 39) : 0)));
+	}
+	end -= slen;
+	ref = chain;
+      } else {
+	return 0;
+      }
     } else {
       return 0;
     }

@@ -138,6 +138,7 @@ static LJ_AINLINE char *lj_strfmt_wint_core(char *p, int32_t k)
 }
 LJ_FUNC char * LJ_FASTCALL lj_strfmt_wint(char *p, int32_t k);
 LJ_FUNC int32_t LJ_FASTCALL lj_strfmt_int_len(int32_t k);
+LJ_FUNC int32_t lj_strfmt_hex_len(uint64_t k);
 LJ_FUNC char * LJ_FASTCALL lj_strfmt_wfnum_g14(char *p, lua_Number n);
 LJ_FUNC char * LJ_FASTCALL lj_strfmt_wptr(char *p, const void *v);
 LJ_FUNC char * LJ_FASTCALL lj_strfmt_wuleb128(char *p, uint32_t v);
