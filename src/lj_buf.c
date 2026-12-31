@@ -393,6 +393,44 @@ SBuf *lj_buf_putstr_rep(SBuf *sb, GCstr *s, int32_t rep)
   return sb;
 }
 
+/* Write k8/8 in the default tostring() format (at most three fractional
+** digits, trailing zeroes stripped), matching strfmt_wfrac8(). */
+static LJ_AINLINE char *buf_wfrac8(char *p, int32_t k8)
+{
+  uint32_t u = (uint32_t)k8, frac;
+  if (k8 < 0) { *p++ = '-'; u = (uint32_t)0 - u; }
+  p = lj_strfmt_wint_core(p, (int32_t)(u >> 3));
+  if ((frac = (u & 7) * 125) != 0) {
+    *p++ = '.';
+    *p++ = (char)('0' + frac / 100);
+    if (frac % 100) {
+      *p++ = (char)('0' + (frac / 10) % 10);
+      if (frac % 10) *p++ = (char)('0' + frac % 10);
+    }
+  }
+  return p;
+}
+
+/* Fast path for table.concat's default number formatting: integral and
+** eighth-fraction numbers are written directly into the reserve capacity,
+** matching strfmt_g14(). Returns NULL for the generic formatter. */
+static LJ_AINLINE char *buf_putfnum_g14(char *p, lua_Number n)
+{
+  TValue t;
+  int32_t k;
+  t.n = n;
+  k = lj_num2int(n);
+  if ((lua_Number)k == n && (k != 0 || !(t.u32.hi & 0x80000000)))
+    return lj_strfmt_wint_core(p, k);
+  {
+    lua_Number n8 = n * 8;
+    int32_t k8 = lj_num2int(n8);
+    if ((lua_Number)k8 == n8 && (k8 != 0 || !(t.u32.hi & 0x80000000)))
+      return buf_wfrac8(p, k8);
+  }
+  return NULL;
+}
+
 SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
 {
   MSize seplen = sep ? sep->len : 0;
@@ -437,15 +475,29 @@ SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
 	}
 	w = lj_strfmt_wint(w, intV(o));
       } else if (tvisnum(o)) {
-	need = STRFMT_MAXBUF_NUM + seplen;
+	lua_Number n = numV(o);
+	need = STRFMT_MAXBUF_INT + 4 + seplen;
 	if (LJ_UNLIKELY(need > (MSize)(send - w))) {
 	  sb->w = w;
 	  w = lj_buf_more(sb, need);
 	  send = sb->e;
 	}
-	sb->w = w;
-	w = lj_strfmt_putfnum(sb, STRFMT_G14, numV(o))->w;
-	send = sb->e;
+	{
+	  char *p = buf_putfnum_g14(w, n);
+	  if (LJ_LIKELY(p != NULL)) {
+	    w = p;
+	  } else {
+	    need = STRFMT_MAXBUF_NUM + seplen;
+	    if (LJ_UNLIKELY(need > (MSize)(send - w))) {
+	      sb->w = w;
+	      w = lj_buf_more(sb, need);
+	      send = sb->e;
+	    }
+	    sb->w = w;
+	    w = lj_strfmt_putfnum(sb, STRFMT_G14, n)->w;
+	    send = sb->e;
+	  }
+	}
       } else {
 	goto badtype;
       }
