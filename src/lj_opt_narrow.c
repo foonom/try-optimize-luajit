@@ -578,11 +578,62 @@ TRef lj_opt_narrow_mod(jit_State *J, TRef rb, TRef rc, TValue *vb, TValue *vc)
   TRef tmp;
   rb = conv_str_tonum(J, rb, vb);
   rc = conv_str_tonum(J, rc, vc);
-  if ((LJ_DUALNUM || (J->flags & JIT_F_OPT_NARROW)) &&
-      tref_isinteger(rb) && tref_isinteger(rc) &&
-      (tvisint(vc) ? intV(vc) != 0 : !tviszero(vc))) {
-    emitir(IRTGI(IR_NE), rc, lj_ir_kint(J, 0));
-    return emitir(IRTI(IR_MOD), rb, rc);
+  if (LJ_DUALNUM || (J->flags & JIT_F_OPT_NARROW)) {
+    int64_t i64;
+    int32_t k, kr;
+    int rint = tref_isinteger(rc);
+    int kdiv = 0, rguard = 0;
+    /* Narrow an integral number divisor to an int32 constant. A runtime divisor
+    ** is specialized to its observed value with an equality guard, so a
+    ** loop-invariant divisor hoists the guard and the constant modulo fold
+    ** strength-reduces it. Non-integral/out-of-range values stay on the FP path.
+    */
+    if (rint) {
+      kdiv = tref_isk(rc) ? IR(tref_ref(rc))->i != 0 :
+	(tvisint(vc) ? intV(vc) != 0 : !tviszero(vc));
+    } else if (tref_isnum(rc)) {
+      IRRef ref = tref_ref(rc);
+      if (irref_isk(ref)) {
+	IRIns *ir = IR(ref);
+	if (ir->o == IR_KNUM &&
+	    lj_num2int_check(ir_knum(ir)->n, i64, k) && k != 0)
+	  kdiv = 1;
+      } else if (lj_num2int_check(numberVnum(vc), i64, k) && k != 0) {
+	kdiv = 1;
+	rguard = 1;
+      }
+    }
+    if (kdiv) {
+      int rbint = tref_isinteger(rb);
+      int rbguard = 0;
+      if (!rbint && tref_isnum(rb)) {
+	IRRef ref = tref_ref(rb);
+	if (!irref_isk(ref)) {
+	  IRIns *ir = IR(ref);
+	  if (ir->o == IR_CONV &&
+	      (ir->op2 & IRCONV_SRCMASK) == IRT_INT &&
+	      (ir->op2 & IRCONV_DSTMASK) == (IRT_NUM<<IRCONV_DSH)) {
+	    rb = TREF(ir->op1, IRT_INT);  /* Recover the widened integer. */
+	    rbint = 1;
+	  }
+	}
+	if (!rbint && lj_num2int_check(numberVnum(vb), i64, kr)) {
+	  rbint = 1;  /* Guard an observed integral number fits in an int32. */
+	  rbguard = 1;
+	}
+      }
+      if (rbint) {
+	if (!rint) {
+	  if (rguard)
+	    emitir(IRTG(IR_EQ, IRT_NUM), rc, lj_ir_knum(J, (lua_Number)k));
+	  rc = lj_ir_kint(J, k);
+	}
+	if (rbguard)
+	  rb = emitir(IRTGI(IR_CONV), rb, IRCONV_INT_NUM|IRCONV_CHECK);
+	emitir(IRTGI(IR_NE), rc, lj_ir_kint(J, 0));
+	return emitir(IRTI(IR_MOD), rb, rc);
+      }
+    }
   }
   /* b % c ==> b - floor(b/c)*c */
   rb = lj_ir_tonum(J, rb);

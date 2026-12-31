@@ -71,8 +71,10 @@
 --   * the cdata arithmetic family records one root loop trace per driver
 --     (int64 add/sub/mul with a comparison, int64 div/mod, and
 --     tonumber(cdata)) plus one side trace per driver for the outer rounds
---     loop, and pins the exact total of six, so a numeric cdata operation
---     that fell back to an interpreted call cannot hide behind the checksum,
+--     loop, with two extra guarded side paths from the narrowed tonumber
+--     modulo (the out-of-int32 FP fallback and its side loop), and pins the
+--     exact total of eight, so a numeric cdata operation that fell back to an
+--     interpreted call cannot hide behind the checksum,
 --   * the string case/order family records one root loop trace per driver
 --     (lower, upper, reverse) and no side traces, so a whole-string
 --     transformation that fell back to an interpreted call is caught,
@@ -484,13 +486,16 @@ for _, path in ipairs(files) do
     if base == "cdata.lua" then
       -- One root loop trace per driver (int64 add/sub/mul with its comparison
       -- guard, int64 div/mod, and tonumber(cdata)) plus one side trace for each
-      -- driver's outer rounds loop. A driver that fell back to an interpreted
-      -- cdata operation, or a lowering that needed another trace, changes one
-      -- of the exact counts even when the checksum still passes.
+      -- driver's outer rounds loop. The tonumber driver's narrowed integer
+      -- modulo also records two guarded side paths (the out-of-int32 FP
+      -- fallback and its side loop), for eight traces in total. A driver that
+      -- fell back to an interpreted cdata operation, or a lowering that needed
+      -- another trace, changes one of the exact counts even when the checksum
+      -- still passes.
       h.eq(jv.loop_roots(out, "cdata.lua:"), 3,
         base .. ": each cdata arithmetic driver records one root loop trace")
-      h.eq(traces, 6,
-        base .. ": the cdata drivers record three root loops and three side traces")
+      h.eq(traces, 8,
+        base .. ": the cdata drivers record three root loops and five other traces")
     end
     if base == "conv.lua" then
       -- One root loop trace per driver. The number/string conversions are flat
