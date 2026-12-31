@@ -2714,7 +2714,7 @@ static int bufstr_fxint_dec_info(jit_State *J, IRRef kref,
     return 0;
   if (irt_isint(ir->t)) {
     *psrc = kref;
-    *pmaxlen = 10;
+    *pmaxlen = 11;
     return 1;
   }
   if (ir->o == IR_CONV && !irt_isphi(ir->t) &&
@@ -2966,6 +2966,33 @@ static void bufstr_len_emit_quoted(jit_State *J, IRRef strref,
   }
 }
 
+/* Emit a guard that the signed decimal representation of src fits in width
+** bytes. The accepted range [-(10^(width-1)-1), 10^width-1] is checked with
+** one unsigned compare after shifting by the negative bound. When it holds the
+** width-padded output length is exactly width.
+*/
+static int bufstr_fxint_dec_guard(jit_State *J, uint32_t width, IRRef src)
+{
+  uint64_t p10 = 1, m10, pmax, negmin;
+  uint32_t limit, i;
+  TRef tr;
+  if (width == 0 || width >= 11)
+    return 0;
+  for (i = 0; i < width; i++)
+    p10 *= 10;
+  m10 = p10 / 10;
+  pmax = p10 - 1;
+  if (pmax > 2147483647u)
+    pmax = 2147483647u;
+  negmin = m10 - 1;
+  limit = (uint32_t)(pmax + negmin);
+  tr = src;
+  if (negmin != 0)
+    tr = emitir(IRTI(IR_ADD), src, lj_ir_kint(J, (int32_t)negmin));
+  emitir(IRTGI(IR_ULE), tr, lj_ir_kint(J, (int32_t)limit));
+  return 1;
+}
+
 /* Emit the (known) length of a validated buffer construction chain.
 ** Constant parts accumulate in *klen, dynamic parts are summed in *acc.
 */
@@ -3066,6 +3093,10 @@ static void bufstr_len_emit(jit_State *J, IRRef ref,
 	  if ((int32_t)width > len)
 	    len = (int32_t)width;
 	  *klen += len;
+	} else if (width >= maxlen) {
+	  *klen += (int32_t)width;  /* Every int32 value fits this width. */
+	} else if (bufstr_fxint_dec_guard(J, width, src)) {
+	  *klen += (int32_t)width;
 	} else {
 	  TRef term = lj_ir_call(J, IRCALL_lj_strfmt_int_len, src);
 	  if (width > 1)

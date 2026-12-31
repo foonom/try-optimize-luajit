@@ -338,4 +338,30 @@ end
 h.assert_traced(function() return contract_fmt(500) end, "contract_fmt")
 h.assert_traced(function() return contract_hex(500) end, "contract_hex")
 
+-- Width-fold guards: values just inside/outside every decimal-width boundary
+-- (including INT32_MIN's 11-byte representation) must match the interpreter,
+-- and widths >= 11 fold every int32 to a constant width. Both the length and
+-- first/last byte reads are checked.
+local dec_vals = {
+  -2147483648, -1000000001, -1000000000, -999999999, -100000000,
+  -99999999, -10000000, -9999999, -1000000, -999999, -100000, -99999,
+  -10000, -9999, -1000, -999, -100, -99, -10, -9, -1, 0, 1, 9, 10, 99, 100,
+  999, 1000, 9999, 10000, 99999, 100000, 999999, 1000000, 9999999, 10000000,
+  99999999, 100000000, 999999999, 1000000000, 1000000001, 2147483646,
+  2147483647,
+}
+for _, spec in ipairs({"%0d", "%1d", "%2d", "%8d", "%08d", "%9d", "%10d",
+                       "%11d", "%012d", "%18d"}) do
+  local function f(n)
+    local s = 0
+    for i = 1, n do
+      local str = string.format(spec, dec_vals[(i - 1) % #dec_vals + 1])
+      s = s + #str * 131 + str:byte(1) * 3 + str:byte(#str) * 7
+    end
+    return s
+  end
+  h.eq(h.jit_consistent(f, "dec width " .. spec, 180), f(180),
+    spec .. " decimal width guard matches")
+end
+
 h.done()
