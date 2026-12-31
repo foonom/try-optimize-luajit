@@ -23,6 +23,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph143: inline plain `%.Nf` writer with `lj_strfmt_wint_core()` in `lj_strfmt_num.c` (`a27f680`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph144: x64 8-byte word paths for `string.lower`/`upper`/`reverse` (`d916408`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph145: inline JIT array-part `ITERN` traversal in `lj_record.c` (`ee298a1`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph146: narrow integral numeric modulo divisors in `lj_opt_narrow_mod()` (`e93696c`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
 - [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
