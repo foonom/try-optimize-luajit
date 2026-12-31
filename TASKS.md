@@ -31,6 +31,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph151: fold `#tostring(int)` to a decimal-length helper (`5fb979d`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph152: fold width/precision `%s` and `%q` buffer-chain lengths (`e7ac3c1`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph153: fold `lj_strfmt_putfxint()` buffer chains into length/byte folds (`8de8f7e`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph154: inline small-copy path in `lj_buf_putmem()` (`d2ca2a9`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
 - [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
