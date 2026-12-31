@@ -673,6 +673,43 @@ static void rec_loop_jit(jit_State *J, TraceNo lnk, LoopEvent ev)
   }  /* Side trace continues across a loop that's left or not entered. */
 }
 
+/* Try to record an inline array-part step for ITERN. The control variable
+** holds the current candidate array/hash index. If it points at a non-nil
+** array slot, emit a guarded array load for the value and advance the
+** control index directly. Fall back to lj_vm_next() for holes, the array/hash
+** boundary, type changes and resizes.
+*/
+static int rec_itern_array(jit_State *J, RecordIndex *ix)
+{
+  GCtab *t = tabV(&ix->tabv);
+  uint32_t asize = t->asize;
+  uint32_t idx = ix->keyv.u32.lo;
+  cTValue *slot;
+  IRType tval;
+  TRef idxref, asizeref, arrayref, aref, val;
+  if (ix->idxchain || !tref_isinteger(ix->key))
+    return 0;
+  if (idx >= asize)
+    return 0;
+  slot = arrayslot(t, idx);
+  if (tvisnil(slot))
+    return 0;
+  tval = itype2irt(slot);
+  idxref = ix->key & ~TREF_KEYINDEX;
+  asizeref = emitir(IRTI(IR_FLOAD), ix->tab, IRFL_TAB_ASIZE);
+  emitir(IRTGI(IR_ABC), asizeref, idxref);
+  arrayref = emitir(IRT(IR_FLOAD, IRT_PGC), ix->tab, IRFL_TAB_ARRAY);
+  aref = emitir(IRT(IR_AREF, IRT_PGC), arrayref, idxref);
+  val = emitir(IRTG(IR_ALOAD, tval), aref, 0);
+  if (irtype_ispri(tval))
+    val = TREF_PRI(tval);
+  ix->val = val;
+  ix->key = LJ_DUALNUM ? idxref :
+    emitir(IRTN(IR_CONV), idxref, IRCONV_NUM_INT);
+  ix->mobj = emitir(IRTI(IR_ADD), idxref, lj_ir_kint(J, 1));
+  return 1;
+}
+
 /* Record ITERN. */
 static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
 {
@@ -709,7 +746,10 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
   copyTV(J->L, &ix.keyv, &J->L->base[ra-1]);
   ix.idxchain = (rb < 3);  /* Omit value type check, if unused. */
   ix.mobj = 1;  /* We need the next index, too. */
-  J->maxslot = ra + lj_record_next(J, &ix, 0);
+  if (rec_itern_array(J, &ix))
+    J->maxslot = ra + 2;
+  else
+    J->maxslot = ra + lj_record_next(J, &ix, 0);
   J->needsnap = 1;
   if (!tref_isnil(ix.key)) {  /* Looping back? */
     J->base[ra-1] = ix.mobj | TREF_KEYINDEX;  /* Control var has next index. */
