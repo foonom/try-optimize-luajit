@@ -29,6 +29,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph149: guarded inline `string.buffer:reserve()` fast path (`1b8bec0`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph150: fold width-padded `%c` buffer chains into length/byte folds (`579c865`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph151: fold `#tostring(int)` to a decimal-length helper (`5fb979d`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph152: fold width/precision `%s` and `%q` buffer-chain lengths (`e7ac3c1`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
 - [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
