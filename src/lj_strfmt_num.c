@@ -675,7 +675,7 @@ static LJ_NOINLINE char *strfmt_g14(SBuf *sb, lua_Number n, char *p)
 ** pipeline. Negative zero stays on the generic path so "-0.00" is preserved,
 ** and out-of-range / non-finite values fail the exact round-trip test.
 */
-static LJ_NOINLINE char *strfmt_fixed(SBuf *sb, lua_Number n, int32_t prec)
+static LJ_AINLINE char *strfmt_fixed(SBuf *sb, lua_Number n, int32_t prec)
 {
   static const uint32_t pow10[] = {
     1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u,
@@ -698,7 +698,7 @@ static LJ_NOINLINE char *strfmt_fixed(SBuf *sb, lua_Number n, int32_t prec)
     f = u - ip * 100;
     p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 4);
     if (k < 0) *p++ = '-';
-    p = lj_strfmt_wint(p, (int32_t)ip);
+    p = lj_strfmt_wint_core(p, (int32_t)ip);
     *p++ = '.';
     memcpy(p, lj_strfmt_digits2 + f * 2, 2);
     return p + 2;
@@ -713,7 +713,7 @@ static LJ_NOINLINE char *strfmt_fixed(SBuf *sb, lua_Number n, int32_t prec)
     f = u - ip * 10;
     p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 3);
     if (k < 0) *p++ = '-';
-    p = lj_strfmt_wint(p, (int32_t)ip);
+    p = lj_strfmt_wint_core(p, (int32_t)ip);
     *p++ = '.';
     *p++ = (char)('0' + f);
     return p;
@@ -731,7 +731,7 @@ static LJ_NOINLINE char *strfmt_fixed(SBuf *sb, lua_Number n, int32_t prec)
   f = u - ip * scale;
   p = lj_buf_more(sb, STRFMT_MAXBUF_INT + 11);
   if (k < 0) *p++ = '-';
-  p = lj_strfmt_wint(p, (int32_t)ip);
+  p = lj_strfmt_wint_core(p, (int32_t)ip);
   if (prec) {
     int32_t i = prec;
     char *q;
