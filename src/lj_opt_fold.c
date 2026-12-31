@@ -2622,6 +2622,45 @@ LJFOLDF(fload_cdata_ptr_int64_cnew)
   return NEXTFOLD;
 }
 
+/* A later immutable-upvalue read may specialize the current function slot to
+** a constant closure after a global access already loaded its environment from
+** the original SLOAD. During loop optimization the function slot substitutes
+** to the constant, so the copied environment load uses KGC and would miss the
+** pre-roll FLOAD. An identity guard EQ oref, KGC proves both operands are the
+** same closure, so the two FUNC_ENV loads are equal: reuse the earlier load to
+** let the invariant global lookup fold away instead of repeating every loop
+** iteration. */
+LJFOLD(FLOAD KGC IRFL_FUNC_ENV)
+LJFOLDF(fload_kgc_func_env)
+{
+  if (LJ_LIKELY(J->flags & JIT_F_OPT_CSE)) {
+    IRRef kref = fins->op1;
+    IRRef ref = J->chain[IR_EQ];
+    while (ref) {
+      IRIns *ir = IR(ref);
+      if (irt_isguard(ir->t)) {
+	IRRef oref = 0;
+	if (ir->op2 == kref && !irref_isk(ir->op1))
+	  oref = ir->op1;
+	else if (ir->op1 == kref && !irref_isk(ir->op2))
+	  oref = ir->op2;
+	if (oref) {
+	  IRRef fref = J->chain[IR_FLOAD];
+	  while (fref) {
+	    IRIns *fl = IR(fref);
+	    if (fl->op1 == oref && fl->op2 == IRFL_FUNC_ENV &&
+		irt_sametype(fl->t, fins->t))
+	      return TREF(fref, irt_t(fl->t));
+	    fref = fl->prev;
+	  }
+	}
+      }
+      ref = ir->prev;
+    }
+  }
+  return lj_opt_cse(J);
+}
+
 LJFOLD(FLOAD any IRFL_STR_LEN)
 LJFOLD(FLOAD any IRFL_FUNC_ENV)
 LJFOLD(FLOAD any IRFL_THREAD_ENV)
