@@ -547,6 +547,25 @@ SBuf *lj_strfmt_putfxint(SBuf *sb, SFormat sf, uint64_t k)
     return sb;
   }
 
+  /* Precision-padded %x/%X (e.g. bit.tohex or %.8x): emit the zero fill and
+  ** nibbles directly from the byte-pair table instead of running the general
+  ** precision/prefix machinery and copying from a temporary buffer.
+  */
+  if ((sf & ~(SFormat)(STRFMT_F_UPPER|(255u << STRFMT_SH_PREC))) ==
+      STRFMT_X && ((sf >> STRFMT_SH_PREC) & 255u) != 0) {
+    const char *h2 = strfmt_hex2 + ((sf & STRFMT_F_UPPER) ? 512 : 0);
+    uint32_t prec = STRFMT_PREC(sf);
+    uint32_t n = (k == 0 && prec == 0) ? 0 : strfmt_hexlen(k);
+    uint32_t total = n < prec ? prec : n;
+    char *w = lj_buf_more(sb, total);
+    if (total > n)
+      strfmt_fill(w, '0', total - n);
+    if (n)
+      strfmt_whexrev(w + total, k, h2);
+    sb->w = w + total;
+    return sb;
+  }
+
   /* Decimal with only width/zero-padding flags (e.g. %08d): skip the full
   ** flag/prefix/precision machinery but keep sign and padding order exact.
   */
