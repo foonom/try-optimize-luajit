@@ -21,9 +21,10 @@
 --             pointer ADD that advances sbuf.r and the pointer store)
 --   set_sum   recff_buffer_method_set's string branch (CALLL lj_bufx_set) and
 --             recff_buffer_method___tostring (IR_XSNEW of the whole buffer)
---   reserve_sum  recff_buffer_method_reserve (CALLL lj_bufx_more plus the
---             uint8_t * write pointer) and recff_buffer_method_commit
---             (IR_ULE against the remaining capacity plus the sbuf.w store),
+--   reserve_sum  recff_buffer_method_reserve (an unsigned capacity guard on
+--             e - w plus the uint8_t * write pointer, instead of a
+--             lj_bufx_more call) and recff_buffer_method_commit (the sbuf.w
+--             store, with its capacity check folded into the reserve guard),
 --             with the reserved bytes written through the raw pointer
 --   codec_sum recff_buffer_encode / recff_buffer_decode, the module-level
 --             serializer (CALLL lj_serialize_encode / lj_serialize_decode on

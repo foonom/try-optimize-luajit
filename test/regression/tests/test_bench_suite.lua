@@ -106,9 +106,10 @@
 --     chunked get, formatted putf, skip, set/tostring, reserve/commit, the
 --     module-level encode/decode codec, the buffer encode/decode methods and
 --     ref/putcdata raw access) plus one side trace per driver for the
---     reset/fill call, and pins the exact total of twenty-one, so a buffer
---     method that fell back to an interpreted C call cannot hide behind the
---     file total,
+--     reset/fill call. The reserve/commit driver adds three guarded side paths
+--     as its inline capacity guard exits while growing the buffer, and pins
+--     the exact total of twenty-four, so a buffer method that fell back to an
+--     interpreted C call cannot hide behind the file total,
 --   * the format-conversion family records one root loop trace per driver
 --     (zero-padded/hex integers, field-width/left-aligned/quoted strings, and
 --     the character conversions) plus one side trace per driver for the outer
@@ -569,17 +570,19 @@ for _, path in ipairs(files) do
       -- once per round exits the round loop, so it records as a side trace.
       -- The ref driver is three loops of its own (the 32-byte source fill, the
       -- putcdata append loop and the pointer read-back loop), so the file has
-      -- eleven root loops and ten side traces. The exact total of twenty-one
-      -- is pinned: a buffer method that stopped being recorded (an interpreted
-      -- C call, e.g. a putf that fell back to string.format, a skip that became
-      -- a plain length subtraction, a commit that became an unconditional add,
+      -- eleven root loops and ten side traces, plus three guarded side paths
+      -- from the reserve/commit driver's inline capacity guard when growth
+      -- exits it to the interpreter. The exact total of twenty-four is pinned:
+      -- a buffer method that stopped being recorded (an interpreted C call,
+      -- e.g. a putf that fell back to string.format, a skip that became a
+      -- plain length subtraction, a commit that became an unconditional add,
       -- or a serializer call that was not lowered) or a get that stopped
       -- lowering to IR_XSNEW changes the count even when the checksum still
       -- passes.
       h.eq(jv.loop_roots(out, "buffer.lua:"), 11,
         base .. ": every string-buffer loop records a root loop trace")
-      h.eq(traces, 21,
-        base .. ": the string-buffer drivers record eleven root loops and ten side traces")
+      h.eq(traces, 24,
+        base .. ": the string-buffer drivers record eleven root loops and thirteen side traces")
     end
     if base == "fmt.lua" then
       -- One root loop trace per driver (integer, string and character

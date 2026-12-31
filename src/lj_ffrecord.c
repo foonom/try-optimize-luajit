@@ -1441,8 +1441,21 @@ static void LJ_FASTCALL recff_buffer_method_reserve(jit_State *J, RecordFFData *
   TRef ud = recff_sbufx_check(J, rd, 0);
   TRef trbuf = recff_sbufx_write(J, ud);
   TRef trsz = recff_sbufx_checkint(J, rd, 1);
-  J->base[1] = lj_ir_call(J, IRCALL_lj_bufx_more, trbuf, trsz);
-  J->base[0] = lj_crecord_topuint8(J, recff_sbufx_get_ptr(J, ud, IRFL_SBUF_W));
+  TRef trw = recff_sbufx_get_ptr(J, ud, IRFL_SBUF_W);
+  TRef tre = recff_sbufx_get_ptr(J, ud, IRFL_SBUF_E);
+  TRef left = emitir(IRT(IR_SUB, IRT_INTP), tre, trw);
+  if (LJ_64)
+    left = emitir(IRTI(IR_CONV), left, (IRT_INT<<5)|IRT_INTP|IRCONV_NONE);
+  /* The reserve fast path leaves a buffer with enough room untouched, so a
+  ** guard on the remaining capacity avoids a C call per reserve. A miss exits
+  ** to the interpreter, which runs lj_buf_more() (grow/compact/error) and
+  ** resumes the trace on the next iteration.
+  */
+  emitir(IRTGI(IR_UGE), left, trsz);
+  /* Keep BUFHDR WRITE: it refreshes the buffer's owning L pointer/flag byte. */
+  emitir(IRT(IR_USE, IRT_NIL), trbuf, 0);
+  J->base[1] = left;
+  J->base[0] = lj_crecord_topuint8(J, trw);
   rd->nres = 2;
 }
 

@@ -14,8 +14,9 @@
 -- plus the store that advances sbuf.r, putf through recff_format's sbufx
 -- branch, skip as IR_MIN + a pointer ADD + the sbuf.r store, set as CALLL
 -- lj_bufx_set, __tostring as IR_XSNEW of the whole readable region,
--- reserve/commit as CALLL lj_bufx_more plus the uint8_t * write pointer and the
--- IR_ULE capacity check, buffer.encode/buffer.decode as the module serializer
+-- reserve/commit as a guarded inline capacity check on e - w plus the
+-- uint8_t * write pointer (exiting to the interpreter for grow/compaction),
+-- buffer.encode/buffer.decode as the module serializer
 -- (CALLL lj_serialize_put / lj_serialize_get), buf:encode/buf:decode as the
 -- method serializer (the same calls with an sbuf), and ref/putcdata as the raw
 -- pointer accessors (FLOAD sbuf.r/sbuf.w plus CALLL lj_buf_putmem). The models
