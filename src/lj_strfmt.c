@@ -353,6 +353,37 @@ SBuf * LJ_FASTCALL lj_strfmt_putquoted(SBuf *sb, GCstr *str)
 {
   return strfmt_putquotedlen(sb, strdata(str), str->len);
 }
+
+/* Exact output length of lj_strfmt_putquoted(), without building the buffer.
+** Must mirror strfmt_quotechar()'s escape widths, including its dependency
+** on the following byte for short decimal control escapes.
+*/
+int32_t LJ_FASTCALL lj_strfmt_quoted_len(GCstr *str)
+{
+  const char *s = strdata(str), *e = s + str->len;
+  MSize len = 2;
+  while (s < e) {
+    const char *q = s;
+    while (q < e && strfmt_quotesafe((uint8_t)*q)) q++;
+    len += (MSize)(q - s);
+    if (q == e) break;
+    s = q;
+    {
+      uint32_t c = (uint32_t)(uint8_t)*s;
+      if (c == '"' || c == '\\' || c == '\n') {
+	len += 2;
+      } else if (c >= 100 || lj_char_isdigit((uint8_t)s[1])) {
+	len += 4;
+      } else if (c >= 10) {
+	len += 3;
+      } else {
+	len += 2;
+      }
+    }
+    s++;
+  }
+  return (int32_t)len;
+}
 #endif
 
 /* -- Formatted conversions to buffer ------------------------------------- */

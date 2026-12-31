@@ -2445,11 +2445,59 @@ static int bufstr_putfchar_info(jit_State *J, IRIns *ir, SFormat *psf,
   return 1;
 }
 
+/* Recognize a buffer append of lj_strfmt_putfstr(sb, sf, str) with a
+** constant SFormat: CALLL(CARG(CARG(sb, sf), str), IRCALL_lj_strfmt_putfstr).
+*/
+static int bufstr_putfstr_info(jit_State *J, IRIns *ir, SFormat *psf,
+				IRRef *pchain, IRRef *pstr)
+{
+  IRIns *c2, *c1, *sf, *str;
+  if (ir->o != IR_CALLL || ir->op2 != IRCALL_lj_strfmt_putfstr)
+    return 0;
+  c2 = IR(ir->op1);
+  if (c2->o != IR_CARG)
+    return 0;
+  str = IR(c2->op2);
+  if (irt_isphi(str->t) || !irt_isstr(str->t))
+    return 0;
+  c1 = IR(c2->op1);
+  if (c1->o != IR_CARG || !irref_isk(c1->op2))
+    return 0;
+  sf = IR(c1->op2);
+  if (sf->o != IR_KINT || STRFMT_TYPE((SFormat)sf->i) != STRFMT_STR)
+    return 0;
+  *psf = (SFormat)sf->i;
+  *pchain = c1->op1;
+  *pstr = c2->op2;
+  return 1;
+}
+
+/* Recognize a buffer append of lj_strfmt_putquoted(sb, str):
+** CALLL(CARG(sb, str), IRCALL_lj_strfmt_putquoted).
+*/
+static int bufstr_putquoted_info(jit_State *J, IRIns *ir,
+				 IRRef *pchain, IRRef *pstr)
+{
+  IRIns *c1, *str;
+  if (ir->o != IR_CALLL || ir->op2 != IRCALL_lj_strfmt_putquoted)
+    return 0;
+  c1 = IR(ir->op1);
+  if (c1->o != IR_CARG)
+    return 0;
+  str = IR(c1->op2);
+  if (irt_isphi(str->t) || !irt_isstr(str->t))
+    return 0;
+  *pchain = c1->op1;
+  *pstr = c1->op2;
+  return 1;
+}
+
 /* Check whether the length of a string buffer construction chain is known.
 ** Only chains rooted at an empty (RESET) buffer and built from puts of known
 ** length qualify: constant strings, TOSTR of a char, SNEW with its length
-** operand, nested BUFSTR, lj_buf_putstr_rep() with a constant pattern and
-** lj_strfmt_putfchar() with a constant format. APPEND headers continue the
+** operand, nested BUFSTR, lj_buf_putstr_rep() with a constant pattern,
+** lj_strfmt_putfchar() with a constant format, lj_strfmt_putfstr() with a
+** constant format and lj_strfmt_putquoted(). APPEND headers continue the
 ** chain of the buffer they reuse. Anything else (numeric formatting, append
 ** from a non-buffer, ...) has a length that is only known at runtime and
 ** bails out.
@@ -2507,9 +2555,75 @@ static int bufstr_len_known(jit_State *J, IRRef ref)
       if (!bufstr_putfchar_info(J, ir, &sf, &chain, NULL))
 	return 0;
       ref = chain;
+    } else if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_strfmt_putfstr) {
+      SFormat sf;
+      IRRef chain, str;
+      if (!bufstr_putfstr_info(J, ir, &sf, &chain, &str))
+	return 0;
+      ref = chain;
+    } else if (ir->o == IR_CALLL && ir->op2 == IRCALL_lj_strfmt_putquoted) {
+      IRRef chain, str;
+      if (!bufstr_putquoted_info(J, ir, &chain, &str))
+	return 0;
+      if (irref_isk(str) && IR(str)->o == IR_KGC &&
+	  ir_kstr(IR(str))->len > (LJ_MAX_STR - 2) / 4)
+	return 0;  /* Conservatively leave oversized literals to the buffer. */
+      ref = chain;
     } else {
       return 0;
     }
+  }
+}
+
+/* Add a dynamic term to the buffer-chain length accumulator. */
+static LJ_AINLINE void bufstr_len_acc(jit_State *J, TRef *acc, TRef term)
+{
+  *acc = *acc ? emitir(IRTI(IR_ADD), *acc, term) : term;
+}
+
+/* Emit the length of lj_strfmt_putfstr(sb, sf, str): min(str.len, prec)
+** padded to at least width bytes.
+*/
+static void bufstr_len_emit_fstr(jit_State *J, SFormat sf, IRRef strref,
+				 TRef *acc, int32_t *klen)
+{
+  uint32_t width = STRFMT_WIDTH(sf);
+  MSize prec = STRFMT_PREC(sf);
+  IRIns *s = IR(strref);
+  if (irref_isk(strref) && s->o == IR_KGC) {
+    MSize len = ir_kstr(s)->len;
+    if (len > prec) len = prec;
+    if (width > len) len = width;
+    *klen += (int32_t)len;
+  } else if (prec <= width) {
+    *klen += (int32_t)width;  /* min(len, prec) never exceeds width. */
+  } else {
+    TRef term = emitir(IRTI(IR_FLOAD), strref, IRFL_STR_LEN);
+    if (prec < LJ_MAX_STR)
+      term = emitir(IRTI(IR_MIN), term, lj_ir_kint(J, (int32_t)prec));
+    if (width > 0)
+      term = emitir(IRTI(IR_MAX), term, lj_ir_kint(J, (int32_t)width));
+    bufstr_len_acc(J, acc, term);
+  }
+}
+
+/* Emit the length of lj_strfmt_putquoted(sb, str). Dynamic inputs guard the
+** worst-case 2 + 4*len expansion so oversized strings still take the buffer
+** error path through the interpreter instead of being silently folded.
+*/
+static void bufstr_len_emit_quoted(jit_State *J, IRRef strref,
+				   TRef *acc, int32_t *klen)
+{
+  IRIns *s = IR(strref);
+  if (irref_isk(strref) && s->o == IR_KGC) {
+    *klen += lj_strfmt_quoted_len(ir_kstr(s));
+  } else {
+    TRef trlen = emitir(IRTI(IR_FLOAD), strref, IRFL_STR_LEN);
+    TRef term;
+    emitir(IRTGI(IR_LE), trlen, lj_ir_kint(J,
+					   (int32_t)((LJ_MAX_STR - 2) / 4)));
+    term = lj_ir_call(J, IRCALL_lj_strfmt_quoted_len, strref);
+    bufstr_len_acc(J, acc, term);
   }
 }
 
@@ -2561,6 +2675,27 @@ static void bufstr_len_emit(jit_State *J, IRRef ref,
 	*acc = *acc ? emitir(IRTI(IR_ADD), *acc, term) : term;
       }
       ref = prev;
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_strfmt_putfstr) {
+      SFormat sf;
+      IRRef chain, str;
+      if (bufstr_putfstr_info(J, ir, &sf, &chain, &str)) {
+	ref = chain;
+	bufstr_len_emit_fstr(J, sf, str, acc, klen);
+      } else {
+	lj_assertJ(0, "bad putfstr chain");
+	break;
+      }
+    } else if (ir->o == IR_CALLL &&
+	       ir->op2 == IRCALL_lj_strfmt_putquoted) {
+      IRRef chain, str;
+      if (bufstr_putquoted_info(J, ir, &chain, &str)) {
+	ref = chain;
+	bufstr_len_emit_quoted(J, str, acc, klen);
+      } else {
+	lj_assertJ(0, "bad putquoted chain");
+	break;
+      }
     } else {  /* lj_strfmt_putfchar() with a constant format. */
       SFormat sf;
       IRRef chain;

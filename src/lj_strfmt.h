@@ -151,6 +151,7 @@ LJ_FUNC SBuf * LJ_FASTCALL lj_strfmt_putnum(SBuf *sb, cTValue *o);
 LJ_FUNC SBuf * LJ_FASTCALL lj_strfmt_putptr(SBuf *sb, const void *v);
 #if LJ_HASJIT
 LJ_FUNC SBuf * LJ_FASTCALL lj_strfmt_putquoted(SBuf *sb, GCstr *str);
+LJ_FUNC int32_t LJ_FASTCALL lj_strfmt_quoted_len(GCstr *str);
 #endif
 
 /* Formatted conversions to buffer. */
