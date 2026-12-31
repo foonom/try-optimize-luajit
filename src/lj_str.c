@@ -45,6 +45,39 @@ int32_t LJ_FASTCALL lj_str_cmp(GCstr *a, GCstr *b)
   return (int32_t)(a->len - b->len);
 }
 
+/* Compare two short runs of 0..8 bytes without a libc call or overread.
+** Overlapping 32/16-bit loads cover the whole run on every alignment.
+*/
+static LJ_AINLINE int str_find_eq_small(const char *a, const char *b, MSize len)
+{
+  if (len >= 4) {
+    if (lj_getu32(a) != lj_getu32(b)) return 0;
+    return len == 4 || lj_getu32(a + len - 4) == lj_getu32(b + len - 4);
+  } else if (len >= 2) {
+    if (lj_getu16(a) != lj_getu16(b)) return 0;
+    return len == 2 || lj_getu16(a + len - 2) == lj_getu16(b + len - 2);
+  } else if (len == 1) {
+    return *(const uint8_t *)a == *(const uint8_t *)b;
+  }
+  return 1;
+}
+
+/* Long fixed-string scans and patterns longer than eight bytes stay out of
+** line so the short-pattern entry below is a leaf with no spill frame. */
+static LJ_NOINLINE const char *str_find_long(const char *q, const char *end,
+					     int c, const char *pat, MSize rem)
+{
+  while (q < end) {
+    const char *cand = (const char *)memchr(q, c, (size_t)(end - q));
+    if (!cand) break;
+    if (rem <= 8 ? str_find_eq_small(cand + 1, pat, rem) :
+		   memcmp(cand + 1, pat, rem) == 0)
+      return cand;
+    q = cand + 1;
+  }
+  return NULL;
+}
+
 /* Find fixed string p inside string s. */
 const char *lj_str_find(const char *s, const char *p, MSize slen, MSize plen)
 {
@@ -52,14 +85,48 @@ const char *lj_str_find(const char *s, const char *p, MSize slen, MSize plen)
     if (plen == 0) {
       return s;
     } else {
-      int c = *(const uint8_t *)p++;
-      plen--; slen -= plen;
-      while (slen) {
-	const char *q = (const char *)memchr(s, c, slen);
-	if (!q) break;
-	if (memcmp(q+1, p, plen) == 0) return q;
-	q++; slen -= (MSize)(q-s); s = q;
+      int c = *(const uint8_t *)p;
+      const char *pat = p + 1;
+      MSize rem = plen - 1;
+      MSize scan = slen - rem;  /* Candidate start positions, >= 1. */
+      const char *end = s + scan;
+      const char *q = s;
+      if (plen == 1)
+	return (const char *)memchr(s, c, slen);
+      /* Short fixed patterns: probe the first 16 candidate bytes inline
+      ** with an 8-byte first-byte scan and an inline tail comparison, so
+      ** nearby matches avoid the libc memchr/memcmp call pair. Long gaps
+      ** and patterns hand over to str_find_long().
+      */
+      if (rem <= 8) {
+#if LJ_LE
+	const char *lim = scan > 16 ? s + 16 : end;
+	uint64_t rep = U64x(01010101, 01010101) * (uint8_t)c;
+	while (lim - q >= 8) {
+	  uint64_t x = lj_getu64(q) ^ rep;
+	  uint64_t z = (x - U64x(01010101, 01010101)) & ~x &
+		       U64x(80808080, 80808080);
+	  while (z) {
+	    const char *cand = q + (lj_ffs64(z) >> 3);
+	    if (*(const uint8_t *)cand == (uint8_t)c &&
+		str_find_eq_small(cand + 1, pat, rem))
+	      return cand;
+	    z &= z - 1;  /* Clear this byte marker. */
+	  }
+	  q += 8;
+	}
+#endif
+	if (scan > 16)
+	  return str_find_long(q, end, c, pat, rem);
+	while (q < end) {
+	  if (*(const uint8_t *)q == (uint8_t)c &&
+	      str_find_eq_small(q + 1, pat, rem))
+	    return q;
+	  q++;
+	}
+	return NULL;
       }
+      return str_find_long(q, end, c, pat, rem);
     }
   }
   return NULL;

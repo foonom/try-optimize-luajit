@@ -9,16 +9,16 @@ suite, a small TAP unit suite, and a vendored external test corpus.
 
 On this host, the latest pinned comparison against pristine upstream `b82d612`
 over **103 benchmarks** in **24 benchmark files** measures the optimized tree
-at **0.679406 geometric mean (-32.06%)**, with all 103 checksums identical.
+at **0.660367 geometric mean (-33.96%)**, with all 103 checksums identical.
 The gain is real but concentrated in string/pattern/table/FFI/formatting fast
 paths rather than a uniformly faster interpreter; `SHOWCASE.md` gives the
 per-row detail, the noise and invocation-layout caveats, and the full
 methodology. `BENCH_LOG.md` holds every recorded report, and `TASKS.md` is the
-task queue and index. The latest phase-138 change (direct plain `%.Nf`
-decimal-grid formatting fast path) measures **-43.11%** on `buffer/putf` and
-**-13.12%** on `string/format` in a targeted 15-pair A/B, is neutral on the
-other 101 rows (+0.0478% geomean) and lowers the five-round full-suite total
-by 0.38%.
+task queue and index. The latest phase-142 change (inline short fixed-string
+scanning in `lj_str_find()`) measures **-17.57%** on `string/find` in a
+targeted 15-pair A/B, is neutral on the other 102 full-suite rows (-0.0016%
+geomean / +0.0617% totals) and lowers the five-round full-suite total by
+0.09%.
 
 ## Requirements
 
