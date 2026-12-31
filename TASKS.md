@@ -30,9 +30,10 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph150: fold width-padded `%c` buffer chains into length/byte folds (`579c865`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph151: fold `#tostring(int)` to a decimal-length helper (`5fb979d`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph152: fold width/precision `%s` and `%q` buffer-chain lengths (`e7ac3c1`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph153: fold `lj_strfmt_putfxint()` buffer chains into length/byte folds (`8de8f7e`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
-- [ ] Ph153: fold `lj_strfmt_putfxint()` buffer chains into length/byte folds in `src/lj_opt_fold.c`
+- [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
 
 ## Avoid (already done or measured/rejected)
 - ph61's `9acbfe3` all-empty four-chain grouping (replaced: real intern tables are 50-76% non-empty, so the group test only adds loads).
