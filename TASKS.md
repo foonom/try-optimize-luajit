@@ -26,6 +26,7 @@ measurements, A/B tables and regression notes for every done item live in
 - [x] Ph146: narrow integral numeric modulo divisors in `lj_opt_narrow_mod()` (`e93696c`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph147: fold single in-range negative-index `string.byte` endpoint guards (`82ea9fa`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Ph148: direct precision-padded `%x`/`%X` emission in `lj_strfmt_putfxint()` (`76799d8`; `BENCH_LOG.md`, `SHOWCASE.md`)
+- [x] Ph149: guarded inline `string.buffer:reserve()` fast path (`1b8bec0`; `BENCH_LOG.md`, `SHOWCASE.md`)
 - [x] Rewrite README.md to match optimized tree and current harness (`9bc33b6`)
 ## Queue
 - [ ] (none currently; add only `src/` optimization tasks after the next discovery profile)
